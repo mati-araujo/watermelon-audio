@@ -382,6 +382,27 @@ TEST(RepeatedHydraChunk, AC_048_11_ASecondListPdtaIsRejectedWithoutLeaking) {
     EXPECT_EQ(leak.leaked(), 0);
 }
 
+// (7) Bug que atrapa: sin el chequeo `pdtaSeen`, los nueve chunks repartidos entre DOS `LIST pdta` no repiten
+// ninguno (cada `HandleChunk` ve su puntero en NULL) y el font carga con la hydra partida; un font con dos
+// `LIST pdta` no es un font. A diferencia del test de arriba (hydra completa dos veces), aca el segundo pdta
+// solo trae `shdr`: lo unico que lo rechaza es el chequeo del segundo `LIST pdta`.
+TEST(RepeatedHydraChunk, AC_048_11_AHydraSplitAcrossTwoListPdtaIsRejectedWithoutLeaking) {
+    const Hydra h = hydra(singleSample([] { SampleDef s; s.end = 64; return s; }()));
+    std::vector<uint8_t> first, second;
+    putChunk(first, "phdr", h.phdr); putChunk(first, "pbag", h.pbag); putChunk(first, "pmod", h.pmod);
+    putChunk(first, "pgen", h.pgen); putChunk(first, "inst", h.inst); putChunk(first, "ibag", h.ibag);
+    putChunk(first, "imod", h.imod); putChunk(first, "igen", h.igen);
+    putChunk(second, "shdr", h.shdr);
+    const Exact font(sfbk({infoList(), sdtaList("smpl", pcmRamp(64)), listChunk("pdta", first), listChunk("pdta", second)}));
+    const LeakCheck leak;
+    tsf* f = font.load();
+    EXPECT_EQ(f, nullptr);
+    if (f) {
+        tsf_close(f);
+    }
+    EXPECT_EQ(leak.leaked(), 0);
+}
+
 // (8) Bug que atrapa: el RIFF `sfbk` sin acotar al stream: sus listas heredan el largo mentiroso y
 // cada reserva sigue lo que el archivo DICE. Un RIFF que declara mas de lo que hay se rechaza, aunque
 // lo que si hay sea un font completo. Incluye un chunk final de 0xFFFFFFF0 bytes: `skip` sumaba
@@ -452,7 +473,8 @@ std::vector<uint8_t> inflated(std::vector<uint8_t> bytes, const char* chunk, con
 
 // (8) Bug que atrapa: `tsf_load_samples` / `HandleChunk` reservan lo que el chunk DECLARA (hasta 4 GB)
 // aunque el archivo mida mil bytes. Toda reserva queda <= el archivo (D7). Con un `smpl` y con un
-// `shdr` que declaran de mas.
+// `shdr` que declaran de mas. Un contenedor (LIST/RIFF) de
+// menos de 4 bytes, que NO cubren estos dos, lo cubre ShortContainerSize.
 TEST(DeclaredLargerThanTheFile, AC_048_11_ASampleChunkIsNotReservedPastTheFile) {
     const std::vector<uint8_t> bytes = inflated(tinySf2(64), "smpl", "sdta", 8u * 1024 * 1024);
     const Exact font(bytes);
@@ -476,6 +498,64 @@ TEST(DeclaredLargerThanTheFile, AC_048_11_AHydraChunkIsNotReservedPastTheFile) {
     EXPECT_LE(tsf_ext_probe_largest_request(), font.size);
     EXPECT_EQ(leak.leaked(), 0);
 }
+
+// (8) Bug que atrapa: `LIST`/`RIFF` con size < 4 restaba 4 de un unsigned y daba ~0xFFFFFFFC: los hijos se
+// acotaban contra eso y `HandleChunk` reservaba lo que declara el hijo (un archivo de ~500 B pedia 380 MB).
+// El pdta/sdta de size 0 o 2 va seguido de su tipo y de un hijo que declara de mas; el RIFF de size 0 es el
+// mismo desborde un nivel arriba. Rechazo, sin fuga y sin pedir mas que el archivo.
+struct ShortContainer {
+    const char* name;
+    std::vector<uint8_t> (*make)();
+};
+
+namespace {
+
+std::vector<uint8_t> listWithClaimedSize(const char* type, uint32_t claimed, const char* childId, uint32_t childClaimed) {
+    std::vector<uint8_t> out;
+    putFourCC(out, "LIST");
+    put32(out, claimed);
+    putFourCC(out, type);
+    putFourCC(out, childId);
+    put32(out, childClaimed);
+    for (int i = 0; i < 16; ++i) out.push_back(0);
+    return out;
+}
+
+std::vector<uint8_t> sfbkWithTail(const std::vector<uint8_t>& tail) {
+    return sfbk({infoList(), tail});
+}
+
+}  // namespace
+
+class ShortContainerSize : public ::testing::TestWithParam<ShortContainer> {};
+
+TEST_P(ShortContainerSize, AC_048_11_IsRejectedWithoutReservingPastTheFile) {
+    const Exact font(GetParam().make());
+    const LeakCheck leak;
+    tsf_ext_probe_reset();
+    tsf* f = font.load();
+    EXPECT_EQ(f, nullptr) << GetParam().name;
+    if (f) {
+        tsf_close(f);
+    }
+    EXPECT_LE(tsf_ext_probe_largest_request(), font.size) << "pidio mas de lo que mide el archivo: " << GetParam().name;
+    EXPECT_EQ(leak.leaked(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Tsf, ShortContainerSize,
+    ::testing::Values(
+        ShortContainer{"list_pdta_0", [] { return sfbkWithTail(listWithClaimedSize("pdta", 0, "phdr", 38u * 10000000u)); }},
+        ShortContainer{"list_pdta_2", [] { return sfbkWithTail(listWithClaimedSize("pdta", 2, "phdr", 38u * 10000000u)); }},
+        ShortContainer{"list_sdta_0", [] { return sfbkWithTail(listWithClaimedSize("sdta", 0, "smpl", 0x10000000u)); }},
+        ShortContainer{"riff_0", [] {
+            std::vector<uint8_t> bytes = sfbk({infoList(), listWithClaimedSize("pdta", 0, "phdr", 38u * 10000000u)});
+            for (size_t i = 4; i < 8; ++i) {
+                bytes[i] = 0;
+            }
+            return bytes;
+        }}),
+    [](const ::testing::TestParamInfo<ShortContainer>& i) { return std::string(i.param.name); });
 
 // (8) Bug que atrapa: `skip` sumaba `pos + count` en unsigned y daba la vuelta: con `count` cerca de 4 GB
 // "entraba" en el buffer y dejaba la posicion corrida. Se llama directo (la sonda): por `tsf_load_memory` el
@@ -629,6 +709,9 @@ TEST(NegativeSize, AC_048_11_TsfLoadMemoryRejectsANullBuffer) {
     EXPECT_EQ(leak.leaked(), 0);
 }
 
+// Casos: 0 = INT_MAX + 1, 1 = 0xFFFFFFFF, 2 = size_t(-1). Ojo: estos tres los rechaza tsf igual (un `size`
+// negativo) aunque se quite el chequeo `size > INT_MAX` de parseFont; solo guardan que el cast no se vuelva a
+// usar sin mirar. El que depende de ese chequeo es ASizeThatWrapsToAValidIntIsRejected (2^32 + N, solo 64 bits).
 // (8) Bug que atrapa: `parseFont` castea `size_t` a `int` sin mirar: 2^31 pasa a INT_MIN y 2^32 - 1 a -1, y
 // el font carga (y el lector de moduladores lee con el size_t crudo). Rechaza antes del cast, sin leer:
 // el buffer es chico y exacto. Se llama por `SoundFontManagerTestAccess` (friend, arriba): el unico llamador publico
@@ -671,7 +754,7 @@ INSTANTIATE_TEST_SUITE_P(Tsf, ParseFontSize,
                          ::testing::Values(static_cast<size_t>(INT_MAX) + 1, static_cast<size_t>(0xFFFFFFFFu),
                                            static_cast<size_t>(-1)),
                          [](const ::testing::TestParamInfo<size_t>& i) {
-                             return i.param == static_cast<size_t>(INT_MAX) + 1 ? "int_max_plus_1"
-                                    : i.param == 0xFFFFFFFFu                    ? "u32_max"
-                                                                                : "size_max";
+                             // Indice, no valor: en 32 bits 0xFFFFFFFF y size_t(-1) son el mismo numero y gtest
+                             // aborta con dos nombres iguales.
+                             return "case_" + std::to_string(i.index);
                          });
