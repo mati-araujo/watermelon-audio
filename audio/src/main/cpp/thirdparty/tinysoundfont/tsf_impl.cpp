@@ -71,10 +71,24 @@ void* probeTsfRealloc(void* ptr, size_t bytes) {
 
 #ifdef WMA_TSF_TEST_PROBES
 #undef malloc
+// Cuantos Ogg abre tsf: el test de "un buffer por carga" tiene que saber que hubo mas de uno.
+namespace {
+std::atomic<size_t> gProbeOggOpens{0};
+stb_vorbis* probeOpenMemory(const unsigned char* data, int len, int* error,
+                            const stb_vorbis_alloc* alloc) {
+    ++gProbeOggOpens;
+    return stb_vorbis_open_memory(data, len, error, alloc);
+}
+}  // namespace
+#define stb_vorbis_open_memory probeOpenMemory
 #endif
 
 #define TSF_IMPLEMENTATION
 #include "tsf.h"
+
+#ifdef WMA_TSF_TEST_PROBES
+#undef stb_vorbis_open_memory
+#endif
 
 #include "tsf_ext.h"
 
@@ -85,10 +99,12 @@ extern "C" void tsf_ext_probe_reset(void) {
     gProbeLargest = 0;
     gProbeStbHeapRequests = 0;
     gProbeDecoderBuffers = 0;
+    gProbeOggOpens = 0;
 }
 extern "C" size_t tsf_ext_probe_largest_request(void) { return gProbeLargest.load(); }
 extern "C" size_t tsf_ext_probe_stb_heap_requests(void) { return gProbeStbHeapRequests.load(); }
 extern "C" size_t tsf_ext_probe_decoder_buffers(void) { return gProbeDecoderBuffers.load(); }
+extern "C" size_t tsf_ext_probe_ogg_opens(void) { return gProbeOggOpens.load(); }
 extern "C" int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
                                           int* lovel) {
     if (!f || !lokey || !lovel || presetIndex < 0 || presetIndex >= f->presetNum) return 0;

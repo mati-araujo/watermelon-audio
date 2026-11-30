@@ -39,8 +39,10 @@ int main() {
         ok = false;
     }
     // La premisa: sin ella el barrido pasa tambien con el chequeo roto.
-    if (scan.tempMemory <= imdct || (sizeof(void*) == 4 && scan.tempMemory % 8 != 4)) {
-        std::printf("FALLA: la memoria temporal no la fija la clasificacion (4 mod 8 en 32 bits)\n");
+    // En 32 bits los DOS terminos del chequeo tienen que ser 4 mod 8 (sizeof(stb_vorbis) incluido).
+    if (scan.tempMemory <= imdct ||
+        (sizeof(void*) == 4 && (scan.tempMemory % 8 != 4 || sizeof(stb_vorbis) % 8 != 4))) {
+        std::printf("FALLA: la premisa no vale (temp > imdct, y en 32 bits temp y sizeof 4 mod 8)\n");
         ok = false;
     }
     if (scan.minimumLength <= 0 || scan.lengthsOpened == 0 || scan.lengthsOpened == scan.lengthsTried) {

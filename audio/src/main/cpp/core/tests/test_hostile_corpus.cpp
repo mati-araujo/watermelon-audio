@@ -460,6 +460,7 @@ TEST(StbDecoderBudgetProbe, AFontWithTwoOggSamplesAsksForTheDecoderBufferOnce) {
     ASSERT_NE(f, nullptr);
     tsf_close(f);
 
+    ASSERT_EQ(tsf_ext_probe_ogg_opens(), 2u) << "la semilla ya no decodifica dos Ogg: el test no prueba nada";
     EXPECT_EQ(tsf_ext_probe_decoder_buffers(), 1u);
     EXPECT_EQ(tsf_ext_probe_stb_heap_requests(), 0u) << "stb_vorbis fue al heap";
 }

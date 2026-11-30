@@ -225,13 +225,17 @@ jobs:
 
       # REQ-048 S3 — el parche de stb_vorbis del buffer acotado (D1) solo se ve en 32 bits
       # (armeabi-v7a y x86 shippean): en 64 bits su test pasa con y sin el parche. Una TU suelta,
-      # sin gtest; detalle en el encabezado del .cpp. Instala g++-multilib (con el mismo fallo
-      # rapido hacia el mirror de respaldo que el paso de herramientas de arriba).
+      # sin gtest; detalle en el encabezado del .cpp. Como el paso de herramientas de arriba, toca
+      # apt (la linea mas fragil del CI) SOLO si g++-multilib no viene en la imagen.
       - name: stb_vorbis con buffer acotado en 32 bits — REQ-048
         timeout-minutes: 10
         run: |
-          sudo apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=15 update
-          sudo apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=15 install -y g++-multilib
+          if dpkg -s g++-multilib >/dev/null 2>&1; then
+            echo "g++-multilib ya viene en la imagen"
+          else
+            sudo apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=15 update
+            sudo apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=15 install -y g++-multilib
+          fi
           cpp=audio/src/main/cpp
           g++ -m32 -std=c++20 -O1 -w -I"$cpp/thirdparty/tinysoundfont" -I"$cpp/core/tests" \
             "$cpp/core/tests/tools/stb_alloc_buffer_32.cpp" -o "$RUNNER_TEMP/stb_alloc_buffer_32"

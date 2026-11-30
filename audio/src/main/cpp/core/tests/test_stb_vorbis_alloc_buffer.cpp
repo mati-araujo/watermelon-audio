@@ -43,6 +43,8 @@ TEST(StbVorbisAllocBuffer, TheTemporaryMemoryIsSetByTheResidueClassificationOfOn
     const unsigned imdct = wma_test::kClassifyHeavyBlocksize * sizeof(float) / 2;
     EXPECT_EQ(scan.tempMemory, classify);
     EXPECT_GT(scan.tempMemory, imdct);
+    // En 32 bits el defecto necesita los DOS terminos en 4 mod 8. El de sizeof(stb_vorbis) lo
+    // afirma `tools/stb_alloc_buffer_32.cpp`: aca stb_vorbis es un tipo incompleto.
     if (sizeof(void*) == 4) EXPECT_EQ(scan.tempMemory % 8, 4u) << "el caso del defecto en 32 bits";
 }
 
