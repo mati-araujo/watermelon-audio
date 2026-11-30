@@ -36,6 +36,9 @@
 namespace {
 std::atomic<size_t> gProbeLargest{0};
 std::atomic<size_t> gProbeStbHeapRequests{0};
+std::atomic<size_t> gProbeDecoderBuffers{0};
+// = TSF_VORBIS_BUFFER_SIZE de tsf.h, que todavia no se incluyo (static_assert abajo).
+constexpr size_t kProbeDecoderBufferBytes = 1024 * 1024;
 
 void probeSeen(size_t bytes) {
     size_t seen = gProbeLargest.load();
@@ -49,6 +52,7 @@ void* probeStbMalloc(size_t bytes) {
 }
 void* probeTsfMalloc(size_t bytes) {
     probeSeen(bytes);
+    if (bytes == kProbeDecoderBufferBytes) ++gProbeDecoderBuffers;
     return malloc(bytes);
 }
 void* probeTsfRealloc(void* ptr, size_t bytes) {
@@ -75,12 +79,16 @@ void* probeTsfRealloc(void* ptr, size_t bytes) {
 #include "tsf_ext.h"
 
 #ifdef WMA_TSF_TEST_PROBES
+static_assert(kProbeDecoderBufferBytes == TSF_VORBIS_BUFFER_SIZE,
+              "la sonda cuenta los buffers del decoder por su tamaño");
 extern "C" void tsf_ext_probe_reset(void) {
     gProbeLargest = 0;
     gProbeStbHeapRequests = 0;
+    gProbeDecoderBuffers = 0;
 }
 extern "C" size_t tsf_ext_probe_largest_request(void) { return gProbeLargest.load(); }
 extern "C" size_t tsf_ext_probe_stb_heap_requests(void) { return gProbeStbHeapRequests.load(); }
+extern "C" size_t tsf_ext_probe_decoder_buffers(void) { return gProbeDecoderBuffers.load(); }
 extern "C" int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
                                           int* lovel) {
     if (!f || !lokey || !lovel || presetIndex < 0 || presetIndex >= f->presetNum) return 0;

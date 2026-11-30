@@ -445,3 +445,21 @@ TEST(StbDecoderBudgetProbe, ALegitimateFontDecodesInsideTheOneMiBBuffer) {
         EXPECT_EQ(tsf_ext_probe_largest_request(), kStbBufferBytes) << smplId;
     }
 }
+
+// Un buffer del decoder por CARGA, no por Ogg: lo pide el primero y lo reusan los siguientes. La
+// semilla `legit_sf3_two_samples.sf3` (scripts/gen-fuzz-seeds.py) tiene dos `shdr` sobre el mismo Ogg,
+// y tsf decodifica uno por `shdr`. Bug que atrapa: un `tsf_decode_ogg` que pide (y suelta) su propio
+// MiB en cada muestra, que con un font de mil muestras son mil reservas de 1 MiB en la carga.
+TEST(StbDecoderBudgetProbe, AFontWithTwoOggSamplesAsksForTheDecoderBufferOnce) {
+    std::ifstream in(std::string(WMA_FUZZ_SEED_DIR) + "/legit_sf3_two_samples.sf3", std::ios::binary);
+    const std::vector<uint8_t> sf3((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ASSERT_FALSE(sf3.empty()) << "falta la semilla en " << WMA_FUZZ_SEED_DIR;
+
+    tsf_ext_probe_reset();
+    tsf* f = tsf_load_memory(sf3.data(), static_cast<int>(sf3.size()));
+    ASSERT_NE(f, nullptr);
+    tsf_close(f);
+
+    EXPECT_EQ(tsf_ext_probe_decoder_buffers(), 1u);
+    EXPECT_EQ(tsf_ext_probe_stb_heap_requests(), 0u) << "stb_vorbis fue al heap";
+}

@@ -176,6 +176,9 @@ size_t tsf_ext_probe_largest_request(void);
 // Cuantas veces stb_vorbis fue al heap por su cuenta desde el ultimo reset: con el buffer
 // acotado, ninguna.
 size_t tsf_ext_probe_stb_heap_requests(void);
+// Cuantos buffers del decoder (TSF_MALLOC de TSF_VORBIS_BUFFER_SIZE) pidio tsf desde el ultimo
+// reset: uno por carga, lo reusan todos los Ogg del font.
+size_t tsf_ext_probe_decoder_buffers(void);
 // La tecla y la velocity mas bajas que la region acepta, para disparar cada region una vez
 // (D10). Devuelve 1 y escribe las dos, o 0 sin tocar nada si el preset o la region no existen.
 int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
