@@ -19,12 +19,69 @@
  * via `-w` in tinysoundfont.cmake.
  */
 #define STB_VORBIS_NO_STDIO
+
+#ifdef WMA_TSF_ALLOC_PROBE
+// REQ-048 S3 (D1): la sonda de asignaciones de la suite de host (ver tsf_ext.h). Intercepta el
+// `malloc` de stb_vorbis y los TSF_MALLOC/REALLOC de tsf sin tocar ninguno de los dos archivos.
+// Los headers que incluyen los dos van ANTES del #define: sus declaraciones de `malloc` no se
+// pueden reescribir. El producto no define WMA_TSF_ALLOC_PROBE.
+#include <assert.h>
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <atomic>
+
+namespace {
+std::atomic<size_t> gProbeLargest{0};
+std::atomic<size_t> gProbeStbHeapRequests{0};
+
+void probeSeen(size_t bytes) {
+    size_t seen = gProbeLargest.load();
+    while (bytes > seen && !gProbeLargest.compare_exchange_weak(seen, bytes)) {
+    }
+}
+void* probeStbMalloc(size_t bytes) {
+    ++gProbeStbHeapRequests;
+    probeSeen(bytes);
+    return malloc(bytes);
+}
+void* probeTsfMalloc(size_t bytes) {
+    probeSeen(bytes);
+    return malloc(bytes);
+}
+void* probeTsfRealloc(void* ptr, size_t bytes) {
+    probeSeen(bytes);
+    return realloc(ptr, bytes);
+}
+}  // namespace
+
+#define TSF_MALLOC probeTsfMalloc
+#define TSF_REALLOC probeTsfRealloc
+#define TSF_FREE free
+#define malloc(bytes) probeStbMalloc(bytes)
+#endif
+
 #include "stb_vorbis.c"
+
+#ifdef WMA_TSF_ALLOC_PROBE
+#undef malloc
+#endif
 
 #define TSF_IMPLEMENTATION
 #include "tsf.h"
 
 #include "tsf_ext.h"
+
+#ifdef WMA_TSF_ALLOC_PROBE
+extern "C" void tsf_ext_probe_reset(void) {
+    gProbeLargest = 0;
+    gProbeStbHeapRequests = 0;
+}
+extern "C" size_t tsf_ext_probe_largest_request(void) { return gProbeLargest.load(); }
+extern "C" size_t tsf_ext_probe_stb_heap_requests(void) { return gProbeStbHeapRequests.load(); }
+#endif
 
 // Preset bank/program accessors (see tsf_ext.h). `struct tsf` / `struct
 // tsf_preset` are fully defined in this TU (TSF_IMPLEMENTATION), so we can read

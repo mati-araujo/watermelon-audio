@@ -73,3 +73,15 @@ F9   tsf_F9_empty_phdr.sf2               19d1187997f0cbb55c035b5ef68e239b83d7502
 # hace el lector de moduladores), y S2 solo corrige el limite para que el terminal EOI no cuente. Carga con
 # 0 regiones (la semilla tiene 1); el test afirma eso.
 F9   tsf_F9_zone_inst_is_eoi.sf3          feb940d94db508bde0acf9ec52f3bf2bcedb0f5514dfd3be432c2329abf766cf  crash-6a03c4d1a1b4d240eca5f82e6718e6b955be1003 (M11) ASan UAF tsf_load_presets :870     carga sin la zona: su instrumento es el EOI (pgen[0] -> inst 1 = instNum - 1)
+
+# --- REQ-048 S3: el decoder sin buffer acotado (D1; AC-048.8, defectos (1) y (2)) ---
+#
+# Artefactos del fuzzer sobre tsf_load_memory del tsf.h YA ARREGLADO de S2 (libFuzzer de clang 18 en docker,
+# 27/11, sesion 08c112c1, en modo fork), copiados TAL CUAL. S2 no los rechazaba: el defecto es de stb_vorbis,
+# que pide al heap lo que diga el header del Ogg. Con un `stb_vorbis_alloc` de 1 MiB se rechazan sin pedir
+# nada mas. Los tamaños y tiempos de "hoy" son los medidos en el diseño de S3 (30/11).
+#
+# firma  archivo                       sha256                                                            artefacto                                             hoy (lo que lo mata)              S3
+(1)  tsf_S3_stb_oom.sf3              7f8f3f9fefb35ed9bf8b6106b0245907ab5580562f743fef8f981c9f09c7df67  oom-9eb361f18dd06cce87f843410d26b63e2a5c718e        stb pide de 0,54 a 2,05 GB        rechaza (buffer)
+(2)  tsf_S3_stb_timeout.sf3          56395a724bb768508204064dad178228341d93359425d0cea7676102f5409f46  timeout-1018b80c9d3f479fb16597047f0b4440b74a8fc7    stb tarda 3 a 7,7 s               rechaza (buffer)
+(2)  tsf_S3_stb_slow_unit.sf3        724711599ed81a95d19f01e8b287b6bcd8f18834b6989989300a17c367a5e308  slow-unit-166870f3a7c199aa1ae22bf1735a02af3d211816  stb tarda 3 a 7,7 s               rechaza (buffer)

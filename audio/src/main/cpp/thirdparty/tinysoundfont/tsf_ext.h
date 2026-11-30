@@ -9,6 +9,8 @@
 // in tsf_impl.cpp, the single TU where the full `struct tsf` is visible under
 // TSF_IMPLEMENTATION.
 
+#include <stddef.h>
+
 struct tsf;
 
 #ifdef __cplusplus
@@ -160,6 +162,20 @@ void tsf_ext_voice_add_pan(tsf* f, int voiceIndex, float pan);
 // identidad por coeficientes (tsf reutiliza a0 como a2), asi que se apaga, no se anula.
 // Se llama DESPUES del note-on y ANTES del primer render de la voz. RT-safe.
 void tsf_ext_voice_bypass_lowpass(tsf* f, int voiceIndex);
+
+// ---- REQ-048 S3 (D1): la sonda de asignaciones, para tests ------------------------
+//
+// Solo existe con WMA_TSF_ALLOC_PROBE, que define el CMake de la suite de host y no el
+// producto. Cuenta lo que una carga le pide al heap (tsf y stb_vorbis), para afirmar con
+// un contador determinista que un header hostil no puede hacer pedir gigabytes.
+#ifdef WMA_TSF_ALLOC_PROBE
+void tsf_ext_probe_reset(void);
+// El pedido de memoria mas grande desde el ultimo reset.
+size_t tsf_ext_probe_largest_request(void);
+// Cuantas veces stb_vorbis fue al heap por su cuenta desde el ultimo reset: con el buffer
+// acotado, ninguna.
+size_t tsf_ext_probe_stb_heap_requests(void);
+#endif
 
 #ifdef __cplusplus
 }

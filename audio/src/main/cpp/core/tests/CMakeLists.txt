@@ -84,6 +84,9 @@ endif()
 if(NOT TARGET tinysoundfont)
     include(${WMA_CPP_ROOT}/thirdparty/tinysoundfont.cmake)
 endif()
+# REQ-048 S3 (D1): la sonda de asignaciones de tsf/stb_vorbis (tsf_ext.h). Solo en la suite de host:
+# el producto compila tinysoundfont sin ella. PUBLIC para que los tests vean sus declaraciones.
+target_compile_definitions(tinysoundfont PUBLIC WMA_TSF_ALLOC_PROBE=1)
 # REQ-039 — el parser de MIDI del arnes de conformidad. Header-only e INTERFACE:
 # no agrega una TU ni un artefacto, solo el include. Va aca y no en engines/tests
 # porque el arnes necesita `tinysoundfont`, y engines/tests NO lo linkea a
