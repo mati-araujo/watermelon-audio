@@ -368,8 +368,9 @@ TEST(Sf3DecoderControl, AnEosAtTheEndOfSmplPastWhatWasDecodedStillLoads) {
 //
 // Los `tsf_S3_stb_*` son artefactos del fuzzer sobre el `tsf.h` ya arreglado de S2 (MANIFEST.txt): el
 // header de un Ogg hace que stb_vorbis pida de 0,54 a 2,05 GB, o gaste segundos de CPU inicializando
-// esa memoria. Se afirma con contadores deterministas (la sonda `WMA_TSF_ALLOC_PROBE`), no con
+// esa memoria. Se afirma con contadores deterministas (la sonda de `tsf_ext.h`), no con
 // tiempo: el pedido de memoria mas grande de toda la carga, y cuantas veces stb_vorbis fue al heap.
+// (La sonda la compila `tsf_impl.cpp` con WMA_TSF_TEST_PROBES.)
 
 namespace {
 

@@ -20,11 +20,11 @@
  */
 #define STB_VORBIS_NO_STDIO
 
-#ifdef WMA_TSF_ALLOC_PROBE
-// REQ-048 S3 (D1): la sonda de asignaciones de la suite de host (ver tsf_ext.h). Intercepta el
+#ifdef WMA_TSF_TEST_PROBES
+// REQ-048 S3: la sonda de asignaciones de los tests (ver tsf_ext.h). Intercepta el
 // `malloc` de stb_vorbis y los TSF_MALLOC/REALLOC de tsf sin tocar ninguno de los dos archivos.
 // Los headers que incluyen los dos van ANTES del #define: sus declaraciones de `malloc` no se
-// pueden reescribir. El producto no define WMA_TSF_ALLOC_PROBE.
+// pueden reescribir. El producto no define WMA_TSF_TEST_PROBES.
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
@@ -65,7 +65,7 @@ void* probeTsfRealloc(void* ptr, size_t bytes) {
 
 #include "stb_vorbis.c"
 
-#ifdef WMA_TSF_ALLOC_PROBE
+#ifdef WMA_TSF_TEST_PROBES
 #undef malloc
 #endif
 
@@ -74,13 +74,22 @@ void* probeTsfRealloc(void* ptr, size_t bytes) {
 
 #include "tsf_ext.h"
 
-#ifdef WMA_TSF_ALLOC_PROBE
+#ifdef WMA_TSF_TEST_PROBES
 extern "C" void tsf_ext_probe_reset(void) {
     gProbeLargest = 0;
     gProbeStbHeapRequests = 0;
 }
 extern "C" size_t tsf_ext_probe_largest_request(void) { return gProbeLargest.load(); }
 extern "C" size_t tsf_ext_probe_stb_heap_requests(void) { return gProbeStbHeapRequests.load(); }
+extern "C" int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
+                                          int* lovel) {
+    if (!f || !lokey || !lovel || presetIndex < 0 || presetIndex >= f->presetNum) return 0;
+    const struct tsf_preset& p = f->presets[presetIndex];
+    if (regionIndex < 0 || regionIndex >= p.regionNum) return 0;
+    *lokey = p.regions[regionIndex].lokey;
+    *lovel = p.regions[regionIndex].lovel;
+    return 1;
+}
 #endif
 
 // Preset bank/program accessors (see tsf_ext.h). `struct tsf` / `struct

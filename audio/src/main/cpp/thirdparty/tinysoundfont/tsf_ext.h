@@ -163,18 +163,23 @@ void tsf_ext_voice_add_pan(tsf* f, int voiceIndex, float pan);
 // Se llama DESPUES del note-on y ANTES del primer render de la voz. RT-safe.
 void tsf_ext_voice_bypass_lowpass(tsf* f, int voiceIndex);
 
-// ---- REQ-048 S3 (D1): la sonda de asignaciones, para tests ------------------------
+// ---- REQ-048 S3: las sondas de los tests y del fuzzer -----------------------------
 //
-// Solo existe con WMA_TSF_ALLOC_PROBE, que define el CMake de la suite de host y no el
-// producto. Cuenta lo que una carga le pide al heap (tsf y stb_vorbis), para afirmar con
-// un contador determinista que un header hostil no puede hacer pedir gigabytes.
-#ifdef WMA_TSF_ALLOC_PROBE
+// Solo existen con WMA_TSF_TEST_PROBES, que definen el CMake de la suite de host y el del
+// fuzzer (tests/fuzz), nunca el producto. Las dos primeras cuentan lo que una carga le pide al
+// heap (tsf y stb_vorbis), para afirmar con un contador determinista que un header hostil no
+// puede hacer pedir gigabytes (D1).
+#ifdef WMA_TSF_TEST_PROBES
 void tsf_ext_probe_reset(void);
 // El pedido de memoria mas grande desde el ultimo reset.
 size_t tsf_ext_probe_largest_request(void);
 // Cuantas veces stb_vorbis fue al heap por su cuenta desde el ultimo reset: con el buffer
 // acotado, ninguna.
 size_t tsf_ext_probe_stb_heap_requests(void);
+// La tecla y la velocity mas bajas que la region acepta, para disparar cada region una vez
+// (D10). Devuelve 1 y escribe las dos, o 0 sin tocar nada si el preset o la region no existen.
+int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
+                               int* lovel);
 #endif
 
 #ifdef __cplusplus
