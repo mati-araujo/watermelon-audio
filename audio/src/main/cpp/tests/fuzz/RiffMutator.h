@@ -180,7 +180,10 @@ inline void mutateTree(std::vector<List>& lists, std::minstd_rand& rng, std::siz
             chunk.data.erase(chunk.data.begin() + first * record, chunk.data.begin() + (first + 1) * record);
             return;
         default: {  // un campo de 16 bits a un valor de borde
+            // Bordes, mas los operadores que cambian la forma del font (instrument, keyRange,
+            // velRange, sampleID) y rangos que no se cruzan entre si.
             const std::uint32_t values[] = {0, 1, 2, 0x7F, 0x7F00, 0x007F, 0x7FFF, 0x8000, 0xFFFF,
+                                            41, 43, 44, 53, 0x3F00, 0x7F40,
                                             static_cast<std::uint32_t>(records),
                                             static_cast<std::uint32_t>(records - 1)};
             const std::size_t at = first * record + 2 * (rng() % (record / 2));
