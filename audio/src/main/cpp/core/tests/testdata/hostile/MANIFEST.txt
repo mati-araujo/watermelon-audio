@@ -89,3 +89,15 @@ F9   tsf_F9_zone_inst_is_eoi.sf3          feb940d94db508bde0acf9ec52f3bf2bcedb0f
 (1)  tsf_S3_stb_oom.sf3              7f8f3f9fefb35ed9bf8b6106b0245907ab5580562f743fef8f981c9f09c7df67  oom-9eb361f18dd06cce87f843410d26b63e2a5c718e        pide 2,05 GB y tarda 1,9 s        rechaza (buffer)
 (2)  tsf_S3_stb_timeout.sf3          56395a724bb768508204064dad178228341d93359425d0cea7676102f5409f46  timeout-1018b80c9d3f479fb16597047f0b4440b74a8fc7    pide 1,68 GB y tarda 5,6 s        rechaza (buffer)
 (2)  tsf_S3_stb_slow_unit.sf3        724711599ed81a95d19f01e8b287b6bcd8f18834b6989989300a17c367a5e308  slow-unit-166870f3a7c199aa1ae22bf1735a02af3d211816  pide 0,54 GB y tarda 1,8 s        rechaza (buffer)
+
+# --- REQ-048 S3: los reproductores ROJOS de S4 y S5 (pending/) ---
+#
+# Artefactos del target `fuzz_tsf_load` (tests/fuzz) sobre la rama de S3 (30/11, LLVM 23.1.2 de Homebrew en
+# macOS arm64, ASan+UBSan+function+float-cast-overflow, LeakSanitizer), copiados TAL CUAL. Todavia tumban
+# al motor: viven en pending/, que no corre ningun test ni es semilla. La etapa que arregla cada defecto
+# (numeracion del diseño de S3-S5) lo mueve a esta carpeta con su test.
+#
+# firma  archivo (en pending/)                  sha256                                                            artefacto                                      hoy (lo que lo mata)                                   etapa
+(4)   tsf_4_render_past_font_samples.sf2    15db29d33fb4d08197eed710642d72202dedeba8a033ba2dfbaf1b50c8ddb768  crash-fbfe1251de097735247f4e706276b748de0a1932  ASan HBO tsf_voice_render (input[fontSampleCount])     S4
+(7)   tsf_7_duplicate_pdta_leak.sf2         0de4018fdd64cf6e21eb069836ae23322e829db64ed488be82fdbbf98edc1488  leak-dcbde2eff8d7e5b64409dc820465b95fa11b2434   LSan: fuga en tsf_load (segundo LIST pdta)             S4
+(10)  tsf_10_regions_product_timeout.sf2    86fd1b6b717a6e6140bdf3bff6d94c9063f72e9a523d5bc9ddd85cc61c9ebbd2  timeout-662957952da277773dd803547de4c6aaf36c776c  timeout en tsf_note_on: 257 x 513 zonas, ~130 k regiones  S5
