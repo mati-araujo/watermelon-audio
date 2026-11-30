@@ -210,6 +210,11 @@ size_t tsf_ext_probe_block_bytes(const void* block);
 // 1 si la region ocupa un bloque que conserva el patron 0xAA entero (nadie la escribio), 0 si no, -1 si
 // el preset o la region no existen.
 int tsf_ext_probe_region_is_unwritten(const tsf* f, int presetIndex, int regionIndex);
+// El skip del stream de memoria de tsf (`tsf_stream_memory_skip`) sobre un buffer de `total` bytes ya
+// leido hasta `pos`: devuelve 1 si lo acepta y 0 si lo rechaza, y escribe la posicion que queda. Es el
+// unico camino al desborde de `pos + count`, que `tsf_load_memory` tapa acotando el RIFF al buffer.
+int tsf_ext_probe_memory_skip(unsigned int total, unsigned int pos, unsigned int count,
+                              unsigned int* posAfter);
 #endif
 
 #ifdef __cplusplus

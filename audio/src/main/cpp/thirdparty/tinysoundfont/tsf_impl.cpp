@@ -174,6 +174,13 @@ extern "C" int tsf_ext_probe_region_is_unwritten(const tsf* f, int presetIndex, 
     }
     return 1;
 }
+extern "C" int tsf_ext_probe_memory_skip(unsigned int total, unsigned int pos, unsigned int count,
+                                         unsigned int* posAfter) {
+    tsf_stream_memory m = {nullptr, total, pos};
+    const int accepted = tsf_stream_memory_skip(&m, count);
+    if (posAfter) *posAfter = m.pos;
+    return accepted;
+}
 extern "C" size_t tsf_ext_probe_largest_request(void) { return gProbeLargest.load(); }
 extern "C" size_t tsf_ext_probe_stb_heap_requests(void) { return gProbeStbHeapRequests.load(); }
 extern "C" size_t tsf_ext_probe_decoder_buffers(void) { return gProbeDecoderBuffers.load(); }

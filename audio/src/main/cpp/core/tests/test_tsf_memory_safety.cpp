@@ -32,9 +32,7 @@
 #include <unordered_map>
 #include <vector>
 
-#define private public  // parseFont es privado y su unico llamador publico castea a int: ver ParseFont
 #include "engines/SoundFontManager.h"
-#undef private
 #include "engines/SoundFontModulatorReader.h"
 #include "support/TsfFontBuilder.h"
 #include "tsf.h"
@@ -44,6 +42,11 @@
 #define STB_VORBIS_HEADER_ONLY
 #include "stb_vorbis.c"
 #undef STB_VORBIS_HEADER_ONLY
+
+// `parseFont` es privado y su unico llamador publico castea a int; el manager declara este tipo como friend.
+struct SoundFontManagerTestAccess {
+    static ActiveFont* parseFont(SoundFontManager& m, const void* data, size_t size) { return m.parseFont(data, size); }
+};
 
 namespace {
 
@@ -473,6 +476,18 @@ TEST(DeclaredLargerThanTheFile, AC_048_11_AHydraChunkIsNotReservedPastTheFile) {
     EXPECT_EQ(leak.leaked(), 0);
 }
 
+// (8) Bug que atrapa: `skip` sumaba `pos + count` en unsigned y daba la vuelta: con `count` cerca de 4 GB
+// "entraba" en el buffer y dejaba la posicion corrida. Se llama directo (la sonda): por `tsf_load_memory` el
+// RIFF acotado al buffer ya no deja llegar a un `count` asi, y el chequeo no se veria.
+TEST(MemorySkip, AC_048_11_ACountThatWrapsPastTheEndIsRejected) {
+    unsigned int after = 0;
+    EXPECT_EQ(tsf_ext_probe_memory_skip(100, 60, 0xFFFFFFF0u, &after), 0);
+    EXPECT_EQ(after, 60u) << "un skip rechazado no mueve la posicion";
+    EXPECT_EQ(tsf_ext_probe_memory_skip(100, 60, 41, &after), 0);
+    EXPECT_EQ(tsf_ext_probe_memory_skip(100, 60, 40, &after), 1) << "control: hasta el final es valido";
+    EXPECT_EQ(after, 100u);
+}
+
 namespace {
 
 /// Un stream cuyo dato se acaba en `limit` (como un archivo cortado o un error de E/S) sin que tsf
@@ -555,7 +570,7 @@ INSTANTIATE_TEST_SUITE_P(Tsf, NegativeSize, ::testing::Values(-1, INT_MIN),
 
 // (8) Bug que atrapa: `parseFont` castea `size_t` a `int` sin mirar: 2^31 pasa a INT_MIN y 2^32 - 1 a -1, y
 // el font carga (y el lector de moduladores lee con el size_t crudo). Rechaza antes del cast, sin leer:
-// el buffer es chico y exacto. Se llama por `#define private public` (arriba): el unico llamador publico
+// el buffer es chico y exacto. Se llama por `SoundFontManagerTestAccess` (friend, arriba): el unico llamador publico
 // con un tamaño > INT_MAX es un archivo de mas de 2 GB, que un test no puede mapear.
 class ParseFontSize : public ::testing::TestWithParam<size_t> {};
 
@@ -563,7 +578,7 @@ TEST_P(ParseFontSize, AC_048_11_ASizeAboveIntMaxIsRejected) {
     const Exact font(tinySf2(64));
     SoundFontManager manager;
     const LeakCheck leak;
-    ActiveFont* parsed = manager.parseFont(font.bytes.get(), GetParam());
+    ActiveFont* parsed = SoundFontManagerTestAccess::parseFont(manager, font.bytes.get(), GetParam());
     EXPECT_EQ(parsed, nullptr);
     if (parsed) {
         tsf_close(parsed->sf);
