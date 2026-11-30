@@ -7,9 +7,8 @@
  * los sanitizers. Sin esto, un cambio que deja de cargar las semillas, o que rompe el camino,
  * solo se ve cuando alguien dispara el workflow a mano.
  *
- * Hasta REQ-048 S4 no se salta al final de la muestra (`reachTheSampleEnd`): el render que
- * termina en la ultima muestra lee `input[fontSampleCount]` (defecto 4 del diseño), y S4
- * (tarea 4.2) lo prende como su test rojo. El fuzzer si salta.
+ * Desde REQ-048 S4 (tarea 4.2) se salta al final de la muestra (`reachTheSampleEnd`) como el fuzzer: el
+ * render que termina en la ultima muestra leia `input[fontSampleCount]` (defecto 4 del diseño).
  */
 
 #include <gtest/gtest.h>
@@ -45,7 +44,7 @@ std::vector<uint8_t> readSeed(const std::string& name) {
 
 wma::fuzz::EnginePathStats runSeed(const std::vector<uint8_t>& bytes) {
     wma::fuzz::EnginePathOptions options;
-    options.reachTheSampleEnd = false;  // ver arriba: S4 lo prende
+    options.reachTheSampleEnd = true;
     return wma::fuzz::runEnginePath(bytes.data(), bytes.size(), options);
 }
 

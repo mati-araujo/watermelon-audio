@@ -37,6 +37,7 @@
 #include <string>
 #include <vector>
 
+#include "tests/fuzz/EnginePath.h"
 #include "tsf.h"
 #include "tsf_ext.h"
 
@@ -463,4 +464,38 @@ TEST(StbDecoderBudgetProbe, AFontWithTwoOggSamplesAsksForTheDecoderBufferOnce) {
     ASSERT_EQ(tsf_ext_probe_ogg_opens(), 2u) << "la semilla ya no decodifica dos Ogg: el test no prueba nada";
     EXPECT_EQ(tsf_ext_probe_decoder_buffers(), 1u);
     EXPECT_EQ(tsf_ext_probe_stb_heap_requests(), 0u) << "stb_vorbis fue al heap";
+}
+
+// ===========================================================================
+// REQ-048 S4 (AC-048.10, AC-048.11) — los reproductores de (4) y (7), del fuzzer de S3
+// ===========================================================================
+//
+// Salieron de pending/ (MANIFEST.txt). Los dos son artefactos del fuzzer copiados tal cual. Los otros defectos de
+// S4 no los alcanzo el fuzzer: se cubren con fonts generados en `test_tsf_memory_safety.cpp`.
+
+// (7) AC-048.11 — un segundo `LIST pdta` pisa los punteros del hydra y deja los del primero sin dueño.
+// Bug que atrapa: tsf que carga el font y pierde nueve buffers por cada pdta repetido (el fuzzer lo vio como
+// una fuga de LeakSanitizer; la sonda cuenta las reservas vivas y asi vale en macOS).
+TEST(HostileTsfS4, AC_048_11_ADuplicatePdtaIsRejectedWithoutLeaking) {
+    const std::vector<uint8_t> bytes = readFile("tsf_7_duplicate_pdta_leak.sf2");
+    ASSERT_FALSE(bytes.empty()) << "falta tsf_7_duplicate_pdta_leak.sf2 en " << WMA_HOSTILE_TESTDATA_DIR;
+    const long before = tsf_ext_probe_live_allocations();
+    tsf* f = tsf_load_memory(bytes.data(), static_cast<int>(bytes.size()));
+    EXPECT_EQ(f, nullptr) << "(7): el segundo LIST pdta no se rechazo";
+    if (f) tsf_close(f);
+    EXPECT_EQ(tsf_ext_probe_live_allocations(), before) << "(7): fuga en tsf_load";
+}
+
+// (4) AC-048.10 — el render que llega a la ultima muestra lee `input[fontSampleCount]`. Se pasa por el
+// camino del motor SALTANDO al final de cada region (`reachTheSampleEnd`), como el fuzzer. Bug que atrapa: un
+// `fontSamples` sin muestra de guarda (ASan: heap-buffer-overflow en tsf_voice_render). Lo que afirma es lo que
+// ASan no tumba, y que cargar y cerrar no pierda memoria.
+TEST(HostileTsfS4, AC_048_10_RenderingToTheEndOfEveryRegionStaysInsideFontSamples) {
+    const std::vector<uint8_t> bytes = readFile("tsf_4_render_past_font_samples.sf2");
+    ASSERT_FALSE(bytes.empty()) << "falta tsf_4_render_past_font_samples.sf2 en " << WMA_HOSTILE_TESTDATA_DIR;
+    const long before = tsf_ext_probe_live_allocations();
+    wma::fuzz::EnginePathOptions options;
+    options.reachTheSampleEnd = true;
+    wma::fuzz::runEnginePath(bytes.data(), bytes.size(), options);
+    EXPECT_EQ(tsf_ext_probe_live_allocations(), before);
 }

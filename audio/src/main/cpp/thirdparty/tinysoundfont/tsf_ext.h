@@ -185,6 +185,31 @@ size_t tsf_ext_probe_ogg_opens(void);
 // (D10). Devuelve 1 y escribe las dos, o 0 sin tocar nada si el preset o la region no existen.
 int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
                                int* lovel);
+
+// ---- REQ-048 S4: las reservas de tsf (TSF_MALLOC / TSF_REALLOC / TSF_FREE), para los tests --------
+//
+// Las reservas de tsf (no las de stb_vorbis) pasan por un allocator que lleva su tamaño en el bloque:
+// cuenta las vivas, rellena lo que reserva con 0xAA, y falla en la k-esima.
+//
+// Reservas vivas ahora (malloc y realloc de NULL suman, free resta). Un test compara contra el valor
+// de antes de cargar: no asume que la suite entera no filtra.
+long tsf_ext_probe_live_allocations(void);
+// Con `on` != 0, todo lo reservado desde ahora (y lo que un realloc agrega) se rellena con 0xAA, para
+// ver lo que tsf NO escribio: un bloque sin inicializar conserva el patron.
+void tsf_ext_probe_fill_allocations(int on);
+// Hace fallar (devuelve NULL, como una falta de memoria) la k-esima reserva desde esta llamada, malloc
+// y realloc por igual; k = 0 lo apaga. Reinicia el contador de reservas y `failure_fired`. Un realloc que
+// falla deja vivo el bloque original, como el de libc.
+void tsf_ext_probe_fail_at_reservation(size_t k);
+// 1 si la reserva k fallo (o sea que la carga llego a pedirla); 0 si la carga termino antes de pedir k.
+int tsf_ext_probe_failure_fired(void);
+// Cuantas reservas (malloc y realloc) pidio tsf desde el ultimo `fail_at_reservation` / `reset`.
+size_t tsf_ext_probe_reservations(void);
+// El tamaño con que se reservo el bloque (NULL = 0). Solo vale para un puntero que dio tsf.
+size_t tsf_ext_probe_block_bytes(const void* block);
+// 1 si la region ocupa un bloque que conserva el patron 0xAA entero (nadie la escribio), 0 si no, -1 si
+// el preset o la region no existen.
+int tsf_ext_probe_region_is_unwritten(const tsf* f, int presetIndex, int regionIndex);
 #endif
 
 #ifdef __cplusplus

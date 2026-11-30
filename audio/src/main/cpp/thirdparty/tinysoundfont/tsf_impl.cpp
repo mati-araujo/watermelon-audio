@@ -28,6 +28,7 @@
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,8 +38,18 @@ namespace {
 std::atomic<size_t> gProbeLargest{0};
 std::atomic<size_t> gProbeStbHeapRequests{0};
 std::atomic<size_t> gProbeDecoderBuffers{0};
+// REQ-048 S4: las reservas de tsf, contadas, rellenables y con fallo inyectado (ver tsf_ext.h).
+std::atomic<long> gProbeLive{0};
+std::atomic<size_t> gProbeReservations{0};
+std::atomic<size_t> gProbeFailAt{0};
+std::atomic<bool> gProbeFailed{false};
+std::atomic<bool> gProbeFill{false};
 // = TSF_VORBIS_BUFFER_SIZE de tsf.h, que todavia no se incluyo (static_assert abajo).
 constexpr size_t kProbeDecoderBufferBytes = 1024 * 1024;
+// Cada bloque de tsf lleva delante su tamaño: el relleno de un realloc necesita el viejo, y el
+// tamaño real de un bloque es lo que afirma el test de la muestra de guarda. 16 conserva la
+// alineacion de malloc.
+constexpr size_t kProbeHeader = 16;
 
 void probeSeen(size_t bytes) {
     size_t seen = gProbeLargest.load();
@@ -50,20 +61,59 @@ void* probeStbMalloc(size_t bytes) {
     probeSeen(bytes);
     return malloc(bytes);
 }
+bool probeShouldFail() {
+    const size_t n = ++gProbeReservations;
+    const size_t at = gProbeFailAt.load();
+    if (at == 0 || n != at) return false;
+    gProbeFailed = true;
+    return true;
+}
+size_t probeBlockBytes(const void* user) {
+    size_t bytes = 0;
+    memcpy(&bytes, static_cast<const unsigned char*>(user) - kProbeHeader, sizeof bytes);
+    return bytes;
+}
+void* probeAdopt(unsigned char* raw, size_t bytes, size_t filledFrom) {
+    memcpy(raw, &bytes, sizeof bytes);
+    unsigned char* user = raw + kProbeHeader;
+    if (gProbeFill.load() && bytes > filledFrom) memset(user + filledFrom, 0xAA, bytes - filledFrom);
+    return user;
+}
 void* probeTsfMalloc(size_t bytes) {
     probeSeen(bytes);
     if (bytes == kProbeDecoderBufferBytes) ++gProbeDecoderBuffers;
-    return malloc(bytes);
+    if (probeShouldFail() || bytes > SIZE_MAX - kProbeHeader) return nullptr;
+    unsigned char* raw = static_cast<unsigned char*>(malloc(bytes + kProbeHeader));
+    if (!raw) return nullptr;
+    ++gProbeLive;
+    return probeAdopt(raw, bytes, 0);
 }
+// Como realloc: si falla devuelve NULL y el bloque original sigue vivo.
 void* probeTsfRealloc(void* ptr, size_t bytes) {
     probeSeen(bytes);
-    return realloc(ptr, bytes);
+    if (probeShouldFail() || bytes > SIZE_MAX - kProbeHeader) return nullptr;
+    if (!ptr) {
+        unsigned char* raw = static_cast<unsigned char*>(malloc(bytes + kProbeHeader));
+        if (!raw) return nullptr;
+        ++gProbeLive;
+        return probeAdopt(raw, bytes, 0);
+    }
+    const size_t old = probeBlockBytes(ptr);
+    unsigned char* raw = static_cast<unsigned char*>(
+        realloc(static_cast<unsigned char*>(ptr) - kProbeHeader, bytes + kProbeHeader));
+    if (!raw) return nullptr;
+    return probeAdopt(raw, bytes, old);
+}
+void probeTsfFree(void* ptr) {
+    if (!ptr) return;
+    --gProbeLive;
+    free(static_cast<unsigned char*>(ptr) - kProbeHeader);
 }
 }  // namespace
 
 #define TSF_MALLOC probeTsfMalloc
 #define TSF_REALLOC probeTsfRealloc
-#define TSF_FREE free
+#define TSF_FREE probeTsfFree
 #define malloc(bytes) probeStbMalloc(bytes)
 #endif
 
@@ -100,6 +150,29 @@ extern "C" void tsf_ext_probe_reset(void) {
     gProbeStbHeapRequests = 0;
     gProbeDecoderBuffers = 0;
     gProbeOggOpens = 0;
+    gProbeReservations = 0;
+    gProbeFailAt = 0;
+    gProbeFailed = false;
+}
+extern "C" long tsf_ext_probe_live_allocations(void) { return gProbeLive.load(); }
+extern "C" void tsf_ext_probe_fill_allocations(int on) { gProbeFill = (on != 0); }
+extern "C" void tsf_ext_probe_fail_at_reservation(size_t k) {
+    gProbeReservations = 0;
+    gProbeFailed = false;
+    gProbeFailAt = k;
+}
+extern "C" int tsf_ext_probe_failure_fired(void) { return gProbeFailed.load() ? 1 : 0; }
+extern "C" size_t tsf_ext_probe_reservations(void) { return gProbeReservations.load(); }
+extern "C" size_t tsf_ext_probe_block_bytes(const void* block) { return block ? probeBlockBytes(block) : 0; }
+extern "C" int tsf_ext_probe_region_is_unwritten(const tsf* f, int presetIndex, int regionIndex) {
+    if (!f || presetIndex < 0 || presetIndex >= f->presetNum) return -1;
+    const struct tsf_preset& p = f->presets[presetIndex];
+    if (!p.regions || regionIndex < 0 || regionIndex >= p.regionNum) return -1;
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(&p.regions[regionIndex]);
+    for (size_t i = 0; i < sizeof(struct tsf_region); ++i) {
+        if (bytes[i] != 0xAA) return 0;
+    }
+    return 1;
 }
 extern "C" size_t tsf_ext_probe_largest_request(void) { return gProbeLargest.load(); }
 extern "C" size_t tsf_ext_probe_stb_heap_requests(void) { return gProbeStbHeapRequests.load(); }
