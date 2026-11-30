@@ -194,3 +194,10 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../usb/tests     usb_tests)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../usb/tests/libusb libusb_descriptor_tests)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../core/tests    core_tests)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../analysis/tests analysis_tests)
+
+# Fuzzing (REQ-048 S3): opcional, fuera del build normal y de gate.sh. Necesita un clang con
+# libFuzzer; lo corre .github/workflows/fuzz.yml.
+option(WMA_FUZZ "Build the libFuzzer targets (needs a clang with libFuzzer)" OFF)
+if(WMA_FUZZ)
+    add_subdirectory(fuzz)
+endif()

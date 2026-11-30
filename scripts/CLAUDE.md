@@ -171,5 +171,11 @@ camino critico de un PR atestado (`local_first.md` §2).
   comentario en `KmpNativeConventionPlugin.kt`).
 - `c-api-gap.py`: gap C API vs JNI + delegacion (WA-2.6). Imprime; `docs/kmp/c_api_coverage.md`
   se actualiza a mano con esa salida.
+- `gen-fuzz-seeds.py` (REQ-048 S3): el corpus semilla del fuzzer del camino del motor
+  (`audio/src/main/cpp/tests/fuzz/`). Lo corren el build de la suite de host (`FuzzSeedCorpus` lo
+  re-ejecuta) y `.github/workflows/fuzz.yml`, que es manual, no requerido, y donde viven los
+  flags. Local: Apple clang no trae libFuzzer; el LLVM de Homebrew si, y con el LSan anda en
+  macOS. Un font hostil nuevo entra a `testdata/hostile/` y es semilla solo; uno que todavia
+  tumba al motor va a `testdata/hostile/pending/`, que nadie corre.
 - Los del corpus y del afinador: `audio/src/main/cpp/analysis/CLAUDE.md`. `sf-delta-host.py`:
   `audio/src/main/cpp/engines/CLAUDE.md`. `regen-golden.sh`: `audio/src/main/cpp/effects/CLAUDE.md`.

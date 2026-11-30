@@ -1,0 +1,74 @@
+name: Fuzz
+
+# REQ-048 S3 (AC-048.6): libFuzzer sobre el camino del motor para un SoundFont (carga, tabla de
+# moduladores, note-on y render; audio/src/main/cpp/tests/fuzz). Solo a mano y NO requerido: no
+# bloquea PRs. Para correrlo ademas una vez por semana, descomentar las dos lineas de `schedule`.
+#
+# Los flags de abajo son parte del criterio: "cero crashes" quiere decir con estos. Un OOM, un
+# timeout y una fuga cuentan como crash.
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Minutos de fuzzing"
+        required: false
+        default: "10"
+        type: string
+  # schedule:
+  #   - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz-tsf-load:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      MINUTES: ${{ inputs.minutes || '10' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # De 1 a 80: 0 seria `-max_total_time=0`, que en libFuzzer es SIN limite, y mas de 80 no entra
+      # con la compilacion en los 90 minutos del job (el job moriria sin subir los hallazgos).
+      # `10#` lee "08" en decimal y no en octal.
+      - name: Validar los minutos
+        run: |
+          [[ "$MINUTES" =~ ^[0-9]{1,2}$ ]] && (( 10#$MINUTES >= 1 && 10#$MINUTES <= 80 )) \
+            || { echo "minutes tiene que ser un entero de 1 a 80 (vino: '$MINUTES')"; exit 1; }
+
+      - name: Compilar el target
+        run: |
+          cmake -S audio/src/main/cpp/tests -B "$RUNNER_TEMP/fuzz-build" -DWMA_FUZZ=ON \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build "$RUNNER_TEMP/fuzz-build" --target fuzz_tsf_load -j"$(nproc)"
+          clang++ --version
+
+      - name: Fuzzear
+        env:
+          ASAN_OPTIONS: abort_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        # En modo fork libFuzzer ignora por defecto los timeouts y los OOM: aca se apagan los tres
+        # `ignore_*`, asi el primer hallazgo de cualquier clase pone el job en rojo.
+        #   -timeout=10           el de REQ-048 S2; no se sube
+        #   -malloc_limit_mb=640  ninguna reserva suelta pasa el techo de la carga (640 MiB)
+        #   -rss_limit_mb=2048    el techo mas lo que suman los sanitizers
+        run: |
+          python3 scripts/gen-fuzz-seeds.py --out "$RUNNER_TEMP/seeds"
+          mkdir -p "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/artifacts"
+          "$RUNNER_TEMP/fuzz-build/fuzz/fuzz_tsf_load" "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/seeds" \
+            -fork="$(nproc)" -ignore_crashes=0 -ignore_ooms=0 -ignore_timeouts=0 \
+            -max_total_time=$((10#$MINUTES * 60)) -max_len=65536 -timeout=10 \
+            -rss_limit_mb=2048 -malloc_limit_mb=640 -detect_leaks=1 \
+            -artifact_prefix="$RUNNER_TEMP/artifacts/" -print_final_stats=1
+
+      - name: Subir los hallazgos
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: ${{ runner.temp }}/artifacts/
+          if-no-files-found: ignore

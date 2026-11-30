@@ -84,6 +84,9 @@ endif()
 if(NOT TARGET tinysoundfont)
     include(${WMA_CPP_ROOT}/thirdparty/tinysoundfont.cmake)
 endif()
+# REQ-048 S3: las sondas de tsf/stb_vorbis para tests (tsf_ext.h). Solo en la suite de host:
+# el producto compila tinysoundfont sin ella. PUBLIC para que los tests vean sus declaraciones.
+target_compile_definitions(tinysoundfont PUBLIC WMA_TSF_TEST_PROBES=1)
 # REQ-039 — el parser de MIDI del arnes de conformidad. Header-only e INTERFACE:
 # no agrega una TU ni un artefacto, solo el include. Va aca y no en engines/tests
 # porque el arnes necesita `tinysoundfont`, y engines/tests NO lo linkea a
@@ -177,6 +180,8 @@ add_executable(core_tests
     test_soundfont_default_two_identity.cpp
     test_sf3_decode_baseline.cpp
     test_hostile_corpus.cpp
+    test_stb_vorbis_alloc_buffer.cpp
+    test_fuzz_seed_corpus.cpp
     test_soundfont_fine_tune_keytrack.cpp
     test_soundfont_envelopes.cpp
     test_soundfont_note_on_destinations.cpp
@@ -215,6 +220,25 @@ add_executable(core_tests
 # Se define AQUI Y EN NINGUN OTRO LADO: el build de Android (AGP) y el de iOS
 # (cpp/ios/CMakeLists.txt) no lo pasan, asi que en el binario que shippea esos
 # bloques compilan a nada. Ver la nota al tope de nodes/InputNode.cpp.
+# REQ-048 S3 (3.6): el corpus semilla del fuzzer del camino del motor, generado por script en el
+# build (sin binarios versionados). `test_fuzz_seed_corpus.cpp` lo re-ejecuta.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(WMA_FUZZ_SEED_DIR ${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds)
+set(WMA_FUZZ_SEED_SCRIPT ${WMA_CPP_ROOT}/../../../../scripts/gen-fuzz-seeds.py)
+file(GLOB WMA_FUZZ_SEED_INPUTS CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/testdata/hostile/*
+    ${CMAKE_CURRENT_SOURCE_DIR}/testdata/sf3-decoder-control/sine441.ogg)
+# La carpeta pending/ no entra: el script no recorre subcarpetas.
+list(FILTER WMA_FUZZ_SEED_INPUTS EXCLUDE REGEX "/pending$")
+add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds.stamp
+    COMMAND ${Python3_EXECUTABLE} ${WMA_FUZZ_SEED_SCRIPT} --out ${WMA_FUZZ_SEED_DIR}
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds.stamp
+    DEPENDS ${WMA_FUZZ_SEED_SCRIPT} ${WMA_FUZZ_SEED_INPUTS}
+    VERBATIM)
+add_custom_target(wma_fuzz_seeds DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds.stamp)
+add_dependencies(core_tests wma_fuzz_seeds)
+
 target_compile_definitions(core_tests PRIVATE
     WMA_TEST_HOOKS=1
     # REQ-039 — donde `fetch-spec-test.sh` deja el material. No se versiona (.gitignore);
@@ -227,6 +251,8 @@ target_compile_definitions(core_tests PRIVATE
     WMA_SF3_PCM_BASELINE="${CMAKE_CURRENT_SOURCE_DIR}/testdata/sf3-pcm-baseline/GeneralUser_GS.tsv"
     # REQ-048 S1 (AC-048.1) — el corpus hostil versionado (artefactos del fuzzer de S0).
     WMA_HOSTILE_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata/hostile"
+    # REQ-048 S3 (3.6) — el corpus semilla del fuzzer, que genera el build (abajo).
+    WMA_FUZZ_SEED_DIR="${WMA_FUZZ_SEED_DIR}"
     # REQ-048 S2 (2.2d) — el Ogg legitimo del control positivo del decoder, con su receta.
     WMA_SF3_DECODER_CONTROL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata/sf3-decoder-control"
     # REQ-043 — los fixtures versionados del looper (glide-voz.*), de solo lectura, para el

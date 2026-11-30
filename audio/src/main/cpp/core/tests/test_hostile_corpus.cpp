@@ -77,9 +77,9 @@ void putChunk(std::vector<uint8_t>& v, const char* id, const std::vector<uint8_t
 /// dependen de ese arreglo. Con `oddSmpl`, un Ogg impar va tal cual, con su byte de relleno RIFF
 /// (lo que escribe un `.sf3` legitimo, y lo que tsf rechazaba). `smplTail` agrega bytes de `smpl` que
 /// ninguna muestra referencia, y `eosAtSmplEnd` pone el `start` del EOS en `smplLength / 2` (la
-/// convencion de GeneralUser) en vez de 0.
+/// convencion de GeneralUser) en vez de 0. `smplId` = "smpo" arma el formato de un solo stream Ogg.
 std::vector<uint8_t> wrapAsSf3(std::vector<uint8_t> ogg, bool oddSmpl = false, size_t smplTail = 0,
-                               bool eosAtSmplEnd = false) {
+                               bool eosAtSmplEnd = false, const char* smplId = "smpl") {
     const uint32_t oggLen = static_cast<uint32_t>(ogg.size());
     if (!oddSmpl && ogg.size() % 2) ogg.push_back(0);
     ogg.insert(ogg.end(), smplTail, 0);
@@ -111,7 +111,7 @@ std::vector<uint8_t> wrapAsSf3(std::vector<uint8_t> ogg, bool oddSmpl = false, s
     std::vector<uint8_t> info, ifil, sdta, pdta, body, riff;
     put16(ifil, 3); put16(ifil, 1);
     putFourCC(info, "INFO"); putChunk(info, "ifil", ifil);
-    putFourCC(sdta, "sdta"); putChunk(sdta, "smpl", ogg);
+    putFourCC(sdta, "sdta"); putChunk(sdta, smplId, ogg);
     putFourCC(pdta, "pdta");
     putChunk(pdta, "phdr", phdr); putChunk(pdta, "pbag", pbag); putChunk(pdta, "pmod", pmod);
     putChunk(pdta, "pgen", pgen); putChunk(pdta, "inst", inst); putChunk(pdta, "ibag", ibag);
@@ -360,4 +360,107 @@ TEST(Sf3DecoderControl, AnEosAtTheEndOfSmplPastWhatWasDecodedStillLoads) {
     ASSERT_GE(end - offset, kControlFrames);
     EXPECT_GE(controlSnrDb(samples, offset), kControlMinSnrDb);
     tsf_close(f);
+}
+
+// ===========================================================================
+// REQ-048 S3 (D1, AC-048.8) — stb_vorbis decodifica en un buffer acotado
+// ===========================================================================
+//
+// Los `tsf_S3_stb_*` son artefactos del fuzzer sobre el `tsf.h` ya arreglado de S2 (MANIFEST.txt): el
+// header de un Ogg hace que stb_vorbis pida de 0,54 a 2,05 GB, o gaste segundos de CPU inicializando
+// esa memoria. Se afirma con contadores deterministas (la sonda de `tsf_ext.h`), no con
+// tiempo: el pedido de memoria mas grande de toda la carga, y cuantas veces stb_vorbis fue al heap.
+// (La sonda la compila `tsf_impl.cpp` con WMA_TSF_TEST_PROBES.)
+
+namespace {
+
+constexpr size_t kStbBufferBytes = 1024 * 1024;  // D1
+
+class StbDecoderBudget : public ::testing::TestWithParam<TsfSignature> {};
+
+const TsfSignature kStbHeavy[] = {
+    {"tsf_S3_stb_oom.sf3", "(1): el header pide gigabytes (OOM en libFuzzer)"},
+    {"tsf_S3_stb_timeout.sf3", "(2): start_decoder tarda segundos con 8 KB (timeout en libFuzzer)"},
+    {"tsf_S3_stb_slow_unit.sf3", "(2): start_decoder tarda segundos (slow-unit de libFuzzer)"},
+};
+
+}  // namespace
+
+// Bug que atrapa: stb_vorbis_open_memory sin `stb_vorbis_alloc` (pide al heap lo que diga el header,
+// antes de poder fallar), o un buffer mas grande que 1 MiB.
+TEST_P(StbDecoderBudget, TheLoadIsRejectedAndNoRequestExceedsTheDecoderBuffer) {
+    const TsfSignature& s = GetParam();
+    const std::vector<uint8_t> bytes = readFile(s.file);
+    ASSERT_FALSE(bytes.empty()) << "falta " << s.file << " en " << WMA_HOSTILE_TESTDATA_DIR;
+    ASSERT_EQ(0, std::memcmp(bytes.data(), "RIFF", 4)) << s.file << " no empieza con RIFF";
+
+    tsf_ext_probe_reset();
+    tsf* f = tsf_load_memory(bytes.data(), static_cast<int>(bytes.size()));
+    if (f) tsf_close(f);
+
+    EXPECT_EQ(f, nullptr) << s.what;
+    EXPECT_LE(tsf_ext_probe_largest_request(), kStbBufferBytes) << s.what;
+    EXPECT_EQ(tsf_ext_probe_stb_heap_requests(), 0u) << s.what << ": stb_vorbis fue al heap";
+}
+
+INSTANTIATE_TEST_SUITE_P(Tsf, StbDecoderBudget, ::testing::ValuesIn(kStbHeavy),
+                         [](const ::testing::TestParamInfo<TsfSignature>& i) {
+                             std::string n(i.param.file);  // "tsf_S3_stb_oom.sf3" -> "oom"
+                             return n.substr(11, n.rfind('.') - 11);
+                         });
+
+// El control de la sonda: sin esto, un `malloc` que la sonda no intercepta deja los dos contadores en
+// cero y los tests de arriba pasan solos.
+TEST(StbDecoderBudgetProbe, SeesStbVorbisGoingToTheHeap) {
+    const std::vector<uint8_t> ogg = readFile("sine441.ogg", WMA_SF3_DECODER_CONTROL_DIR);
+    ASSERT_EQ(ogg.size(), 4969u);
+
+    tsf_ext_probe_reset();
+    int error = 0;
+    stb_vorbis* v = stb_vorbis_open_memory(ogg.data(), static_cast<int>(ogg.size()), &error, nullptr);
+    ASSERT_NE(v, nullptr) << "error " << error;
+    stb_vorbis_close(v);
+
+    EXPECT_GT(tsf_ext_probe_stb_heap_requests(), 0u);
+    EXPECT_GT(tsf_ext_probe_largest_request(), 0u);
+}
+
+// El otro lado del limite: un Ogg legitimo decodifica dentro del buffer, y el buffer es el pedido mas
+// grande de la carga (el PCM del control es de 44 KB y tsf arranca con 256 KB). Los dos formatos que
+// decodifican Vorbis (`smpl` de SF3 y `smpo`) pasan por el. Bug que atrapa: un camino que sigue sin
+// buffer, o un buffer de otro tamaño.
+TEST(StbDecoderBudgetProbe, ALegitimateFontDecodesInsideTheOneMiBBuffer) {
+    const std::vector<uint8_t> ogg = readFile("sine441.ogg", WMA_SF3_DECODER_CONTROL_DIR);
+    ASSERT_EQ(ogg.size(), 4969u);
+
+    for (const char* smplId : {"smpl", "smpo"}) {
+        const std::vector<uint8_t> sf3 =
+            wrapAsSf3(ogg, /*oddSmpl=*/true, /*smplTail=*/0, /*eosAtSmplEnd=*/false, smplId);
+        tsf_ext_probe_reset();
+        tsf* f = tsf_load_memory(sf3.data(), static_cast<int>(sf3.size()));
+        ASSERT_NE(f, nullptr) << smplId;
+        tsf_close(f);
+
+        EXPECT_EQ(tsf_ext_probe_stb_heap_requests(), 0u) << smplId << ": stb_vorbis fue al heap";
+        EXPECT_EQ(tsf_ext_probe_largest_request(), kStbBufferBytes) << smplId;
+    }
+}
+
+// Un buffer del decoder por CARGA, no por Ogg: lo pide el primero y lo reusan los siguientes. La
+// semilla `legit_sf3_two_samples.sf3` (scripts/gen-fuzz-seeds.py) tiene dos `shdr` sobre el mismo Ogg,
+// y tsf decodifica uno por `shdr`. Bug que atrapa: un `tsf_decode_ogg` que pide (y suelta) su propio
+// MiB en cada muestra, que con un font de mil muestras son mil reservas de 1 MiB en la carga.
+TEST(StbDecoderBudgetProbe, AFontWithTwoOggSamplesAsksForTheDecoderBufferOnce) {
+    std::ifstream in(std::string(WMA_FUZZ_SEED_DIR) + "/legit_sf3_two_samples.sf3", std::ios::binary);
+    const std::vector<uint8_t> sf3((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ASSERT_FALSE(sf3.empty()) << "falta la semilla en " << WMA_FUZZ_SEED_DIR;
+
+    tsf_ext_probe_reset();
+    tsf* f = tsf_load_memory(sf3.data(), static_cast<int>(sf3.size()));
+    ASSERT_NE(f, nullptr);
+    tsf_close(f);
+
+    ASSERT_EQ(tsf_ext_probe_ogg_opens(), 2u) << "la semilla ya no decodifica dos Ogg: el test no prueba nada";
+    EXPECT_EQ(tsf_ext_probe_decoder_buffers(), 1u);
+    EXPECT_EQ(tsf_ext_probe_stb_heap_requests(), 0u) << "stb_vorbis fue al heap";
 }

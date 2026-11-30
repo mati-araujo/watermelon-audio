@@ -4385,7 +4385,11 @@ static int start_decoder(vorb *f)
    if (f->alloc.alloc_buffer) {
       assert(f->temp_offset == f->alloc.alloc_buffer_length_in_bytes);
       // check if there's enough temp memory so we don't error later
-      if (f->setup_offset + sizeof(*f) + f->temp_memory_required > (unsigned) f->temp_offset)
+      // watermelon-audio (REQ-048): setup_malloc y setup_temp_malloc redondean cada pedido a 8, y
+      // la suma no. En 32 bits sizeof(*f) es 4 mod 8, y con canales impares classify_mem tambien:
+      // el chequeo pasaba con 8 bytes de menos y decode_residue escribia sobre NULL. Test:
+      // core/tests/test_stb_vorbis_alloc_buffer.cpp.
+      if (f->setup_offset + ((sizeof(*f) + 7) & ~(size_t)7) + ((f->temp_memory_required + 7) & ~7u) > (unsigned) f->temp_offset)
          return error(f, VORBIS_outofmem);
    } else {
       f->work_buffer = setup_malloc(f, f->temp_memory_required);

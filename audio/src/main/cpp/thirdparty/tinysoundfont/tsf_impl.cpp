@@ -19,12 +19,102 @@
  * via `-w` in tinysoundfont.cmake.
  */
 #define STB_VORBIS_NO_STDIO
+
+#ifdef WMA_TSF_TEST_PROBES
+// REQ-048 S3: la sonda de asignaciones de los tests (ver tsf_ext.h). Intercepta el
+// `malloc` de stb_vorbis y los TSF_MALLOC/REALLOC de tsf sin tocar ninguno de los dos archivos.
+// Los headers que incluyen los dos van ANTES del #define: sus declaraciones de `malloc` no se
+// pueden reescribir. El producto no define WMA_TSF_TEST_PROBES.
+#include <assert.h>
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <atomic>
+
+namespace {
+std::atomic<size_t> gProbeLargest{0};
+std::atomic<size_t> gProbeStbHeapRequests{0};
+std::atomic<size_t> gProbeDecoderBuffers{0};
+// = TSF_VORBIS_BUFFER_SIZE de tsf.h, que todavia no se incluyo (static_assert abajo).
+constexpr size_t kProbeDecoderBufferBytes = 1024 * 1024;
+
+void probeSeen(size_t bytes) {
+    size_t seen = gProbeLargest.load();
+    while (bytes > seen && !gProbeLargest.compare_exchange_weak(seen, bytes)) {
+    }
+}
+void* probeStbMalloc(size_t bytes) {
+    ++gProbeStbHeapRequests;
+    probeSeen(bytes);
+    return malloc(bytes);
+}
+void* probeTsfMalloc(size_t bytes) {
+    probeSeen(bytes);
+    if (bytes == kProbeDecoderBufferBytes) ++gProbeDecoderBuffers;
+    return malloc(bytes);
+}
+void* probeTsfRealloc(void* ptr, size_t bytes) {
+    probeSeen(bytes);
+    return realloc(ptr, bytes);
+}
+}  // namespace
+
+#define TSF_MALLOC probeTsfMalloc
+#define TSF_REALLOC probeTsfRealloc
+#define TSF_FREE free
+#define malloc(bytes) probeStbMalloc(bytes)
+#endif
+
 #include "stb_vorbis.c"
+
+#ifdef WMA_TSF_TEST_PROBES
+#undef malloc
+// Cuantos Ogg abre tsf: el test de "un buffer por carga" tiene que saber que hubo mas de uno.
+namespace {
+std::atomic<size_t> gProbeOggOpens{0};
+stb_vorbis* probeOpenMemory(const unsigned char* data, int len, int* error,
+                            const stb_vorbis_alloc* alloc) {
+    ++gProbeOggOpens;
+    return stb_vorbis_open_memory(data, len, error, alloc);
+}
+}  // namespace
+#define stb_vorbis_open_memory probeOpenMemory
+#endif
 
 #define TSF_IMPLEMENTATION
 #include "tsf.h"
 
+#ifdef WMA_TSF_TEST_PROBES
+#undef stb_vorbis_open_memory
+#endif
+
 #include "tsf_ext.h"
+
+#ifdef WMA_TSF_TEST_PROBES
+static_assert(kProbeDecoderBufferBytes == TSF_VORBIS_BUFFER_SIZE,
+              "la sonda cuenta los buffers del decoder por su tamaño");
+extern "C" void tsf_ext_probe_reset(void) {
+    gProbeLargest = 0;
+    gProbeStbHeapRequests = 0;
+    gProbeDecoderBuffers = 0;
+    gProbeOggOpens = 0;
+}
+extern "C" size_t tsf_ext_probe_largest_request(void) { return gProbeLargest.load(); }
+extern "C" size_t tsf_ext_probe_stb_heap_requests(void) { return gProbeStbHeapRequests.load(); }
+extern "C" size_t tsf_ext_probe_decoder_buffers(void) { return gProbeDecoderBuffers.load(); }
+extern "C" size_t tsf_ext_probe_ogg_opens(void) { return gProbeOggOpens.load(); }
+extern "C" int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
+                                          int* lovel) {
+    if (!f || !lokey || !lovel || presetIndex < 0 || presetIndex >= f->presetNum) return 0;
+    const struct tsf_preset& p = f->presets[presetIndex];
+    if (regionIndex < 0 || regionIndex >= p.regionNum) return 0;
+    *lokey = p.regions[regionIndex].lokey;
+    *lovel = p.regions[regionIndex].lovel;
+    return 1;
+}
+#endif
 
 // Preset bank/program accessors (see tsf_ext.h). `struct tsf` / `struct
 // tsf_preset` are fully defined in this TU (TSF_IMPLEMENTATION), so we can read
