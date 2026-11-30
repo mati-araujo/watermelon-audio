@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -48,6 +49,8 @@ struct ActiveFont {
  *   - cleanupPending(): JNI thread after audio is paused
  */
 class SoundFontManager {
+    friend struct SoundFontManagerTestAccess;  // el test de parseFont (privado), sin API publica nueva
+
 public:
     /**
      * @brief Cached, immutable metadata for a single preset (AUD-4).
@@ -451,6 +454,9 @@ private:
     }
 
     ActiveFont* parseFont(const void* data, size_t size) {
+        // Un size > INT_MAX se volvia negativo (o un tamaño chico) al castear, y el lector de moduladores
+        // lo leia con el size_t crudo: se rechaza ANTES del cast (REQ-048 S4, D7).
+        if (!data || size > static_cast<size_t>(INT_MAX)) return nullptr;
         tsf* sf = nullptr;
         {
             std::lock_guard<std::mutex> lock(decodeMutex());
