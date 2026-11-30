@@ -58,17 +58,21 @@ struct Buses {
     }
 };
 
-/// El note-on de produccion, y despues el arranque corrido `startOffset` muestras. Con 0 es el
-/// mismo punto, pero pasa por el acotado de `add_start_offset`, que es por donde un font con
-/// moduladores de offset mueve la posicion.
+/// El note-on de produccion (que ya aplica el startAddrsOffset de los moduladores, por
+/// `add_start_offset`), y con `startOffset` != 0 el arranque se vuelve a poner en `startOffset`
+/// muestras desde el de la region. `add_start_offset` es ABSOLUTA (parte del offset de la region,
+/// no de donde quedo la voz): llamarla con 0 borraria lo que puso el modulador, asi que con 0 no se
+/// llama y la voz arranca donde la dejo produccion.
 inline int noteOnAt(tsf* f, const sfmod::ModulatorTable& table, int key, float vel,
                     float startOffset) {
     sfmod::channelNoteOnWithModulators(f, &table, 0, key, vel);
     tsf_ext_started_voice started[kMaxVoices];
     const int n = std::min(tsf_ext_voices_started_by_last_note_on(f, started, kMaxVoices),
                            kMaxVoices);
-    for (int i = 0; i < n; ++i) {
-        tsf_ext_voice_add_start_offset(f, started[i].voiceIndex, startOffset);
+    if (startOffset != 0.0f) {
+        for (int i = 0; i < n; ++i) {
+            tsf_ext_voice_add_start_offset(f, started[i].voiceIndex, startOffset);
+        }
     }
     return n;
 }

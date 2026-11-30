@@ -32,9 +32,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # De 1 a 80: 0 seria `-max_total_time=0`, que en libFuzzer es SIN limite, y mas de 80 no entra
+      # con la compilacion en los 90 minutos del job (el job moriria sin subir los hallazgos).
+      # `10#` lee "08" en decimal y no en octal.
       - name: Validar los minutos
         run: |
-          [[ "$MINUTES" =~ ^[0-9]{1,2}$ ]] || { echo "minutes tiene que ser un entero de 1 o 2 cifras"; exit 1; }
+          [[ "$MINUTES" =~ ^[0-9]{1,2}$ ]] && (( 10#$MINUTES >= 1 && 10#$MINUTES <= 80 )) \
+            || { echo "minutes tiene que ser un entero de 1 a 80 (vino: '$MINUTES')"; exit 1; }
 
       - name: Compilar el target
         run: |
@@ -57,7 +61,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/artifacts"
           "$RUNNER_TEMP/fuzz-build/fuzz/fuzz_tsf_load" "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/seeds" \
             -fork="$(nproc)" -ignore_crashes=0 -ignore_ooms=0 -ignore_timeouts=0 \
-            -max_total_time=$((MINUTES * 60)) -max_len=65536 -timeout=10 \
+            -max_total_time=$((10#$MINUTES * 60)) -max_len=65536 -timeout=10 \
             -rss_limit_mb=2048 -malloc_limit_mb=640 -detect_leaks=1 \
             -artifact_prefix="$RUNNER_TEMP/artifacts/" -print_final_stats=1
 
