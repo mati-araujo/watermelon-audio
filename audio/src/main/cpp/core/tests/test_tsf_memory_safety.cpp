@@ -156,6 +156,7 @@ class FontSamplesGuard : public ::testing::TestWithParam<GuardCase> {};
 
 TEST_P(FontSamplesGuard, AC_048_10_TheBufferHasAZeroSampleAfterTheLastOne) {
     const Exact font(GetParam().make());
+    const FillWithPattern fill;  // lo que tsf no escribe conserva 0xAA: la guarda tiene que ser un cero ESCRITO
     tsf* f = font.load();
     ASSERT_NE(f, nullptr) << GetParam().name;
     const float* samples = nullptr;
@@ -552,6 +553,55 @@ TEST_P(ShortRead, AC_048_11_EveryTruncatedStreamIsRejected) {
 INSTANTIATE_TEST_SUITE_P(Tsf, ShortRead, ::testing::Values(false, true),
                          [](const ::testing::TestParamInfo<bool>& i) { return i.param ? "sdta_last" : "pdta_last"; });
 
+// (8) Bug que atrapa: se ignoraba el retorno de `skip`. Un font completo con un chunk de relleno al final
+// que el stream no alcanza a saltar (cortado dentro de el) carga como si nada. Un chunk desconocido en cada
+// nivel donde tsf salta chunks: a nivel del `sfbk`, dentro de `sdta` y dentro de `pdta`.
+class ShortSkip : public ::testing::TestWithParam<int> {};
+
+TEST_P(ShortSkip, AC_048_11_AnUnskippableChunkRejectsTheFont) {
+    const Hydra h = hydra(singleSample([] { SampleDef s; s.end = 64; return s; }()));
+    const std::vector<uint8_t> junk(100, 0x55);
+    std::vector<uint8_t> bytes;
+    if (GetParam() == 0) {
+        std::vector<uint8_t> tail;
+        putChunk(tail, "JUNK", junk);
+        bytes = sfbk({infoList(), sdtaList("smpl", pcmRamp(64)), pdtaList(h), tail});
+    } else if (GetParam() == 1) {
+        std::vector<uint8_t> contents;
+        putChunk(contents, "smpl", pcmRamp(64));
+        putChunk(contents, "JUNK", junk);
+        bytes = sfbk({infoList(), pdtaList(h), listChunk("sdta", contents)});
+    } else {
+        std::vector<uint8_t> contents = hydraChunks(h);
+        putChunk(contents, "JUNK", junk);
+        bytes = sfbk({infoList(), sdtaList("smpl", pcmRamp(64)), listChunk("pdta", contents)});
+    }
+    const Exact exact(bytes);
+    const LeakCheck leak;
+
+    CutStream whole{exact.bytes.get(), exact.size, 0};
+    tsf_stream wholeStream{&whole, &cutRead, &cutSkip};
+    tsf* control = tsf_load(&wholeStream);
+    EXPECT_NE(control, nullptr) << "control: el font entero tiene que cargar";
+    if (control) {
+        tsf_close(control);
+    }
+
+    CutStream cut{exact.bytes.get(), exact.size - 50, 0};
+    tsf_stream cutStream{&cut, &cutRead, &cutSkip};
+    tsf* f = tsf_load(&cutStream);
+    EXPECT_EQ(f, nullptr) << "el chunk de relleno quedo cortado y el font cargo";
+    if (f) {
+        tsf_close(f);
+    }
+    EXPECT_EQ(leak.leaked(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(Tsf, ShortSkip, ::testing::Values(0, 1, 2),
+                         [](const ::testing::TestParamInfo<int>& i) {
+                             return i.param == 0 ? "sfbk_level" : i.param == 1 ? "in_sdta" : "in_pdta";
+                         });
+
 // (8) Bug que atrapa: `tsf_load_memory(buffer, -1)` toma `total = 0xFFFFFFFF` y lee hasta donde el
 // RIFF diga: con un buffer valido carga, y con uno corto lee fuera del buffer del llamador.
 class NegativeSize : public ::testing::TestWithParam<int> {};
@@ -568,6 +618,17 @@ TEST_P(NegativeSize, AC_048_11_TsfLoadMemoryRejectsIt) {
 INSTANTIATE_TEST_SUITE_P(Tsf, NegativeSize, ::testing::Values(-1, INT_MIN),
                          [](const ::testing::TestParamInfo<int>& i) { return i.param == -1 ? "minus_one" : "int_min"; });
 
+// (8) Bug que atrapa: sin buffer, `tsf_load_memory` leia desde NULL + pos.
+TEST(NegativeSize, AC_048_11_TsfLoadMemoryRejectsANullBuffer) {
+    const LeakCheck leak;
+    tsf* f = tsf_load_memory(nullptr, 100);
+    EXPECT_EQ(f, nullptr);
+    if (f) {
+        tsf_close(f);
+    }
+    EXPECT_EQ(leak.leaked(), 0);
+}
+
 // (8) Bug que atrapa: `parseFont` castea `size_t` a `int` sin mirar: 2^31 pasa a INT_MIN y 2^32 - 1 a -1, y
 // el font carga (y el lector de moduladores lee con el size_t crudo). Rechaza antes del cast, sin leer:
 // el buffer es chico y exacto. Se llama por `SoundFontManagerTestAccess` (friend, arriba): el unico llamador publico
@@ -579,6 +640,25 @@ TEST_P(ParseFontSize, AC_048_11_ASizeAboveIntMaxIsRejected) {
     SoundFontManager manager;
     const LeakCheck leak;
     ActiveFont* parsed = SoundFontManagerTestAccess::parseFont(manager, font.bytes.get(), GetParam());
+    EXPECT_EQ(parsed, nullptr);
+    if (parsed) {
+        tsf_close(parsed->sf);
+        delete parsed;
+    }
+    EXPECT_EQ(leak.leaked(), 0);
+}
+
+// (8) Bug que atrapa: un size de 2^32 + N pasa el cast a int como N, y tsf carga el font entero mientras el
+// lector de moduladores recibe el size_t crudo. Solo en 64 bits (en 32 el size_t no puede valer 2^32 + N).
+TEST(ParseFontSize, AC_048_11_ASizeThatWrapsToAValidIntIsRejected) {
+    if (sizeof(size_t) < 8) {
+        GTEST_SKIP() << "size_t de 32 bits";
+    }
+    const Exact font(tinySf2(64));
+    SoundFontManager manager;
+    const LeakCheck leak;
+    const uint64_t wrapped = (static_cast<uint64_t>(1) << 32) + font.size;
+    ActiveFont* parsed = SoundFontManagerTestAccess::parseFont(manager, font.bytes.get(), static_cast<size_t>(wrapped));
     EXPECT_EQ(parsed, nullptr);
     if (parsed) {
         tsf_close(parsed->sf);
