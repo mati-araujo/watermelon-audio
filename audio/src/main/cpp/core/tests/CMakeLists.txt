@@ -180,6 +180,7 @@ add_executable(core_tests
     test_soundfont_default_two_identity.cpp
     test_sf3_decode_baseline.cpp
     test_hostile_corpus.cpp
+    test_tsf_memory_safety.cpp
     test_stb_vorbis_alloc_buffer.cpp
     test_fuzz_seed_corpus.cpp
     test_soundfont_fine_tune_keytrack.cpp

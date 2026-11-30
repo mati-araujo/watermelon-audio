@@ -98,8 +98,6 @@ F9   tsf_F9_zone_inst_is_eoi.sf3          feb940d94db508bde0acf9ec52f3bf2bcedb0f
 # (numeracion del diseño de S3-S5) lo mueve a esta carpeta con su test.
 #
 # firma  archivo (en pending/)                  sha256                                                            artefacto                                      hoy (lo que lo mata)                                   etapa
-(4)   tsf_4_render_past_font_samples.sf2    15db29d33fb4d08197eed710642d72202dedeba8a033ba2dfbaf1b50c8ddb768  crash-fbfe1251de097735247f4e706276b748de0a1932  ASan HBO tsf_voice_render (input[fontSampleCount])     S4
-(7)   tsf_7_duplicate_pdta_leak.sf2         0de4018fdd64cf6e21eb069836ae23322e829db64ed488be82fdbbf98edc1488  leak-dcbde2eff8d7e5b64409dc820465b95fa11b2434   LSan: fuga en tsf_load (segundo LIST pdta)             S4
 (3)   tsf_3_same_ogg_per_shdr.sf3         7f0bd190c275990c9eb81beca5f37e0067b2d17876f50e1c8c3db8e1a5ec8c63  slow-unit-f46f99fbd887b44707a1bcc8a08165731311c9af  timeout (11,7 s): 513 shdr abren el mismo Ogg, 88 MiB  S5
 (10)  tsf_10_regions_product_timeout.sf2    86fd1b6b717a6e6140bdf3bff6d94c9063f72e9a523d5bc9ddd85cc61c9ebbd2  timeout-662957952da277773dd803547de4c6aaf36c776c  timeout en tsf_note_on: 257 x 513 zonas, ~130 k regiones  S5
 #
@@ -111,3 +109,11 @@ F9   tsf_F9_zone_inst_is_eoi.sf3          feb940d94db508bde0acf9ec52f3bf2bcedb0f
 # NO los alcanzo el fuzzer (ni en esa corrida ni en las de antes): (5), (8), (9) y (11). No se escriben a mano; quedan
 # para S4/S5 con fonts generados por script (los ACs .9 a .12 ya los piden asi), y para la corrida de 10 min de S5.
 
+# --- REQ-048 S4: la memoria de la carga (AC-048.10, AC-048.11; defectos (4) y (7)) ---
+#
+# Los dos reproductores de S3 que vivian en pending/, movidos aca con su test (test_hostile_corpus.cpp, que los
+# carga y los pasa por el camino del motor; el seed corpus del fuzzer los toma solo). Mismos bytes, mismo sha256.
+#
+# firma  archivo                               sha256                                                            artefacto                                       hoy (lo que lo mata)                                S4
+(4)   tsf_4_render_past_font_samples.sf2    15db29d33fb4d08197eed710642d72202dedeba8a033ba2dfbaf1b50c8ddb768  crash-fbfe1251de097735247f4e706276b748de0a1932  ASan HBO tsf_voice_render (input[fontSampleCount])  muestra de guarda
+(7)   tsf_7_duplicate_pdta_leak.sf2         0de4018fdd64cf6e21eb069836ae23322e829db64ed488be82fdbbf98edc1488  leak-dcbde2eff8d7e5b64409dc820465b95fa11b2434   LSan: fuga en tsf_load (segundo LIST pdta)          rechaza (D6)

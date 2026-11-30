@@ -385,14 +385,28 @@ TSFDEF tsf* tsf_load_filename(const char* filename)
 #endif
 
 struct tsf_stream_memory { const char* buffer; unsigned int total, pos; };
-static int tsf_stream_memory_read(void* data, void* ptr, unsigned int size) { struct tsf_stream_memory* m = (struct tsf_stream_memory*)data; if (size > m->total - m->pos) size = m->total - m->pos; TSF_MEMCPY(ptr, m->buffer+m->pos, size); m->pos += size; return size; }
-static int tsf_stream_memory_skip(void* data, unsigned int count) { struct tsf_stream_memory* m = (struct tsf_stream_memory*)data; if (m->pos + count > m->total) return 0; m->pos += count; return 1; }
+// watermelon-audio (REQ-048 S4, D7): `if (size)` evita un memcpy con buffer nulo (tsf_load_memory(NULL, 0)), UB aunque copie 0.
+static int tsf_stream_memory_read(void* data, void* ptr, unsigned int size) { struct tsf_stream_memory* m = (struct tsf_stream_memory*)data; if (size > m->total - m->pos) size = m->total - m->pos; if (size) TSF_MEMCPY(ptr, m->buffer+m->pos, size); m->pos += size; return size; }
+// watermelon-audio (REQ-048 S4, D7): `pos + count` daba la vuelta con un `count` cercano a 4 GB y el skip
+// "entraba" en el buffer; se compara contra lo que queda, que nunca es negativo (pos <= total).
+static int tsf_stream_memory_skip(void* data, unsigned int count) { struct tsf_stream_memory* m = (struct tsf_stream_memory*)data; if (count > m->total - m->pos) return 0; m->pos += count; return 1; }
 TSFDEF tsf* tsf_load_memory(const void* buffer, int size)
 {
 	struct tsf_stream stream = { TSF_NULL, &tsf_stream_memory_read, &tsf_stream_memory_skip };
 	struct tsf_stream_memory f = { 0, 0, 0 };
+	// watermelon-audio (REQ-048 S4, D7): un `size` negativo se volvia `total` = 4 GB (el RIFF decidia
+	// cuanto leer), y un RIFF que declara mas de lo que el buffer tiene dejaba que cada reserva siguiera
+	// lo que el archivo DICE. El `sfbk` se acota al stream: lo que declara el RIFF (sin su cabecera de 8
+	// bytes) tiene que caber en el buffer. Los hijos ya se acotan contra su padre (tsf_riffchunk_read).
+	if (!buffer || size < 0) return TSF_NULL;
+	if (size >= 8)
+	{
+		const unsigned char* b = (const unsigned char*)buffer;
+		tsf_u32 riffSize = (tsf_u32)b[4] | ((tsf_u32)b[5] << 8) | ((tsf_u32)b[6] << 16) | ((tsf_u32)b[7] << 24);
+		if (riffSize > (tsf_u32)size - 8) return TSF_NULL;
+	}
 	f.buffer = (const char*)buffer;
-	f.total = size;
+	f.total = (unsigned int)size;
 	stream.data = &f;
 	return tsf_load(&stream);
 }
@@ -420,16 +434,20 @@ struct tsf_hydra_imod { tsf_u16 modSrcOper, modDestOper; tsf_s16 modAmount; tsf_
 struct tsf_hydra_igen { tsf_u16 genOper; union tsf_hydra_genamount genAmount; };
 struct tsf_hydra_shdr { tsf_char20 sampleName; tsf_u32 start, end, startLoop, endLoop, sampleRate; tsf_u8 originalPitch; tsf_s8 pitchCorrection; tsf_u16 sampleLink, sampleType; };
 
-#define TSFR(FIELD) stream->read(stream->data, &i->FIELD, sizeof(i->FIELD));
-static void tsf_hydra_read_phdr(struct tsf_hydra_phdr* i, struct tsf_stream* stream) { TSFR(presetName) TSFR(preset) TSFR(bank) TSFR(presetBagNdx) TSFR(library) TSFR(genre) TSFR(morphology) }
-static void tsf_hydra_read_pbag(struct tsf_hydra_pbag* i, struct tsf_stream* stream) { TSFR(genNdx) TSFR(modNdx) }
-static void tsf_hydra_read_pmod(struct tsf_hydra_pmod* i, struct tsf_stream* stream) { TSFR(modSrcOper) TSFR(modDestOper) TSFR(modAmount) TSFR(modAmtSrcOper) TSFR(modTransOper) }
-static void tsf_hydra_read_pgen(struct tsf_hydra_pgen* i, struct tsf_stream* stream) { TSFR(genOper) TSFR(genAmount) }
-static void tsf_hydra_read_inst(struct tsf_hydra_inst* i, struct tsf_stream* stream) { TSFR(instName) TSFR(instBagNdx) }
-static void tsf_hydra_read_ibag(struct tsf_hydra_ibag* i, struct tsf_stream* stream) { TSFR(instGenNdx) TSFR(instModNdx) }
-static void tsf_hydra_read_imod(struct tsf_hydra_imod* i, struct tsf_stream* stream) { TSFR(modSrcOper) TSFR(modDestOper) TSFR(modAmount) TSFR(modAmtSrcOper) TSFR(modTransOper) }
-static void tsf_hydra_read_igen(struct tsf_hydra_igen* i, struct tsf_stream* stream) { TSFR(genOper) TSFR(genAmount) }
-static void tsf_hydra_read_shdr(struct tsf_hydra_shdr* i, struct tsf_stream* stream) { TSFR(sampleName) TSFR(start) TSFR(end) TSFR(startLoop) TSFR(endLoop) TSFR(sampleRate) TSFR(originalPitch) TSFR(pitchCorrection) TSFR(sampleLink) TSFR(sampleType) }
+// watermelon-audio (REQ-048 S4, D7): una lectura corta (archivo cortado, error de E/S) dejaba el registro
+// con lo que hubiera en el heap y se daba por leido. Ahora devuelve 0 y la carga se rechaza.
+// watermelon-audio (REQ-048 S4, D7): `read` devuelve lo que leyo; solo `size` es una lectura completa.
+static int tsf_stream_read_exact(struct tsf_stream* stream, void* ptr, unsigned int size) { return (unsigned int)stream->read(stream->data, ptr, size) == size; }
+#define TSFR(FIELD) if (!tsf_stream_read_exact(stream, &i->FIELD, sizeof(i->FIELD))) return 0;
+static int tsf_hydra_read_phdr(struct tsf_hydra_phdr* i, struct tsf_stream* stream) { TSFR(presetName) TSFR(preset) TSFR(bank) TSFR(presetBagNdx) TSFR(library) TSFR(genre) TSFR(morphology) return 1; }
+static int tsf_hydra_read_pbag(struct tsf_hydra_pbag* i, struct tsf_stream* stream) { TSFR(genNdx) TSFR(modNdx) return 1; }
+static int tsf_hydra_read_pmod(struct tsf_hydra_pmod* i, struct tsf_stream* stream) { TSFR(modSrcOper) TSFR(modDestOper) TSFR(modAmount) TSFR(modAmtSrcOper) TSFR(modTransOper) return 1; }
+static int tsf_hydra_read_pgen(struct tsf_hydra_pgen* i, struct tsf_stream* stream) { TSFR(genOper) TSFR(genAmount) return 1; }
+static int tsf_hydra_read_inst(struct tsf_hydra_inst* i, struct tsf_stream* stream) { TSFR(instName) TSFR(instBagNdx) return 1; }
+static int tsf_hydra_read_ibag(struct tsf_hydra_ibag* i, struct tsf_stream* stream) { TSFR(instGenNdx) TSFR(instModNdx) return 1; }
+static int tsf_hydra_read_imod(struct tsf_hydra_imod* i, struct tsf_stream* stream) { TSFR(modSrcOper) TSFR(modDestOper) TSFR(modAmount) TSFR(modAmtSrcOper) TSFR(modTransOper) return 1; }
+static int tsf_hydra_read_igen(struct tsf_hydra_igen* i, struct tsf_stream* stream) { TSFR(genOper) TSFR(genAmount) return 1; }
+static int tsf_hydra_read_shdr(struct tsf_hydra_shdr* i, struct tsf_stream* stream) { TSFR(sampleName) TSFR(start) TSFR(end) TSFR(startLoop) TSFR(endLoop) TSFR(sampleRate) TSFR(originalPitch) TSFR(pitchCorrection) TSFR(sampleLink) TSFR(sampleType) return 1; }
 #undef TSFR
 
 // watermelon-audio (REQ-048 S2, 2.2c): `padPending` = el ultimo hijo leido de este chunk tenia largo
@@ -532,23 +550,28 @@ static TSF_BOOL tsf_riffchunk_read(struct tsf_riffchunk* parent, struct tsf_riff
 {
 	TSF_BOOL IsRiff, IsList;
 	unsigned int idRead = 0;
+	// watermelon-audio (REQ-048 S4, D7): todas las lecturas de este lector son exactas (tsf_stream_read_exact): una
+	// lectura corta dejaba id/size a medio llenar y se tomaba por un chunk.
 	chunk->padPending = 0;
 	if (parent && parent->padPending && parent->size > 0)
 	{
-		if (!stream->read(stream->data, &chunk->id[0], 1)) return TSF_FALSE;
+		if (!tsf_stream_read_exact(stream, &chunk->id[0], 1)) return TSF_FALSE;
 		if (chunk->id[0] == 0) parent->size--; // el relleno
 		else idRead = 1;                         // escritor sin relleno: es el id del hermano
 	}
 	if (parent) parent->padPending = 0;
 	if (parent && sizeof(tsf_fourcc) + sizeof(tsf_u32) > parent->size) return TSF_FALSE;
-	if (!stream->read(stream->data, &chunk->id[idRead], sizeof(tsf_fourcc) - idRead) || *chunk->id <= ' ' || *chunk->id >= 'z') return TSF_FALSE;
-	if (!stream->read(stream->data, &chunk->size, sizeof(tsf_u32))) return TSF_FALSE;
+	if (!tsf_stream_read_exact(stream, &chunk->id[idRead], sizeof(tsf_fourcc) - idRead) || *chunk->id <= ' ' || *chunk->id >= 'z') return TSF_FALSE;
+	if (!tsf_stream_read_exact(stream, &chunk->size, sizeof(tsf_u32))) return TSF_FALSE;
 	if (parent && sizeof(tsf_fourcc) + sizeof(tsf_u32) + chunk->size > parent->size) return TSF_FALSE;
 	if (parent) parent->size -= sizeof(tsf_fourcc) + sizeof(tsf_u32) + chunk->size, parent->padPending = (tsf_u8)(chunk->size & 1);
 	IsRiff = TSF_FourCCEquals(chunk->id, "RIFF"), IsList = TSF_FourCCEquals(chunk->id, "LIST");
 	if (IsRiff && parent) return TSF_FALSE; //not allowed
 	if (!IsRiff && !IsList) return TSF_TRUE; //custom type without sub type
-	if (!stream->read(stream->data, &chunk->id, sizeof(tsf_fourcc)) || *chunk->id <= ' ' || *chunk->id >= 'z') return TSF_FALSE;
+	// watermelon-audio (REQ-048 S4, D7): un RIFF/LIST de menos de 4 bytes no tiene ni su tipo; restarlo daba la vuelta
+	// (~0xFFFFFFFC) y los hijos se acotaban contra ese largo, asi que cada reserva seguia lo que declaraba el hijo.
+	if (chunk->size < sizeof(tsf_fourcc)) return TSF_FALSE;
+	if (!tsf_stream_read_exact(stream, &chunk->id, sizeof(tsf_fourcc)) || *chunk->id <= ' ' || *chunk->id >= 'z') return TSF_FALSE;
 	chunk->size -= sizeof(tsf_fourcc);
 	return TSF_TRUE;
 }
@@ -819,9 +842,117 @@ static int tsf_hydra_valid(const struct tsf_hydra* hydra)
 	return 1;
 }
 
+// watermelon-audio (REQ-048 S4, D4): UN recorrido para contar y llenar las regiones de un preset. Antes
+// el conteo (en `tsf_load_presets`) no heredaba la zona global del preset ni la del instrumento
+// y el llenado si: `regionNum` sobraba y las regiones del final quedaban SIN escribir (memoria sin
+// inicializar que el render tomaba por regiones validas). Con `out` NULL solo cuenta; con `out` escribe
+// las mismas regiones, en el mismo orden, y devuelve cuantas. `regionNum` es lo que se escribio, y el
+// indice de region es el que reproduce el lector de moduladores (SoundFontModulatorReader.h).
+static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hydra_phdr* pphdr, unsigned int fontSampleCount, struct tsf_region* out)
+{
+	enum { GenInstrument = 41, GenSampleID = 53 };
+	int regionCount = 0;
+	struct tsf_hydra_pbag *ppbag, *ppbagEnd;
+	struct tsf_region globalRegion;
+	tsf_region_clear(&globalRegion, TSF_TRUE);
+
+	// Zones.
+	for (ppbag = hydra->pbags + pphdr->presetBagNdx, ppbagEnd = hydra->pbags + pphdr[1].presetBagNdx; ppbag != ppbagEnd; ppbag++)
+	{
+		struct tsf_hydra_pgen *ppgen, *ppgenEnd; struct tsf_hydra_inst *pinst; struct tsf_hydra_ibag *pibag, *pibagEnd; struct tsf_hydra_igen *pigen, *pigenEnd;
+		struct tsf_region presetRegion = globalRegion;
+		int hadGenInstrument = 0;
+
+		// Generators.
+		for (ppgen = hydra->pgens + ppbag->genNdx, ppgenEnd = hydra->pgens + ppbag[1].genNdx; ppgen != ppgenEnd; ppgen++)
+		{
+			// Instrument.
+			if (ppgen->genOper == GenInstrument)
+			{
+				struct tsf_region instRegion;
+				tsf_u16 whichInst = ppgen->genAmount.wordAmount;
+				// watermelon-audio (REQ-048 S2): `>= instNum - 1`, no `>= instNum`. El instrumento w se lee con el w+1 que
+				// cierra sus bags (`pinst[1]`): apuntar al terminal EOI leia un registro mas alla de `insts`. Igual en el
+				// lector de moduladores (`amount + 1 >= inst.count`), que replica este recorrido.
+				if (whichInst >= hydra->instNum - 1) continue;
+
+				tsf_region_clear(&instRegion, TSF_FALSE);
+				pinst = &hydra->insts[whichInst];
+				for (pibag = hydra->ibags + pinst->instBagNdx, pibagEnd = hydra->ibags + pinst[1].instBagNdx; pibag != pibagEnd; pibag++)
+				{
+					// Generators.
+					struct tsf_region zoneRegion = instRegion;
+					int hadSampleID = 0;
+					for (pigen = hydra->igens + pibag->instGenNdx, pigenEnd = hydra->igens + pibag[1].instGenNdx; pigen != pigenEnd; pigen++)
+					{
+						if (pigen->genOper == GenSampleID)
+						{
+							struct tsf_hydra_shdr* pshdr;
+
+							//preset region key and vel ranges are a filter for the zone regions
+							if (zoneRegion.hikey < presetRegion.lokey || zoneRegion.lokey > presetRegion.hikey) continue;
+							if (zoneRegion.hivel < presetRegion.lovel || zoneRegion.lovel > presetRegion.hivel) continue;
+							if (presetRegion.lokey > zoneRegion.lokey) zoneRegion.lokey = presetRegion.lokey;
+							if (presetRegion.hikey < zoneRegion.hikey) zoneRegion.hikey = presetRegion.hikey;
+							if (presetRegion.lovel > zoneRegion.lovel) zoneRegion.lovel = presetRegion.lovel;
+							if (presetRegion.hivel < zoneRegion.hivel) zoneRegion.hivel = presetRegion.hivel;
+
+							//sum regions
+							tsf_region_operator(&zoneRegion, 0, TSF_NULL, &presetRegion);
+
+							// EG times need to be converted from timecents to seconds.
+							tsf_region_envtosecs(&zoneRegion.ampenv, TSF_TRUE);
+							tsf_region_envtosecs(&zoneRegion.modenv, TSF_FALSE);
+
+							// LFO times need to be converted from timecents to seconds.
+							zoneRegion.delayModLFO = (zoneRegion.delayModLFO < -11950.0f ? 0.0f : tsf_timecents2Secsf(zoneRegion.delayModLFO));
+							zoneRegion.delayVibLFO = (zoneRegion.delayVibLFO < -11950.0f ? 0.0f : tsf_timecents2Secsf(zoneRegion.delayVibLFO));
+
+							// Fixup sample positions
+							pshdr = &hydra->shdrs[pigen->genAmount.wordAmount];
+							zoneRegion.offset += pshdr->start;
+							zoneRegion.end += pshdr->end;
+							zoneRegion.loop_start += pshdr->startLoop;
+							zoneRegion.loop_end += pshdr->endLoop;
+							if (pshdr->endLoop > 0) zoneRegion.loop_end -= 1;
+							if (zoneRegion.loop_end > fontSampleCount) zoneRegion.loop_end = fontSampleCount;
+							if (zoneRegion.pitch_keycenter == -1) zoneRegion.pitch_keycenter = pshdr->originalPitch;
+							zoneRegion.tune += pshdr->pitchCorrection;
+							zoneRegion.sample_rate = pshdr->sampleRate;
+							if (zoneRegion.end && zoneRegion.end < fontSampleCount) zoneRegion.end++;
+							else zoneRegion.end = fontSampleCount;
+
+							if (out) out[regionCount] = zoneRegion;
+							regionCount++;
+							hadSampleID = 1;
+						}
+						else tsf_region_operator(&zoneRegion, pigen->genOper, &pigen->genAmount, TSF_NULL);
+					}
+
+					// Handle instrument's global zone.
+					if (pibag == hydra->ibags + pinst->instBagNdx && !hadSampleID)
+						instRegion = zoneRegion;
+
+					// Modulators (TODO)
+					//if (ibag->instModNdx < ibag[1].instModNdx) addUnsupportedOpcode("any modulator");
+				}
+				hadGenInstrument = 1;
+			}
+			else tsf_region_operator(&presetRegion, ppgen->genOper, &ppgen->genAmount, TSF_NULL);
+		}
+
+		// Modulators (TODO)
+		//if (pbag->modNdx < pbag[1].modNdx) addUnsupportedOpcode("any modulator");
+
+		// Handle preset's global zone.
+		if (ppbag == hydra->pbags + pphdr->presetBagNdx && !hadGenInstrument)
+			globalRegion = presetRegion;
+	}
+	return regionCount;
+}
+
 static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int fontSampleCount)
 {
-	enum { GenInstrument = 41, GenKeyRange = 43, GenVelRange = 44, GenSampleID = 53 };
 	// Read each preset.
 	struct tsf_hydra_phdr *pphdr, *pphdrMax;
 	res->presetNum = hydra->phdrNum - 1;
@@ -830,11 +961,9 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 	else { int i; for (i = 0; i != res->presetNum; i++) res->presets[i].regions = TSF_NULL; }
 	for (pphdr = hydra->phdrs, pphdrMax = pphdr + hydra->phdrNum - 1; pphdr != pphdrMax; pphdr++)
 	{
-		int sortedIndex = 0, region_index = 0;
+		int sortedIndex = 0;
 		struct tsf_hydra_phdr *otherphdr;
 		struct tsf_preset* preset;
-		struct tsf_hydra_pbag *ppbag, *ppbagEnd;
-		struct tsf_region globalRegion;
 		for (otherphdr = hydra->phdrs; otherphdr != pphdrMax; otherphdr++)
 		{
 			if (otherphdr == pphdr || otherphdr->bank > pphdr->bank) continue;
@@ -849,37 +978,8 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 		preset->presetName[sizeof(preset->presetName)-1] = '\0'; //should be zero terminated in source file but make sure
 		preset->bank = pphdr->bank;
 		preset->preset = pphdr->preset;
-		preset->regionNum = 0;
-
-		//count regions covered by this preset
-		for (ppbag = hydra->pbags + pphdr->presetBagNdx, ppbagEnd = hydra->pbags + pphdr[1].presetBagNdx; ppbag != ppbagEnd; ppbag++)
-		{
-			unsigned char plokey = 0, phikey = 127, plovel = 0, phivel = 127;
-			struct tsf_hydra_pgen *ppgen, *ppgenEnd; struct tsf_hydra_inst *pinst; struct tsf_hydra_ibag *pibag, *pibagEnd; struct tsf_hydra_igen *pigen, *pigenEnd;
-			for (ppgen = hydra->pgens + ppbag->genNdx, ppgenEnd = hydra->pgens + ppbag[1].genNdx; ppgen != ppgenEnd; ppgen++)
-			{
-				if (ppgen->genOper == GenKeyRange) { plokey = ppgen->genAmount.range.lo; phikey = ppgen->genAmount.range.hi; continue; }
-				if (ppgen->genOper == GenVelRange) { plovel = ppgen->genAmount.range.lo; phivel = ppgen->genAmount.range.hi; continue; }
-				if (ppgen->genOper != GenInstrument) continue;
-				// watermelon-audio (REQ-048 S2): `>= instNum - 1`, no `>= instNum`. El instrumento w se
-				// lee con el w+1 que cierra sus bags (`pinst[1]`): apuntar al terminal EOI leia un
-				// registro mas alla de `insts`. Igual en el llenado, abajo, y en el lector de
-				// moduladores (`amount + 1 >= inst.count`), que replica este recorrido.
-				if (ppgen->genAmount.wordAmount >= hydra->instNum - 1) continue;
-				pinst = hydra->insts + ppgen->genAmount.wordAmount;
-				for (pibag = hydra->ibags + pinst->instBagNdx, pibagEnd = hydra->ibags + pinst[1].instBagNdx; pibag != pibagEnd; pibag++)
-				{
-					unsigned char ilokey = 0, ihikey = 127, ilovel = 0, ihivel = 127;
-					for (pigen = hydra->igens + pibag->instGenNdx, pigenEnd = hydra->igens + pibag[1].instGenNdx; pigen != pigenEnd; pigen++)
-					{
-						if (pigen->genOper == GenKeyRange) { ilokey = pigen->genAmount.range.lo; ihikey = pigen->genAmount.range.hi; continue; }
-						if (pigen->genOper == GenVelRange) { ilovel = pigen->genAmount.range.lo; ihivel = pigen->genAmount.range.hi; continue; }
-						if (pigen->genOper == GenSampleID && ihikey >= plokey && ilokey <= phikey && ihivel >= plovel && ilovel <= phivel) preset->regionNum++;
-					}
-				}
-			}
-		}
-
+		// watermelon-audio (REQ-048 S4, D4): se cuenta y se llena con el mismo recorrido.
+		preset->regionNum = tsf_preset_regions(hydra, pphdr, fontSampleCount, TSF_NULL);
 		preset->regions = (struct tsf_region*)TSF_MALLOC(preset->regionNum * sizeof(struct tsf_region));
 		if (!preset->regions)
 		{
@@ -887,97 +987,7 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 			TSF_FREE(res->presets);
 			return 0;
 		}
-		tsf_region_clear(&globalRegion, TSF_TRUE);
-
-		// Zones.
-		for (ppbag = hydra->pbags + pphdr->presetBagNdx, ppbagEnd = hydra->pbags + pphdr[1].presetBagNdx; ppbag != ppbagEnd; ppbag++)
-		{
-			struct tsf_hydra_pgen *ppgen, *ppgenEnd; struct tsf_hydra_inst *pinst; struct tsf_hydra_ibag *pibag, *pibagEnd; struct tsf_hydra_igen *pigen, *pigenEnd;
-			struct tsf_region presetRegion = globalRegion;
-			int hadGenInstrument = 0;
-
-			// Generators.
-			for (ppgen = hydra->pgens + ppbag->genNdx, ppgenEnd = hydra->pgens + ppbag[1].genNdx; ppgen != ppgenEnd; ppgen++)
-			{
-				// Instrument.
-				if (ppgen->genOper == GenInstrument)
-				{
-					struct tsf_region instRegion;
-					tsf_u16 whichInst = ppgen->genAmount.wordAmount;
-					if (whichInst >= hydra->instNum - 1) continue; // watermelon-audio (REQ-048 S2): ver el conteo, arriba
-
-					tsf_region_clear(&instRegion, TSF_FALSE);
-					pinst = &hydra->insts[whichInst];
-					for (pibag = hydra->ibags + pinst->instBagNdx, pibagEnd = hydra->ibags + pinst[1].instBagNdx; pibag != pibagEnd; pibag++)
-					{
-						// Generators.
-						struct tsf_region zoneRegion = instRegion;
-						int hadSampleID = 0;
-						for (pigen = hydra->igens + pibag->instGenNdx, pigenEnd = hydra->igens + pibag[1].instGenNdx; pigen != pigenEnd; pigen++)
-						{
-							if (pigen->genOper == GenSampleID)
-							{
-								struct tsf_hydra_shdr* pshdr;
-
-								//preset region key and vel ranges are a filter for the zone regions
-								if (zoneRegion.hikey < presetRegion.lokey || zoneRegion.lokey > presetRegion.hikey) continue;
-								if (zoneRegion.hivel < presetRegion.lovel || zoneRegion.lovel > presetRegion.hivel) continue;
-								if (presetRegion.lokey > zoneRegion.lokey) zoneRegion.lokey = presetRegion.lokey;
-								if (presetRegion.hikey < zoneRegion.hikey) zoneRegion.hikey = presetRegion.hikey;
-								if (presetRegion.lovel > zoneRegion.lovel) zoneRegion.lovel = presetRegion.lovel;
-								if (presetRegion.hivel < zoneRegion.hivel) zoneRegion.hivel = presetRegion.hivel;
-
-								//sum regions
-								tsf_region_operator(&zoneRegion, 0, TSF_NULL, &presetRegion);
-
-								// EG times need to be converted from timecents to seconds.
-								tsf_region_envtosecs(&zoneRegion.ampenv, TSF_TRUE);
-								tsf_region_envtosecs(&zoneRegion.modenv, TSF_FALSE);
-
-								// LFO times need to be converted from timecents to seconds.
-								zoneRegion.delayModLFO = (zoneRegion.delayModLFO < -11950.0f ? 0.0f : tsf_timecents2Secsf(zoneRegion.delayModLFO));
-								zoneRegion.delayVibLFO = (zoneRegion.delayVibLFO < -11950.0f ? 0.0f : tsf_timecents2Secsf(zoneRegion.delayVibLFO));
-
-								// Fixup sample positions
-								pshdr = &hydra->shdrs[pigen->genAmount.wordAmount];
-								zoneRegion.offset += pshdr->start;
-								zoneRegion.end += pshdr->end;
-								zoneRegion.loop_start += pshdr->startLoop;
-								zoneRegion.loop_end += pshdr->endLoop;
-								if (pshdr->endLoop > 0) zoneRegion.loop_end -= 1;
-								if (zoneRegion.loop_end > fontSampleCount) zoneRegion.loop_end = fontSampleCount;
-								if (zoneRegion.pitch_keycenter == -1) zoneRegion.pitch_keycenter = pshdr->originalPitch;
-								zoneRegion.tune += pshdr->pitchCorrection;
-								zoneRegion.sample_rate = pshdr->sampleRate;
-								if (zoneRegion.end && zoneRegion.end < fontSampleCount) zoneRegion.end++;
-								else zoneRegion.end = fontSampleCount;
-
-								preset->regions[region_index] = zoneRegion;
-								region_index++;
-								hadSampleID = 1;
-							}
-							else tsf_region_operator(&zoneRegion, pigen->genOper, &pigen->genAmount, TSF_NULL);
-						}
-
-						// Handle instrument's global zone.
-						if (pibag == hydra->ibags + pinst->instBagNdx && !hadSampleID)
-							instRegion = zoneRegion;
-
-						// Modulators (TODO)
-						//if (ibag->instModNdx < ibag[1].instModNdx) addUnsupportedOpcode("any modulator");
-					}
-					hadGenInstrument = 1;
-				}
-				else tsf_region_operator(&presetRegion, ppgen->genOper, &ppgen->genAmount, TSF_NULL);
-			}
-
-			// Modulators (TODO)
-			//if (pbag->modNdx < pbag[1].modNdx) addUnsupportedOpcode("any modulator");
-
-			// Handle preset's global zone.
-			if (ppbag == hydra->pbags + pphdr->presetBagNdx && !hadGenInstrument)
-				globalRegion = presetRegion;
-		}
+		tsf_preset_regions(hydra, pphdr, fontSampleCount, preset->regions);
 	}
 	return 1;
 }
@@ -993,7 +1003,7 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 
 static int tsf_decode_ogg(const tsf_u8 *pSmpl, const tsf_u8 *pSmplEnd, float** pRes, tsf_u32* pResNum, tsf_u32* pResMax, tsf_u32 resInitial, char** pVorbisBuffer)
 {
-	float *res = *pRes, *oldres; tsf_u32 resNum = *pResNum; tsf_u32 resMax = *pResMax; stb_vorbis *v;
+	float *res = *pRes; tsf_u32 resNum = *pResNum; tsf_u32 resMax = *pResMax; stb_vorbis *v;
 	stb_vorbis_alloc vorbisMem;
 
 	// El unico punto donde se reserva la memoria del decoder.
@@ -1028,14 +1038,19 @@ static int tsf_decode_ogg(const tsf_u8 *pSmpl, const tsf_u8 *pSmplEnd, float** p
 		if (resNum > resMax)
 		{
 			do { resMax += (resMax ? (resMax < 1048576 ? resMax : 1048576) : resInitial); } while (resNum > resMax);
-			oldres = res;
-			res = (float*)TSF_REALLOC(res, resMax * sizeof(float));
-			if (!res) { TSF_FREE(oldres); stb_vorbis_close(v); return 0; }
+			// watermelon-audio (REQ-048 S4, 4.9): `*pRes` es el unico dueno del buffer y siempre apunta a
+			// uno valido. Antes el puntero nuevo se publicaba al final: un realloc que fallaba liberaba el
+			// viejo y el llamador (que libera lo que tiene en `*pRes`) lo liberaba otra vez, y uno que
+			// crecia y despues fallaba el decoder dejaba al llamador con el puntero ya liberado. Si el
+			// realloc falla el buffer anterior sigue siendo valido y lo libera el llamador, una vez.
+			float* grown = (float*)TSF_REALLOC(res, resMax * sizeof(float));
+			if (!grown) { stb_vorbis_close(v); return 0; }
+			res = *pRes = grown; *pResMax = resMax;
 		}
 		TSF_MEMCPY(res + resNum - n_samples, outputs[0], n_samples * sizeof(float));
+		*pResNum = resNum;
 	}
 	stb_vorbis_close(v);
-	*pRes = res; *pResNum = resNum; *pResMax = resMax;
 	return 1;
 }
 
@@ -1136,7 +1151,8 @@ static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned in
 	tsf_u32 resNum, resMax; float* oldres;
 	*pSmplCount = chunkSmpl->size;
 	*pRawBuffer = (void*)TSF_MALLOC(*pSmplCount);
-	if (!*pRawBuffer || !stream->read(stream->data, *pRawBuffer, chunkSmpl->size)) return 0;
+	// watermelon-audio (REQ-048 S4, D7): la lectura corta rechaza (antes se tomaba como buena).
+	if (!*pRawBuffer || !tsf_stream_read_exact(stream, *pRawBuffer, chunkSmpl->size)) return 0;
 	if (chunkSmpl->id[3] != 'o') return 1;
 
 	// Decode custom .sfo 'smpo' format where all samples are in a single ogg stream
@@ -1147,12 +1163,13 @@ static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned in
 	*pSmplCount = resNum;
 	return (*pFloatBuffer ? 1 : 0);
 	#else
+	// watermelon-audio (REQ-048 S4, D7): rama sin SF3 (lectura exacta, buffer propio; nunca se compila en los targets que shippeamos).
 	// Inline convert the samples from short to float
 	float *res, *out; const short *in;
 	(void)pRawBuffer; (void)pVorbisBuffer;
 	*pSmplCount = chunkSmpl->size / (unsigned int)sizeof(short);
 	*pFloatBuffer = (float*)TSF_MALLOC(*pSmplCount * sizeof(float));
-	if (!*pFloatBuffer || !stream->read(stream->data, *pFloatBuffer, chunkSmpl->size)) return 0;
+	if (!*pFloatBuffer || !tsf_stream_read_exact(stream, *pFloatBuffer, chunkSmpl->size)) return 0;
 	for (res = *pFloatBuffer, out = res + *pSmplCount, in = (short*)res + *pSmplCount; out != res;)
 		*(--out) = (float)(*(--in) / 32767.0);
 	return 1;
@@ -1608,6 +1625,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	float* floatBuffer = TSF_NULL;
 	char* vorbisBuffer = TSF_NULL; // watermelon-audio (REQ-048 S3, D1): ver tsf_decode_ogg
 	tsf_u32 smplCount = 0;
+	int pdtaSeen = 0; // watermelon-audio (REQ-048 S4, D6)
 
 	if (!tsf_riffchunk_read(TSF_NULL, &chunkHead, stream) || !TSF_FourCCEquals(chunkHead.id, "sfbk"))
 	{
@@ -1622,15 +1640,21 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 		struct tsf_riffchunk chunk;
 		if (TSF_FourCCEquals(chunkList.id, "pdta"))
 		{
+			// watermelon-audio (REQ-048 S4, D6): un segundo `LIST pdta` reservaba los nueve chunks de nuevo y
+			// pisaba los punteros del primero (fuga); un font con dos hydras no es un font.
+			if (pdtaSeen) goto out_of_memory;
+			pdtaSeen = 1;
 			while (tsf_riffchunk_read(&chunkList, &chunk, stream))
 			{
 				#define HandleChunk(chunkName) (TSF_FourCCEquals(chunk.id, #chunkName) && !(chunk.size % chunkName##SizeInFile)) \
 					{ \
 						int num = chunk.size / chunkName##SizeInFile, i; \
+						/* watermelon-audio (REQ-048 S4, D6): un chunk repetido pisaba el puntero del primero (fuga). */ \
+						if (hydra.chunkName##s) goto out_of_memory; \
 						hydra.chunkName##Num = num; \
 						hydra.chunkName##s = (struct tsf_hydra_##chunkName*)TSF_MALLOC(num * sizeof(struct tsf_hydra_##chunkName)); \
 						if (!hydra.chunkName##s) goto out_of_memory; \
-						for (i = 0; i < num; ++i) tsf_hydra_read_##chunkName(&hydra.chunkName##s[i], stream); \
+						for (i = 0; i < num; ++i) if (!tsf_hydra_read_##chunkName(&hydra.chunkName##s[i], stream)) goto out_of_memory; \
 					}
 				enum
 				{
@@ -1641,7 +1665,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 				if      HandleChunk(phdr) else if HandleChunk(pbag) else if HandleChunk(pmod)
 				else if HandleChunk(pgen) else if HandleChunk(inst) else if HandleChunk(ibag)
 				else if HandleChunk(imod) else if HandleChunk(igen) else if HandleChunk(shdr)
-				else stream->skip(stream->data, chunk.size);
+				else if (!stream->skip(stream->data, chunk.size)) goto out_of_memory; // watermelon-audio (REQ-048 S4, D7)
 				#undef HandleChunk
 			}
 		}
@@ -1657,10 +1681,10 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 				{
 					if (!tsf_load_samples(&rawBuffer, &floatBuffer, &smplCount, &chunk, stream, &vorbisBuffer)) goto out_of_memory;
 				}
-				else stream->skip(stream->data, chunk.size);
+				else if (!stream->skip(stream->data, chunk.size)) goto out_of_memory; // watermelon-audio (REQ-048 S4, D7)
 			}
 		}
-		else stream->skip(stream->data, chunkList.size);
+		else if (!stream->skip(stream->data, chunkList.size)) goto out_of_memory; // watermelon-audio (REQ-048 S4, D7)
 	}
 	if (!hydra.phdrs || !hydra.pbags || !hydra.pmods || !hydra.pgens || !hydra.insts || !hydra.ibags || !hydra.imods || !hydra.igens || !hydra.shdrs)
 	{
@@ -1679,6 +1703,18 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 		#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
 		if (!floatBuffer && !tsf_decode_sf3_samples(rawBuffer, &floatBuffer, &smplCount, &hydra, &vorbisBuffer)) goto out_of_memory;
 		#endif
+		// watermelon-audio (REQ-048 S4, D5): UN solo paso de cierre para SF2, SF3 y smpo. El render lee
+		// `input[pos + 1]` al interpolar la ultima muestra (`input[fontSampleCount]`): `fontSamples` mide
+		// una muestra mas, la de guarda, en cero; `fontSampleCount` NO cambia (las regiones cierran ahi).
+		// Un font sin muestras (un `smpo` que decodifica 0 frames) no se carga: el render dejaba la
+		// posicion en `end - 1 = -1`.
+		if (smplCount == 0) goto out_of_memory;
+		{
+			float* guarded = (float*)TSF_REALLOC(floatBuffer, ((size_t)smplCount + 1) * sizeof(float));
+			if (!guarded) goto out_of_memory;
+			floatBuffer = guarded;
+			floatBuffer[smplCount] = 0.0f;
+		}
 		res = (tsf*)TSF_MALLOC(sizeof(tsf));
 		if (res) TSF_MEMSET(res, 0, sizeof(tsf));
 		if (!res || !tsf_load_presets(res, &hydra, smplCount)) goto out_of_memory;
