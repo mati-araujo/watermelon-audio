@@ -835,8 +835,9 @@ static void tsf_budget_init(struct tsf_load_budget* b, tsf_u64 riffSize)
 	b->ceiling = TSF_LOAD_CEILING();
 	for (i = 0; i != TSF_BUDGET_CATEGORIES; i++) b->limit[i] = b->ceiling;
 	b->limit[TSF_BUDGET_STB] = TSF_VORBIS_BUFFER_SIZE;
-	// D8: bytes de regiones <= max(16 MiB, el archivo). `riffSize` no cuenta los 8 bytes del encabezado y D7 lo acota al stream.
-	b->limit[TSF_BUDGET_REGIONS] = (riffSize + 8 > TSF_LOAD_REGION_BYTES_FLOOR ? riffSize + 8 : TSF_LOAD_REGION_BYTES_FLOOR);
+	// D8: bytes de regiones <= max(16 MiB, el archivo). `riffSize` es el `chunkHead.size` de `tsf_load`: ya descuenta el tipo «sfbk» (4)
+	// y no cuenta «RIFF» ni el largo (8), asi que el archivo mide `riffSize + 12`.
+	b->limit[TSF_BUDGET_REGIONS] = (riffSize + 12 > TSF_LOAD_REGION_BYTES_FLOOR ? riffSize + 12 : TSF_LOAD_REGION_BYTES_FLOOR);
 	b->visitLimit = TSF_LOAD_VISITS_FLOOR;
 }
 
