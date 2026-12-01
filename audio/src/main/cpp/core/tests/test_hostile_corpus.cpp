@@ -230,6 +230,8 @@ const TsfSignature kTsfSignatures[] = {
     {"tsf_F9_ibag_gen_past_igen.sf2", "F9: el ultimo ibag cierra mas alla de igen"},
     {"tsf_F10_sampleid_past_shdr.sf2", "F10: sampleID al EOS y mas alla de shdr"},
     {"tsf_F10_tsf123_sampleid.sf2", "F10 / TinySoundFont #123: sampleID 0x7FFF"},
+    {"tsf_3_same_ogg_per_shdr.sf3", "(3) (S5): 513 shdr abren el mismo Ogg (88 MiB, 11,7 s): presupuesto de floats"},
+    {"tsf_10_regions_product_timeout.sf2", "(10) (S5): 257 x 513 zonas, ~130 k regiones: presupuesto de regiones y de visitas"},
 };
 
 class HostileTsfCorpus : public ::testing::TestWithParam<TsfSignature> {};

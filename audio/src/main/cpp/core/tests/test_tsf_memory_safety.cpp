@@ -712,10 +712,12 @@ TEST(NegativeSize, AC_048_11_TsfLoadMemoryRejectsANullBuffer) {
 // Casos: 0 = INT_MAX + 1, 1 = 0xFFFFFFFF, 2 = size_t(-1). Ojo: estos tres los rechaza tsf igual (un `size`
 // negativo) aunque se quite el chequeo `size > INT_MAX` de parseFont; solo guardan que el cast no se vuelva a
 // usar sin mirar. El que depende de ese chequeo es ASizeThatWrapsToAValidIntIsRejected (2^32 + N, solo 64 bits).
-// (8) Bug que atrapa: `parseFont` castea `size_t` a `int` sin mirar: 2^31 pasa a INT_MIN y 2^32 - 1 a -1, y
-// el font carga (y el lector de moduladores lee con el size_t crudo). Rechaza antes del cast, sin leer:
-// el buffer es chico y exacto. Se llama por `SoundFontManagerTestAccess` (friend, arriba): el unico llamador publico
-// con un tamaño > INT_MAX es un archivo de mas de 2 GB, que un test no puede mapear.
+// (8) Lo que afirma: con un size > INT_MAX `parseFont` devuelve NULL, sin leer (el buffer es chico y exacto).
+// Con 2^31 y 2^32 - 1 el cast da INT_MIN y -1, que `tsf_load_memory` rechaza por si solo: el test no distingue
+// si ataja el chequeo de `parseFont` o el de tsf (ver el «Ojo»). El bug que `parseFont` evita (castear `size_t` a
+// `int` sin mirar y que el lector de moduladores lea con el size_t crudo) solo es observable con 2^32 + N, abajo.
+// Se llama por `SoundFontManagerTestAccess` (friend, arriba): el unico llamador publico con un tamaño > INT_MAX
+// es un archivo de mas de 2 GB, que un test no puede mapear.
 class ParseFontSize : public ::testing::TestWithParam<size_t> {};
 
 TEST_P(ParseFontSize, AC_048_11_ASizeAboveIntMaxIsRejected) {
