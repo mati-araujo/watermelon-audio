@@ -76,6 +76,14 @@ inline bool isFourCC(const std::uint8_t* d, const char* cc) {
     return std::memcmp(d, cc, 4) == 0;
 }
 
+/// Dónde empieza el hermano de un chunk de `size` bytes cuyo cuerpo termina en `bodyEnd`, dentro de un padre que termina en `parentEnd`.
+/// LA MISMA regla que `tsf_riffchunk_read` (tsf.h, S2 2.2c y S4): tras un chunk de largo impar el byte siguiente es el relleno SÓLO si
+/// es cero y el padre todavía tiene bytes; si no, es el primer byte del id del hermano (el escritor que no rellena). Saltearlo siempre
+/// hacía que el lector leyera un hydra que tsf no vio.
+inline std::size_t siblingOffset(const std::uint8_t* d, std::size_t bodyEnd, std::size_t parentEnd, std::uint32_t size) {
+    return ((size & 1) && bodyEnd < parentEnd && d[bodyEnd] == 0) ? bodyEnd + 1 : bodyEnd;
+}
+
 /** Un chunk localizado dentro del `LIST pdta`. */
 struct Span {
     const std::uint8_t* begin = nullptr;
@@ -109,10 +117,12 @@ inline std::uint64_t hydraRecordCount(const Hydra& h) {
 
 /**
  * REQ-048 S5, D13 (defecto (11)): lo que el lector y la tabla pueden copiar, hacer y reservar a partir de un font que tsf aceptó.
- * Los tres límites se chequean ANTES de copiar, resolver o reservar; si uno se pasa, `exceeded` queda en `true` y la carga se
+ * Los tres límites se chequean ANTES de copiar, resolver o reservar (y las visitas del lector, antes de cada iteración); si uno se pasa, `exceeded` queda en `true` y la carga se
  * rechaza (`SoundFontManager::parseFont`).
  *  - copiados: Σ de moduladores copiados (los de cada región Y cada materialización de una zona global) ≤ max(1 M, 64 × registros)
  *  - trabajo de `resolve`: Σ (|base al entrar| × |incoming| + |incoming|²) ≤ max(16 M, 64 × registros del hydra)
+ *  - visitas del lector: cada iteración de pbag, pgen, ibag e igen ≤ max(1 M, 64 × registros), el límite de tsf (D8) sobre lo que el
+ *    LECTOR recorre
  *  - memoria: COTA SUPERIOR de los bytes que reservan los vectores ≤ lo que queda de T (`tsf_ext_load_headroom`). Es una suma
  *    sin descuentos (lo que se libera no se resta) de reservas exactas (`reserve` con el tamaño conocido) y, donde el vector
  *    crece (el `out` del lector), del pico del crecimiento: con factor 2, el viejo + el nuevo ≤ 3 × el tamaño final.
@@ -121,7 +131,7 @@ struct LoadBudget {
     static constexpr std::uint64_t kCopiedFloor = 1000000;
     static constexpr std::uint64_t kWorkFloor = 16000000;
     static constexpr std::uint64_t kPerRecord = 64;
-    static constexpr std::uint64_t kVisitsFloor = 1000000;
+    static constexpr std::uint64_t kVisitsFloor = 1000000;  ///< el mismo limite de visitas que `tsf_load_budget` (D8)
 
     std::uint64_t copiedLimit = kCopiedFloor, memoryLimit = 0;
     std::uint64_t copied = 0, memory = 0;
@@ -136,12 +146,15 @@ struct LoadBudget {
         LoadBudget b;
         const std::uint64_t records = hydraRecordCount(h);
         b.copiedLimit = std::max(kCopiedFloor, kPerRecord * records);
+        b.visitLimit = std::max(kVisitsFloor, kPerRecord * records);
         b.work.limit = std::max(kWorkFloor, kPerRecord * records);
         b.memoryLimit = memoryBytes;
         b.exceeded = !h.modNdxValid;
         return b;
     }
 
+    /// Cobra UNA iteración de uno de los cuatro bucles de recorrido (pbag, pgen, ibag, igen): la misma unidad que `TSF_VISIT` de tsf.
+    /// Defensa por construcción (D12): lo que el lector recorra queda acotado aunque ve otro hydra que tsf.
     bool chargeVisit() {
         if (++visits > visitLimit) { exceeded = true; return false; }
         return true;
@@ -286,10 +299,10 @@ inline Hydra findHydra(const void* data, std::size_t size) {
                 else if (riff::isFourCC(d + inner, "imod")) put(h.imod, detail::kModSize);
                 else if (riff::isFourCC(d + inner, "igen")) put(h.igen, detail::kGenSize);
                 else if (riff::isFourCC(d + inner, "shdr")) put(h.shdr, detail::kShdrSize);
-                inner += 8 + isize + (isize & 1);
+                inner = riff::siblingOffset(d, inner + 8 + isize, innerEnd, isize);
             }
         }
-        at = body + chunkSize + (chunkSize & 1);
+        at = riff::siblingOffset(d, body + chunkSize, riffEnd, chunkSize);
     }
     if (h.phdr.count > 0 && h.inst.count > 0 && h.pbag.begin && h.ibag.begin && h.pmod.begin && h.imod.begin) {
         h.modNdxValid = detail::modNdxMonotone(h.pbag, h.phdr.begin + (h.phdr.count - 1) * detail::kPhdrSize + 24, h.pmod.count) &&
@@ -341,6 +354,8 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
     if (!h.complete || h.phdr.count < 2 || !h.modNdxValid || (budget && budget->exceeded)) return out;
 
     const std::size_t presetCount = h.phdr.count - 1;  // el último phdr es el terminal
+    // REQ-048 S5, D12: una visita por iteración de los cuatro bucles, como `TSF_VISIT` en `tsf_preset_regions` (el mismo orden y la misma unidad).
+    const auto visit = [budget] { return !budget || budget->chargeVisit(); };
     for (std::size_t p = 0; p < presetCount; ++p) {
         const std::uint8_t* phdr = h.phdr.begin + p * kPhdrSize;
         const std::uint16_t preset = riff::rd16(phdr + 20);
@@ -367,6 +382,7 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
         std::vector<Modulator> presetGlobalMods;
 
         for (std::uint16_t b = bagLo; static_cast<std::size_t>(b) + 1 < h.pbag.count && b < bagHi; ++b) {
+            if (!visit()) return std::vector<RegionModulators>{};
             const std::uint16_t genLo = riff::rd16(h.pbag.begin + b * kBagSize);
             const std::uint16_t genHi = riff::rd16(h.pbag.begin + (b + 1) * kBagSize);
             const std::uint16_t modLo = riff::rd16(h.pbag.begin + b * kBagSize + 2);
@@ -376,6 +392,7 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
             bool hadInstrument = false;
 
             for (std::uint16_t g = genLo; g < genHi && g < h.pgen.count; ++g) {
+                if (!visit()) return std::vector<RegionModulators>{};
                 const std::uint16_t oper = genOperAt(h.pgen, g);
                 const std::uint16_t amount = genAmountAt(h.pgen, g);
                 if (oper != kGenInstrument) {
@@ -396,6 +413,7 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
                 std::vector<Modulator> instGlobalMods;
 
                 for (std::uint16_t ib = iBagLo; static_cast<std::size_t>(ib) + 1 < h.ibag.count && ib < iBagHi; ++ib) {
+                    if (!visit()) return std::vector<RegionModulators>{};
                     const std::uint16_t iGenLo = riff::rd16(h.ibag.begin + ib * kBagSize);
                     const std::uint16_t iGenHi = riff::rd16(h.ibag.begin + (ib + 1) * kBagSize);
                     const std::uint16_t iModLo = riff::rd16(h.ibag.begin + ib * kBagSize + 2);
@@ -406,6 +424,7 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
                     bool hadSample = false;
 
                     for (std::uint16_t ig = iGenLo; ig < iGenHi && ig < h.igen.count; ++ig) {
+                        if (!visit()) return std::vector<RegionModulators>{};
                         const std::uint16_t iOper = genOperAt(h.igen, ig);
                         if (iOper != kGenSampleId) {
                             applyRangeGen(zoneRange, iOper, genAmountAt(h.igen, ig));
