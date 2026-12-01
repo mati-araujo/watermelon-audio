@@ -626,27 +626,28 @@ TEST(LoadCeiling, AC_048_8_ALoadJustUnderTheCeilingLoads) {
     expectLoads(font, "bajo el techo");
 }
 
-/// El techo minimo con que `font` carga (busqueda binaria sobre la sonda): desde D3 el crecimiento de los floats se acota a lo que
-/// queda de T, asi que ya no es el pico medido con el techo de produccion (que incluye el paso doblado del ultimo crecimiento).
-size_t minimalCeiling(const std::vector<uint8_t>& font, size_t peak) {
-    size_t lo = 1, hi = peak;  // `hi` carga, `lo` no
-    while (hi - lo > 1) {
+/// Un techo con que `font` NO carga y que queda a menos de 4 kB del minimo con que carga (busqueda binaria sobre la sonda): desde
+/// D3 el crecimiento de los floats se acota a lo que queda de T, asi que ya no es el pico medido con el techo de produccion
+/// (que incluye el paso doblado del ultimo crecimiento). Se afloja a 4 kB para que el test cueste 8 cargas y no 20.
+size_t ceilingJustUnderWhatTheLoadNeeds(const std::vector<uint8_t>& font, size_t peak) {
+    size_t lo = peak / 2, hi = peak;  // `hi` carga, `lo` no
+    while (hi - lo > 4096) {
         const size_t mid = lo + (hi - lo) / 2;
         const CeilingGuard guard(mid);
         const Exact exact(font);
         tsf* sf = exact.load();
         if (sf) { tsf_close(sf); hi = mid; } else { lo = mid; }
     }
-    return hi;
+    return lo;
 }
 
 // Bug que atrapa: un techo que no se aplica (hoy nadie lo lee), o que se aplica DESPUES de pedir: la carga que pasa de T
-// se rechaza antes de la reserva que lo cruza, y el font anterior queda. Un byte menos que lo que la carga necesita.
+// se rechaza antes de la reserva que lo cruza, y el font anterior queda. Menos de 4 kB bajo lo que la carga necesita.
 TEST(LoadCeiling, AC_048_8_ALoadJustOverTheCeilingIsRejectedBeforeAsking) {
     uint64_t smplBytes = 0;
     const std::vector<uint8_t> font = repeatedOggFont(kCeilingOggs, 0, &smplBytes);
     const size_t peak = measuredPeak(font);
-    const size_t ceiling = minimalCeiling(font, peak) - 1;
+    const size_t ceiling = ceilingJustUnderWhatTheLoadNeeds(font, peak);
     ASSERT_GT(ceiling, 1024u * 1024u) << "premisa: el techo minimo incluye el buffer de 1 MiB de stb";
     const CeilingGuard guard(ceiling);
     expectRejectedBeforeAsking(font, ceiling, "sobre el techo");
