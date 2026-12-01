@@ -13,8 +13,9 @@
  *  - visita: cada iteracion de uno de los CUATRO bucles de `tsf_preset_regions` (pbag, pgen, ibag, igen), en UNA
  *    pasada sobre los presets (la de conteo; la de llenado repite la cuenta y no suma).
  *  - moduladores copiados: por region, |instrumentGlobal| + |instrumentZone| + |presetGlobal| + |presetZone|.
- *  - trabajo de `resolve`: por region, la suma de |base| x |incoming| de cada merge con |base| al ENTRAR
- *    (instrumento: defaults <- global <- zona; preset: vacio <- global <- zona; y |instrumento| x |preset|).
+ *  - trabajo de `resolve`: por merge, |base al entrar| x |incoming| + |incoming|^2 (cota superior de las comparaciones:
+ *    la base crece mientras se mezcla), sumado en cada region (instrumento: defaults <- global <- zona; preset: vacio
+ *    <- global <- zona; y instrumento <- preset).
  *  - pico de la carga: bytes vivos que pide tsf (un realloc cuenta como reemplazo), con el buffer de stb.
  *
  * 🔴 ROJOS contra master (S5 fase A): cada test «JustOver…» carga el font que debia rechazar; los de «NonMonotone»
@@ -352,10 +353,17 @@ FontDef resolveWorkDef(int regions, int instMods, int presetMods) {
 
 constexpr int kInstMods = 100, kPresetMods = 100;
 
-uint64_t resolveWork(int regions) {
+/// La unidad de trabajo de un merge (la de `WorkMeter::charge`): comparaciones de las que ya estaban en la base mas las
+/// de los entrantes entre si, porque cada entrante nuevo agranda la base que ven los siguientes.
+uint64_t mergeWork(uint64_t base, uint64_t incoming) { return base * incoming + incoming * incoming; }
+
+/// Lo que `resolve` cobra por UNA region con `instMods` distintos en la global de instrumento y `presetMods` en la zona de preset.
+uint64_t resolveWorkPerRegion(uint64_t instMods, uint64_t presetMods) {
     const uint64_t d = wma::sfmod::defaultModulators().size();
-    return static_cast<uint64_t>(regions) * (d * kInstMods + (d + kInstMods) * kPresetMods);
+    return mergeWork(d, instMods) + mergeWork(0, presetMods) + mergeWork(d + instMods, presetMods);
 }
+
+uint64_t resolveWork(int regions) { return static_cast<uint64_t>(regions) * resolveWorkPerRegion(kInstMods, kPresetMods); }
 
 bool resolveWithin(int regions) {
     return resolveWork(regions) <= std::max<uint64_t>(kResolveWorkFloor, kResolvePerRecord * hydraRecords(resolveWorkDef(regions, kInstMods, kPresetMods)));
@@ -375,6 +383,73 @@ TEST(LoadBudgetModulators, AC_048_12_ResolveWorkJustOverTheLimitIsRejected) {
     const int r = lastTrue(1, 5000, resolveWithin) + 1;
     ASSERT_GT(resolveWork(r), kResolveWorkFloor);
     expectRejectedBeforeAsking(build(resolveWorkDef(r, kInstMods, kPresetMods), pcmRamp(64)), 0, "resolve encima");
+}
+
+/// Un preset con zona GLOBAL de `globalMods` moduladores distintos y `zones` zonas con instrumento (una region cada una): el
+/// preset se mezcla contra si mismo en `resolve` y la base crece mientras se mezcla, asi que |base al entrar| = 0 no es costo 0.
+FontDef presetGlobalSelfMergeDef(int zones, int globalMods) {
+    FontDef def = singleSample(pcmSample(64));
+    def.presets[0].zones.assign(1, Zone{{}});
+    def.presets[0].zones.resize(1 + zones, Zone{{instrument(0)}});
+    for (int i = 0; i < globalMods; ++i) def.presetZoneMods[{0, 0}].push_back(distinctModulator(i));
+    return def;
+}
+
+constexpr int kSelfMergeZones = 3;
+
+bool selfMergeWithin(int globalMods) {
+    const FontDef def = presetGlobalSelfMergeDef(kSelfMergeZones, globalMods);
+    // El preset: vacio <- global (G^2) ; instrumento <- preset (d x G + G^2); la zona de preset no trae nada.
+    const uint64_t d = wma::sfmod::defaultModulators().size();
+    const uint64_t perRegion = mergeWork(0, globalMods) + mergeWork(d, globalMods);
+    return kSelfMergeZones * perRegion <= std::max<uint64_t>(kResolveWorkFloor, kResolvePerRecord * hydraRecords(def));
+}
+
+// Bug que atrapa (revision de S5, B1): `mergeReplacing(preset, presetGlobal)` con la base VACIA cobraba 0 y hacia G^2/2
+// comparaciones: la unidad |base al entrar| x |incoming| no ve lo que la propia mezcla agrega. Con G distintos y pocas zonas
+// el trabajo real crece con G^2 y los copiados (R x G) no se acercan a su limite.
+TEST(LoadBudgetModulators, AC_048_12_AGlobalZoneMergedAgainstItselfJustUnderTheLimitLoads) {
+    const int g = lastTrue(1, 5000, selfMergeWithin);
+    ASSERT_GT(g, 100);
+    const FontDef def = presetGlobalSelfMergeDef(kSelfMergeZones, g);
+    ASSERT_LE(static_cast<uint64_t>(kSelfMergeZones) * g, kModCopiedFloor) << "premisa: lo copiado no es lo que corta";
+    expectLoads(build(def, pcmRamp(64)), "global contra si misma debajo");
+}
+
+TEST(LoadBudgetModulators, AC_048_12_AGlobalZoneMergedAgainstItselfJustOverTheLimitIsRejected) {
+    const int g = lastTrue(1, 5000, selfMergeWithin) + 1;
+    ASSERT_FALSE(selfMergeWithin(g));
+    expectRejectedBeforeAsking(build(presetGlobalSelfMergeDef(kSelfMergeZones, g), pcmRamp(64)), 0, "global contra si misma encima");
+}
+
+/// Una pbag con `pgens` generadores GenInstrument que apuntan al MISMO instrumento, que tiene una sola zona (global, sin muestra)
+/// con `globalMods` moduladores: ninguna region sale, y el lector copia la global del instrumento una vez por GenInstrument.
+FontDef instrumentGlobalPerGenDef(int pgens, int globalMods) {
+    FontDef def = singleSample(pcmSample(64));
+    def.presets[0].zones.assign(1, Zone{});
+    def.presets[0].zones[0].gens.assign(pgens, instrument(0));
+    def.instruments[0].zones.assign(1, Zone{{}});
+    def.instrumentZoneMods[{0, 0}].assign(globalMods, sameModulator());
+    return def;
+}
+
+constexpr int kGlobalPerGenMods = 1000;
+
+// Bug que atrapa (revision de S5, B2): la copia de `instGlobalMods` se hacia en cada GenInstrument y sólo se cobraba si salia una
+// region: P x G copias sin cobrar (sin regiones el presupuesto no las veia). Aca P x G = 1 M justo debajo (carga) y +1 pgen (rechaza).
+TEST(LoadBudgetModulators, AC_048_12_InstrumentGlobalCopiedPerGenInstrumentJustUnderTheLimitLoads) {
+    const int p = static_cast<int>(kModCopiedFloor / kGlobalPerGenMods);
+    expectLoads(build(instrumentGlobalPerGenDef(p, kGlobalPerGenMods), pcmRamp(64)), "global por GenInstrument debajo");
+}
+
+TEST(LoadBudgetModulators, AC_048_12_InstrumentGlobalCopiedPerGenInstrumentJustOverTheLimitIsRejected) {
+    const int p = static_cast<int>(kModCopiedFloor / kGlobalPerGenMods) + 1;
+    const std::vector<uint8_t> font = build(instrumentGlobalPerGenDef(p, kGlobalPerGenMods), pcmRamp(64));
+    const Exact exact(font);
+    tsf* sf = exact.load();
+    EXPECT_NE(sf, nullptr) << "premisa: tsf acepta el font";
+    if (sf) tsf_close(sf);
+    expectRejectedBeforeAsking(font, 0, "global por GenInstrument encima");
 }
 
 // `modNdx` de pbag / ibag: monotono no decreciente y dentro de su tabla, como S2 hizo con `genNdx` (`tsf_hydra_valid`). tsf
@@ -498,6 +573,33 @@ TEST(LoadCeiling, AC_048_12_ModulatorsThatDoNotFitInWhatTsfLeavesOfTAreRejected)
     EXPECT_LT(tsf_ext_load_headroom(sf), 1024u * 1024u) << "premisa: lo que queda de T es poco";
     tsf_close(sf);
     expectRejectedBeforeAsking(font, 0, "moduladores sobre T");
+}
+
+// Bug que atrapa (revision de S5, D3): el paso de crecimiento de los floats se recortaba al limite de floats pero no a lo que
+// queda de T: un SF3 cuyo `need` cabe en T se rechazaba porque el paso (el doble, hasta 1 Mi floats) no cabia. El techo se fija
+// 100 kB debajo del pico medido (el paso de 1 MiB) y por encima de lo que el font necesita (886 kB de floats).
+TEST(LoadCeiling, AC_048_8_AStepThatDoesNotFitInTButTheNeedDoesLoads) {
+    uint64_t smplBytes = 0;
+    const std::vector<uint8_t> font = repeatedOggFont(kCeilingOggs, 0, &smplBytes);
+    const size_t peak = measuredPeak(font);
+    const uint64_t needBytes = (static_cast<uint64_t>(kCeilingOggs) * kControlOggFrames + 1) * sizeof(float);
+    ASSERT_GT(peak, needBytes);
+    const size_t ceiling = peak - 100000;
+    ASSERT_LT(needBytes + 4096, 1024u * 1024u - 100000u) << "premisa: el need cabe, el paso doblado (1 MiB) no";
+    const CeilingGuard guard(ceiling);
+    expectLoads(font, "need bajo T, paso sobre T");
+}
+
+// El pedido mayor de la carga de un SF2 es el buffer de floats, exacto: (smpl / 2 + 1) floats (la guarda de D5), sin pasos ni
+// holguras: la inicial de ~4x que se recortaba despues pedia 740 MB en FluidR3.
+TEST(LoadCeiling, AC_048_8_AnSf2LargestRequestIsExactlyItsFloatsPlusTheGuard) {
+    constexpr uint32_t kFrames = 1u << 20;
+    const Exact exact(build(singleSample(pcmSample(kFrames)), pcmRamp(kFrames)));
+    tsf_ext_probe_reset();
+    tsf* sf = exact.load();
+    ASSERT_NE(sf, nullptr);
+    EXPECT_EQ(tsf_ext_probe_largest_request(), (static_cast<size_t>(kFrames) + 1) * sizeof(float));
+    tsf_close(sf);
 }
 
 // =====================================================================================================================
