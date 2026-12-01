@@ -20,10 +20,12 @@
 //  - floats producidos: los del buffer de muestras antes de la guarda (Ogg decodificado, PCM reconvertido).
 //  - visita: cada iteracion de uno de los CUATRO bucles de `tsf_preset_regions` (pbag, pgen, ibag, igen),
 //    en UNA pasada sobre todos los presets (la de conteo; la de llenado repite la misma cuenta).
-//  - moduladores copiados: por region, |instrumentGlobal| + |instrumentZone| + |presetGlobal| + |presetZone|
-//    (lo que `readRegionModulators` copia), sumado en todas las regiones.
-//  - trabajo de `resolve`: por region, la suma de |base| x |incoming| de cada merge, con |base| al ENTRAR al
-//    merge (instrumento: defaults <- global <- zona; preset: vacio <- global <- zona; y |instrumento| x |preset|).
+//  - moduladores copiados: lo que cobra `LoadBudget::chargeCopied` en `readRegionModulators`: por region, |instrumentGlobal| +
+//    |instrumentZone| + |presetGlobal| + |presetZone|, mas cada materializacion de una zona global.
+//  - trabajo de `resolve`: lo que cobra el `WorkMeter` por merge, |base al entrar| x |incoming| + |incoming|^2 (cota
+//    superior de las comparaciones), sumado en todas las regiones (instrumento: defaults <- global <- zona; preset:
+//    vacio <- global <- zona; e instrumento <- preset).
+//  - memoria del lector: lo que cobra `LoadBudget::chargeMemory` (cota superior; lo que la tabla suma esta aparte).
 //  - pico: bytes vivos que pide tsf (un realloc cuenta como reemplazo: vivos - viejo + nuevo) y, sobre lo que
 //    queda vivo al volver de `tsf_load`, el pico de las reservas del lector y la tabla.
 
@@ -140,32 +142,25 @@ size_t countVisits(const Chunks& c) {
 }
 
 struct ModStats {
-    uint64_t copied = 0, work = 0, regions = 0;
+    uint64_t copied = 0, work = 0, regions = 0, readerBytes = 0;
 };
 
-// Los moduladores copiados y el trabajo de `resolve` (mismo orden de merges que `wma::sfmod::resolve`).
+// Lo que el lector y `resolve` cobran, con limites infinitos: la unidad es la del producto (no una copia de ella).
 ModStats modStats(const void* data, size_t size) {
     using namespace wma::sfmod;
     ModStats s;
-    const std::vector<Modulator>& defaults = defaultModulators();
-    for (const RegionModulators& r : readRegionModulators(data, size)) {
-        const Scopes& sc = r.scopes;
+    LoadBudget budget = LoadBudget::forHydra(findHydra(data, size), UINT64_MAX);
+    budget.copiedLimit = UINT64_MAX;
+    const std::vector<RegionModulators> regions = readRegionModulators(data, size, &budget);
+    detail::WorkMeter meter;
+    std::vector<Modulator> resolved;
+    for (const RegionModulators& r : regions) {
         ++s.regions;
-        s.copied += sc.instrumentGlobal.size() + sc.instrumentZone.size() + sc.presetGlobal.size() + sc.presetZone.size();
-        std::vector<Modulator> instrument = defaults, preset;
-        detail::DefaultTwoSlot slot;
-        for (size_t i = 0; i < defaults.size(); ++i)
-            if (defaults[i].amtSrcOper == 0 && detail::isDefaultTwoIdentity(defaults[i])) slot.index = static_cast<int>(i);
-        s.work += instrument.size() * sc.instrumentGlobal.size();
-        detail::mergeReplacing(instrument, sc.instrumentGlobal, &slot);
-        s.work += instrument.size() * sc.instrumentZone.size();
-        detail::mergeReplacing(instrument, sc.instrumentZone, &slot);
-        s.work += preset.size() * sc.presetGlobal.size();
-        detail::mergeReplacing(preset, sc.presetGlobal, nullptr);
-        s.work += preset.size() * sc.presetZone.size();
-        detail::mergeReplacing(preset, sc.presetZone, nullptr);
-        s.work += instrument.size() * preset.size();
+        resolve(defaultModulators(), r.scopes, &meter, resolved);
     }
+    s.copied = budget.copied;
+    s.readerBytes = budget.memory;
+    s.work = meter.used;
     return s;
 }
 
@@ -237,6 +232,7 @@ int measure(const char* path) {
     row("L4 visitas", static_cast<double>(visits), std::max(1e6, 64.0 * records), "vis");
     row("L5 moduladores copiados", static_cast<double>(ms.copied), std::max(1e6, 64.0 * records), "mod");
     row("L5 trabajo de resolve", static_cast<double>(ms.work), std::max(16e6, 64.0 * records), "u");
+    row("L5 memoria del lector (cobrada)", static_cast<double>(ms.readerBytes), static_cast<double>(kCeilingBytes - tsfLive), "B");
     std::printf("  lector+tabla: pico %.1f MiB, queda %.1f MiB; tsf: pico %.1f MiB, queda %.1f MiB\n", tablePeak / kMiB,
                 tableLive / kMiB, tsfPeak / kMiB, tsfLive / kMiB);
     row("L6 pico de la carga (master)", static_cast<double>(peakNow), static_cast<double>(kCeilingBytes), "B");
