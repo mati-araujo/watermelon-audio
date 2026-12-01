@@ -318,13 +318,17 @@ public:
 
 private:
     bool build(const void* data, std::size_t size, std::uint64_t memoryBudget) {
-        LoadBudget budget = LoadBudget::forHydra(findHydra(data, size), memoryBudget);
+        const Hydra hydra = findHydra(data, size);
+        LoadBudget budget = LoadBudget::forHydra(hydra, memoryBudget);
         const std::vector<RegionModulators> regions = readRegionModulators(data, size, &budget);
         if (budget.exceededAny()) return rejectForBudget();
         if (regions.empty()) return false;
 
-        // Lo que la tabla va a reservar, calculado y cobrado ANTES de reservar nada: la lista de cada región, sus moduladores
-        // (a lo sumo defaults + los copiados), el vector por preset, los conteos y el mayor resolve en curso (tres vectores).
+        // Lo que la tabla va a reservar, calculado y cobrado ANTES de reservar nada, y cota superior (nada se descuenta): la lista
+        // de cada región (reserva exacta, a lo sumo defaults + los copiados), el vector por preset, los conteos, los moduladores del
+        // archivo (los de los contadores, reserva exacta) y el mayor resolve en curso: `resolve` reserva `instrument`
+        // (defaults + todos los entrantes) y `preset` (los entrantes de preset) sin crecer, y `resolved` retiene el buffer de la
+        // región anterior, así que conviven a lo sumo tres vectores de (defaults + mayor suma de ámbitos).
         const std::uint64_t defaults = defaultModulators().size();
         std::uint64_t presets = 0, largestScopes = 0, tableBytes = 0;
         for (const RegionModulators& r : regions) {
@@ -336,7 +340,7 @@ private:
             tableBytes += sizeof(RegionModulatorList) + (defaults + scopes) * sizeof(NoteOnModulator);
         }
         tableBytes += presets * (sizeof(std::vector<RegionModulatorList>) + sizeof(std::size_t)) +
-                      3 * (defaults + largestScopes) * sizeof(Modulator);
+                      fileModulatorCount(hydra) * sizeof(Modulator) + 3 * (defaults + largestScopes) * sizeof(Modulator);
         if (!budget.chargeMemory(tableBytes)) return rejectForBudget();
 
         // Las listas, con su tamaño final: el índice de región de `tsf` es consecutivo, así que ningún `resize` crece de a uno.

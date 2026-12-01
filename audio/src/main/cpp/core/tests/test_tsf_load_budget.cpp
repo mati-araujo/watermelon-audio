@@ -12,7 +12,8 @@
  *  - floats producidos: los del buffer de muestras (Ogg decodificado, PCM reconvertido en un SF3).
  *  - visita: cada iteracion de uno de los CUATRO bucles de `tsf_preset_regions` (pbag, pgen, ibag, igen), en UNA
  *    pasada sobre los presets (la de conteo; la de llenado repite la cuenta y no suma).
- *  - moduladores copiados: por region, |instrumentGlobal| + |instrumentZone| + |presetGlobal| + |presetZone|.
+ *  - moduladores copiados: por region, |instrumentGlobal| + |instrumentZone| + |presetGlobal| + |presetZone|; mas cada
+ *    materializacion de una zona global (el lector la copia en cada GenInstrument / pbag que la usa, salga region o no).
  *  - trabajo de `resolve`: por merge, |base al entrar| x |incoming| + |incoming|^2 (cota superior de las comparaciones:
  *    la base crece mientras se mezcla), sumado en cada region (instrumento: defaults <- global <- zona; preset: vacio
  *    <- global <- zona; y instrumento <- preset).
@@ -315,26 +316,34 @@ FontDef copiedModsDef(int regions, int globalMods) {
 
 constexpr int kModRegions = 5000;
 
+/// La unidad de trabajo de un merge (la de `WorkMeter::charge`): comparaciones de las que ya estaban en la base mas las
+/// de los entrantes entre si, porque cada entrante nuevo agranda la base que ven los siguientes.
+uint64_t mergeWork(uint64_t base, uint64_t incoming) { return base * incoming + incoming * incoming; }
+
+uint64_t workLimitOf(const FontDef& def) { return std::max<uint64_t>(kResolveWorkFloor, kResolvePerRecord * hydraRecords(def)); }
+
 bool copiedWithin(int globalMods) {
     const FontDef def = copiedModsDef(kModRegions, globalMods);
-    return static_cast<uint64_t>(kModRegions) * globalMods <= std::max<uint64_t>(kModCopiedFloor, kModCopiedPerRecord * hydraRecords(def));
+    // R copias de la global (una por region) y UNA materializacion de la global (el GenInstrument unico). Con la unidad de trabajo
+    // `base x incoming + incoming^2` cada copia por region cuesta >= |defaults| comparaciones: con las regiones que caben en un font,
+    // el trabajo de `resolve` (16 M) corta ANTES que los copiados (1 M) y el corte de este font es el del primero que se pasa. El
+    // limite de copiados lo ejercen los tests de la global por GenInstrument (sin regiones, sin resolve).
+    return static_cast<uint64_t>(kModRegions + 1) * globalMods <= std::max<uint64_t>(kModCopiedFloor, kModCopiedPerRecord * hydraRecords(def)) &&
+           kModRegions * mergeWork(wma::sfmod::defaultModulators().size(), globalMods) <= workLimitOf(def);
 }
 
 // Bug que atrapa: el lector copia los moduladores de las zonas globales a CADA region (R x G) sin tope: GB de RAM y un
-// `bad_alloc` sin atrapar desde un archivo chico. Con identidades iguales el trabajo de resolve queda bajo su limite
-// (10 x G x R <= 16 M) y lo que se mide es solo la copia.
+// `bad_alloc` sin atrapar desde un archivo chico. Con identidades iguales lo que se mide es la copia y el trabajo juntos.
 TEST(LoadBudgetModulators, AC_048_12_CopiedModulatorsJustUnderTheLimitLoad) {
     const int g = lastTrue(1, 1000, copiedWithin);
     ASSERT_GT(g, 1);
-    const FontDef def = copiedModsDef(kModRegions, g);
-    ASSERT_LE(static_cast<uint64_t>(kModRegions) * g * wma::sfmod::defaultModulators().size(), kResolveWorkFloor) << "premisa: el trabajo de resolve no es el que corta";
-    expectLoads(build(def, pcmRamp(64)), "copiados debajo");
+    expectLoads(build(copiedModsDef(kModRegions, g), pcmRamp(64)), "copiados debajo");
 }
 
 TEST(LoadBudgetModulators, AC_048_12_CopiedModulatorsJustOverTheLimitAreRejected) {
     const int g = lastTrue(1, 1000, copiedWithin) + 1;
-    const FontDef def = copiedModsDef(kModRegions, g);
-    const std::vector<uint8_t> font = build(def, pcmRamp(64));
+    ASSERT_FALSE(copiedWithin(g));
+    const std::vector<uint8_t> font = build(copiedModsDef(kModRegions, g), pcmRamp(64));
     const Exact exact(font);
     tsf* sf = exact.load();
     EXPECT_NE(sf, nullptr) << "premisa: tsf acepta el font; lo que lo rechaza es el presupuesto del lector";
@@ -353,10 +362,6 @@ FontDef resolveWorkDef(int regions, int instMods, int presetMods) {
 
 constexpr int kInstMods = 100, kPresetMods = 100;
 
-/// La unidad de trabajo de un merge (la de `WorkMeter::charge`): comparaciones de las que ya estaban en la base mas las
-/// de los entrantes entre si, porque cada entrante nuevo agranda la base que ven los siguientes.
-uint64_t mergeWork(uint64_t base, uint64_t incoming) { return base * incoming + incoming * incoming; }
-
 /// Lo que `resolve` cobra por UNA region con `instMods` distintos en la global de instrumento y `presetMods` en la zona de preset.
 uint64_t resolveWorkPerRegion(uint64_t instMods, uint64_t presetMods) {
     const uint64_t d = wma::sfmod::defaultModulators().size();
@@ -366,7 +371,7 @@ uint64_t resolveWorkPerRegion(uint64_t instMods, uint64_t presetMods) {
 uint64_t resolveWork(int regions) { return static_cast<uint64_t>(regions) * resolveWorkPerRegion(kInstMods, kPresetMods); }
 
 bool resolveWithin(int regions) {
-    return resolveWork(regions) <= std::max<uint64_t>(kResolveWorkFloor, kResolvePerRecord * hydraRecords(resolveWorkDef(regions, kInstMods, kPresetMods)));
+    return resolveWork(regions) <= workLimitOf(resolveWorkDef(regions, kInstMods, kPresetMods));
 }
 
 // Bug que atrapa: `resolve` es O(|base| x |incoming|) por region (mergeReplacing / mergeAdding comparan cada entrante con
@@ -402,7 +407,7 @@ bool selfMergeWithin(int globalMods) {
     // El preset: vacio <- global (G^2) ; instrumento <- preset (d x G + G^2); la zona de preset no trae nada.
     const uint64_t d = wma::sfmod::defaultModulators().size();
     const uint64_t perRegion = mergeWork(0, globalMods) + mergeWork(d, globalMods);
-    return kSelfMergeZones * perRegion <= std::max<uint64_t>(kResolveWorkFloor, kResolvePerRecord * hydraRecords(def));
+    return kSelfMergeZones * perRegion <= workLimitOf(def);
 }
 
 // Bug que atrapa (revision de S5, B1): `mergeReplacing(preset, presetGlobal)` con la base VACIA cobraba 0 y hacia G^2/2
@@ -450,6 +455,81 @@ TEST(LoadBudgetModulators, AC_048_12_InstrumentGlobalCopiedPerGenInstrumentJustO
     EXPECT_NE(sf, nullptr) << "premisa: tsf acepta el font";
     if (sf) tsf_close(sf);
     expectRejectedBeforeAsking(font, 0, "global por GenInstrument encima");
+}
+
+// ---- D4: «antes de pedir» sobre lo que el lector y `resolve` efectivamente hicieron ---------------------------------------------
+//
+// `expectRejectedBeforeAsking(…, 0, …)` no mira nada del lector (el techo 0 apaga la comparacion con el pedido mayor): un lector que
+// cobrara DESPUES de copiar rechazaria igual. Estos miran lo materializado: `LoadBudget::materialized*` se anota despues de cada
+// copia, asi que una guarda tardia deja lo copiado por encima de lo cobrado.
+
+/// Lee los moduladores de `font` con el presupuesto de `forHydra` y `memoryLimit`, y verifica lo materializado.
+void expectReaderRejectsBeforeCopying(const std::vector<uint8_t>& font, uint64_t memoryLimit, const char* what) {
+    const Exact exact(font);
+    wma::sfmod::LoadBudget budget = wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(exact.bytes.get(), exact.size), memoryLimit);
+    const auto regions = wma::sfmod::readRegionModulators(exact.bytes.get(), exact.size, &budget);
+    EXPECT_TRUE(budget.exceeded) << what << ": el lector no rechazo";
+    EXPECT_TRUE(regions.empty()) << what << ": el lector devolvio regiones de un font que rechazo";
+    EXPECT_LE(budget.copied, budget.copiedLimit) << what;
+    EXPECT_LE(budget.memory, budget.memoryLimit) << what;
+    EXPECT_LE(budget.materialized, budget.copied) << what << ": copio moduladores que no habia cobrado";
+    EXPECT_LE(budget.materializedBytes, budget.memory) << what << ": reservo bytes que no habia cobrado";
+}
+
+// Bug que atrapa: el lector copia y despues cobra (o cobra una cota menor que lo que copia): lo materializado pasa de lo cobrado
+// aunque el font se rechace igual.
+TEST(LoadBudgetBeforeAsking, AC_048_12_TheReaderChargesTheGlobalCopyBeforeMakingIt) {
+    expectReaderRejectsBeforeCopying(build(instrumentGlobalPerGenDef(1001, kGlobalPerGenMods), pcmRamp(64)), UINT64_MAX, "copiados de la global");
+}
+
+TEST(LoadBudgetBeforeAsking, AC_048_12_TheReaderChargesTheRegionCopiesBeforeMakingThem) {
+    expectReaderRejectsBeforeCopying(build(copiedModsDef(kModRegions, 300), pcmRamp(64)), UINT64_MAX, "copiados por region");
+}
+
+TEST(LoadBudgetBeforeAsking, AC_048_12_TheReaderChargesMemoryBeforeMakingTheCopies) {
+    // Lo que cabe: ni siquiera la primera global de 1000 moduladores (10 kB).
+    expectReaderRejectsBeforeCopying(build(instrumentGlobalPerGenDef(2, kGlobalPerGenMods), pcmRamp(64)), 5000, "memoria de la global");
+    expectReaderRejectsBeforeCopying(build(copiedModsDef(10, 100), pcmRamp(64)), 5000, "memoria de la region");
+}
+
+// Bug que atrapa: un merge que corre y despues cobra: la base cambia (y el trabajo ya se hizo) aunque `resolve` abandone.
+TEST(LoadBudgetBeforeAsking, AC_048_12_AMergeOverTheWorkLimitDoesNotRun) {
+    using namespace wma::sfmod;
+    std::vector<Modulator> incoming;
+    for (int i = 0; i < 20; ++i) incoming.push_back(Modulator{0x0502, static_cast<uint16_t>(100 + i), 1, 0, 0});
+    const std::vector<Modulator> base = {Modulator{0x0502, 7, 3, 0, 0}};
+
+    std::vector<Modulator> replaced = base;
+    detail::WorkMeter tight;
+    tight.limit = mergeWork(base.size(), incoming.size()) - 1;
+    EXPECT_FALSE(detail::mergeReplacing(replaced, incoming, nullptr, &tight));
+    EXPECT_TRUE(tight.exceeded);
+    EXPECT_EQ(tight.used, 0u) << "cobro algo de un merge que rechazo";
+    EXPECT_EQ(replaced.size(), base.size()) << "mergeReplacing corrio aunque se paso del limite";
+
+    std::vector<Modulator> added = base;
+    detail::WorkMeter tightAdd;
+    tightAdd.limit = mergeWork(base.size(), incoming.size()) - 1;
+    EXPECT_FALSE(detail::mergeAdding(added, incoming, &tightAdd));
+    EXPECT_EQ(added.size(), base.size()) << "mergeAdding corrio aunque se paso del limite";
+
+    // Justo en el limite corre, y cobra exactamente la unidad.
+    std::vector<Modulator> exact = base;
+    detail::WorkMeter fits;
+    fits.limit = mergeWork(base.size(), incoming.size());
+    EXPECT_TRUE(detail::mergeReplacing(exact, incoming, nullptr, &fits));
+    EXPECT_EQ(fits.used, mergeWork(base.size(), incoming.size()));
+    EXPECT_EQ(exact.size(), base.size() + incoming.size());
+}
+
+// Un producto que no cabe en 64 bits satura y se rechaza (no da la vuelta a un numero chico).
+TEST(LoadBudgetBeforeAsking, AC_048_12_TheWorkMeterDoesNotOverflow) {
+    wma::sfmod::detail::WorkMeter meter;
+    meter.limit = UINT64_MAX - 1;
+    EXPECT_FALSE(meter.charge(UINT64_MAX / 2 + 1, 4));
+    wma::sfmod::detail::WorkMeter big;
+    big.limit = UINT64_MAX - 1;
+    EXPECT_FALSE(big.charge(UINT64_MAX, UINT64_MAX));
 }
 
 // `modNdx` de pbag / ibag: monotono no decreciente y dentro de su tabla, como S2 hizo con `genNdx` (`tsf_hydra_valid`). tsf
@@ -546,24 +626,39 @@ TEST(LoadCeiling, AC_048_8_ALoadJustUnderTheCeilingLoads) {
     expectLoads(font, "bajo el techo");
 }
 
+/// El techo minimo con que `font` carga (busqueda binaria sobre la sonda): desde D3 el crecimiento de los floats se acota a lo que
+/// queda de T, asi que ya no es el pico medido con el techo de produccion (que incluye el paso doblado del ultimo crecimiento).
+size_t minimalCeiling(const std::vector<uint8_t>& font, size_t peak) {
+    size_t lo = 1, hi = peak;  // `hi` carga, `lo` no
+    while (hi - lo > 1) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const CeilingGuard guard(mid);
+        const Exact exact(font);
+        tsf* sf = exact.load();
+        if (sf) { tsf_close(sf); hi = mid; } else { lo = mid; }
+    }
+    return hi;
+}
+
 // Bug que atrapa: un techo que no se aplica (hoy nadie lo lee), o que se aplica DESPUES de pedir: la carga que pasa de T
-// se rechaza antes de la reserva que lo cruza, y el font anterior queda.
+// se rechaza antes de la reserva que lo cruza, y el font anterior queda. Un byte menos que lo que la carga necesita.
 TEST(LoadCeiling, AC_048_8_ALoadJustOverTheCeilingIsRejectedBeforeAsking) {
     uint64_t smplBytes = 0;
     const std::vector<uint8_t> font = repeatedOggFont(kCeilingOggs, 0, &smplBytes);
     const size_t peak = measuredPeak(font);
-    const size_t ceiling = peak - peak / 64;
+    const size_t ceiling = minimalCeiling(font, peak) - 1;
+    ASSERT_GT(ceiling, 1024u * 1024u) << "premisa: el techo minimo incluye el buffer de 1 MiB de stb";
     const CeilingGuard guard(ceiling);
     expectRejectedBeforeAsking(font, ceiling, "sobre el techo");
 }
 
 // Bug que atrapa: tsf carga bajo T, pero el lector y la tabla de moduladores reservan por su cuenta (R x G copias y las listas
 // de la tabla) sin descontar lo que tsf ya dejo residente: la suma pasa de T aunque cada parte este bajo su limite. El techo
-// se fija en el pico de tsf + 1/64, asi que lo que queda para el lector (T - residente) es del orden de la hydra y los ~12 MB
-// de la tabla no caben; el mismo font con el T de produccion carga (control). Los copiados (200 k) y el trabajo de `resolve`
-// (2 M) quedan bajo sus limites: lo que rechaza es la memoria.
+// se fija en el pico de tsf + 1/64, asi que lo que queda para el lector (T - residente) es del orden de la hydra y los MB de
+// la tabla no caben; el mismo font con el T de produccion carga (control). Los copiados (100 k) y el trabajo de `resolve`
+// (11 M) quedan bajo sus limites: lo que rechaza es la memoria.
 TEST(LoadCeiling, AC_048_12_ModulatorsThatDoNotFitInWhatTsfLeavesOfTAreRejected) {
-    const std::vector<uint8_t> font = build(copiedModsDef(2000, 100), pcmRamp(64));
+    const std::vector<uint8_t> font = build(copiedModsDef(1000, 100), pcmRamp(64));
     expectLoads(font, "T de produccion");
     const size_t peak = measuredPeak(font);
     const CeilingGuard guard(peak + peak / 64);

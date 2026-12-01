@@ -111,9 +111,11 @@ inline std::uint64_t hydraRecordCount(const Hydra& h) {
  * REQ-048 S5, D13 (defecto (11)): lo que el lector y la tabla pueden copiar, hacer y reservar a partir de un font que tsf aceptó.
  * Los tres límites se chequean ANTES de copiar, resolver o reservar; si uno se pasa, `exceeded` queda en `true` y la carga se
  * rechaza (`SoundFontManager::parseFont`).
- *  - copiados: Σ de moduladores copiados en todas las regiones ≤ max(1 M, 64 × registros del hydra)
- *  - trabajo de `resolve`: Σ |base al entrar| × |incoming| ≤ max(16 M, 64 × registros del hydra)
- *  - memoria: bytes que reservan los vectores ≤ lo que queda de T (`tsf_ext_load_headroom`)
+ *  - copiados: Σ de moduladores copiados (los de cada región Y cada materialización de una zona global) ≤ max(1 M, 64 × registros)
+ *  - trabajo de `resolve`: Σ (|base al entrar| × |incoming| + |incoming|²) ≤ max(16 M, 64 × registros del hydra)
+ *  - memoria: COTA SUPERIOR de los bytes que reservan los vectores ≤ lo que queda de T (`tsf_ext_load_headroom`). Es una suma
+ *    sin descuentos (lo que se libera no se resta) de reservas exactas (`reserve` con el tamaño conocido) y, donde el vector
+ *    crece (el `out` del lector), del pico del crecimiento: con factor 2, el viejo + el nuevo ≤ 3 × el tamaño final.
  */
 struct LoadBudget {
     static constexpr std::uint64_t kCopiedFloor = 1000000;
@@ -122,6 +124,9 @@ struct LoadBudget {
 
     std::uint64_t copiedLimit = kCopiedFloor, memoryLimit = 0;
     std::uint64_t copied = 0, memory = 0;
+    /// Lo que el lector efectivamente copió (moduladores y bytes de vectores): se anota DESPUÉS de copiar, así que una guarda que
+    /// cobre tarde deja `materialized > copied` / `materializedBytes > memory`. Para los tests (D4), nadie lo lee en producción.
+    std::uint64_t materialized = 0, materializedBytes = 0;
     detail::WorkMeter work;
     bool exceeded = false;
 
@@ -137,6 +142,9 @@ struct LoadBudget {
 
     bool chargeCopied(std::uint64_t n) { return charge(copied, n, copiedLimit); }
     bool chargeMemory(std::uint64_t bytes) { return charge(memory, bytes, memoryLimit); }
+    /// Cobra ANTES de copiar `n` moduladores: copiados y los bytes de su vector (reserva exacta).
+    bool chargeModulatorCopy(std::uint64_t n) { return chargeCopied(n) && chargeMemory(n * sizeof(Modulator)); }
+    void noteMaterialized(std::uint64_t n, std::uint64_t bytes) { materialized += n; materializedBytes += bytes; }
     bool exceededAny() const { return exceeded || work.exceeded; }
 
 private:
@@ -176,20 +184,23 @@ inline std::size_t modulatorCount(const riff::Span& span, std::uint16_t lo, std:
     return lo < end ? end - lo : 0;
 }
 
-inline std::vector<Modulator> modulatorRange(const riff::Span& span, std::uint16_t lo,
-                                             std::uint16_t hi) {
+/// Quien llama ya cobró `modulatorCount(span, lo, hi)` en `budget` (si hay): acá sólo se copia y se anota lo copiado.
+inline std::vector<Modulator> modulatorRange(const riff::Span& span, std::uint16_t lo, std::uint16_t hi,
+                                             LoadBudget* budget = nullptr) {
     std::vector<Modulator> out;
     // REQ-048 S5: el tamaño se calcula y se reserva antes de llenar (nada de crecer con push_back).
     const std::size_t n = modulatorCount(span, lo, hi);
     out.reserve(n);
     for (std::size_t i = 0; i < n; ++i) out.push_back(modulatorAt(span, lo + i));
+    if (budget) budget->noteMaterialized(n, n * sizeof(Modulator));
     return out;
 }
 
-/// Los bytes que el lector reserva por una región con `copied` moduladores: su entrada en el vector de salida (con la holgura
-/// de su crecimiento) y los cuatro vectores copiados.
+/// Los bytes que el lector reserva por una región con `copied` moduladores: su entrada en el vector de salida (`out` crece con
+/// push_back y en cada crecimiento conviven el vector viejo y el nuevo: ≤ 3 × el tamaño final, factor de crecimiento 2) y los
+/// cuatro vectores copiados (reserva exacta).
 inline std::uint64_t readBytesOfRegion(std::uint64_t copied) {
-    return 2 * sizeof(RegionModulators) + copied * sizeof(Modulator);
+    return 3 * sizeof(RegionModulators) + copied * sizeof(Modulator);
 }
 
 /** Un generador de un chunk `pgen`/`igen`: sólo hace falta el oper y el amount. */
@@ -297,11 +308,18 @@ inline Hydra findHydra(const void* data, std::size_t size) {
  * por region multiplica cada modulador global por las regiones de su instrumento:
  * GeneralUser tiene 2812 en el archivo y 63 822 region × modulador. Medido.
  */
+/// Cuántos moduladores declara el archivo (sin los dos terminadores): el tamaño EXACTO de `readFileModulators`.
+inline std::uint64_t fileModulatorCount(const Hydra& h) {
+    if (!h.complete) return 0;
+    return (h.pmod.count > 0 ? h.pmod.count - 1 : 0) + (h.imod.count > 0 ? h.imod.count - 1 : 0);
+}
+
 inline std::vector<Modulator> readFileModulators(const void* data, std::size_t size) {
     using namespace detail;
     std::vector<Modulator> out;
     const Hydra h = findHydra(data, size);
     if (!h.complete) return out;
+    out.reserve(static_cast<std::size_t>(fileModulatorCount(h)));  // exacto: la tabla cobra fileModulatorCount x sizeof(Modulator)
     for (const riff::Span* span : {&h.pmod, &h.imod}) {
         if (span->count < 1) continue;
         for (std::size_t i = 0; i + 1 < span->count; ++i) out.push_back(modulatorAt(*span, i));
@@ -410,9 +428,14 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
                         rm.presetIndex = sortedIndex;
                         rm.regionIndex = regionIndex++;
                         rm.scopes.instrumentGlobal = instGlobalMods;
-                        rm.scopes.instrumentZone = modulatorRange(h.imod, iModLo, iModHi);
+                        rm.scopes.instrumentZone = modulatorRange(h.imod, iModLo, iModHi, budget);
                         rm.scopes.presetGlobal = presetGlobalMods;
-                        rm.scopes.presetZone = modulatorRange(h.pmod, modLo, modHi);
+                        rm.scopes.presetZone = modulatorRange(h.pmod, modLo, modHi, budget);
+                        if (budget) {
+                            budget->noteMaterialized(instGlobalMods.size() + presetGlobalMods.size(),
+                                                     (instGlobalMods.size() + presetGlobalMods.size()) * sizeof(Modulator) +
+                                                         sizeof(RegionModulators));
+                        }
                         out.push_back(std::move(rm));
                         hadSample = true;
                     }
@@ -421,7 +444,11 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
                     // rangos y sus moduladores valen para todas las zonas siguientes.
                     if (ib == iBagLo && !hadSample) {
                         instGlobalRange = zoneRange;
-                        instGlobalMods = modulatorRange(h.imod, iModLo, iModHi);
+                        // Se copia en CADA GenInstrument que apunta a este instrumento aunque no salga ninguna región: se cobra acá.
+                        if (budget && !budget->chargeModulatorCopy(modulatorCount(h.imod, iModLo, iModHi))) {
+                            return std::vector<RegionModulators>{};
+                        }
+                        instGlobalMods = modulatorRange(h.imod, iModLo, iModHi, budget);
                     }
                 }
             }
@@ -429,7 +456,10 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
             // Y la zona global del preset, con la misma regla.
             if (b == bagLo && !hadInstrument) {
                 presetGlobalRange = presetRange;
-                presetGlobalMods = modulatorRange(h.pmod, modLo, modHi);
+                if (budget && !budget->chargeModulatorCopy(modulatorCount(h.pmod, modLo, modHi))) {
+                    return std::vector<RegionModulators>{};
+                }
+                presetGlobalMods = modulatorRange(h.pmod, modLo, modHi, budget);
             }
         }
     }

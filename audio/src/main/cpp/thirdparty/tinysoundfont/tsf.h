@@ -897,6 +897,13 @@ static int tsf_budget_grow_floats(struct tsf_load_budget* b, float** pRes, tsf_u
 	if (need > b->floatLimit) return 0;
 	do { newMax += (newMax ? (newMax < 1048576 ? newMax : 1048576) : initial); } while (need > newMax);
 	if (newMax > b->floatLimit) newMax = b->floatLimit;
+	// Y a lo que queda de T para esta categoria: un `need` que cabe no se rechaza porque el paso doblado no cabe. Si ni `need` cabe
+	// el realloc de abajo lo rechaza (admite contra T y contra el limite de la categoria).
+	{
+		const tsf_u64 others = b->total - b->live[TSF_BUDGET_FLOATS];
+		const tsf_u64 room = (others < b->ceiling ? (b->ceiling - others) / sizeof(float) : 0);
+		if (newMax > room) newMax = (room > need ? room : need);
+	}
 	grown = (float*)tsf_budget_realloc(b, TSF_BUDGET_FLOATS, *pRes, b->live[TSF_BUDGET_FLOATS], newMax * sizeof(float));
 	if (!grown) return 0;
 	*pRes = grown; *pResMax = (tsf_u32)newMax;
