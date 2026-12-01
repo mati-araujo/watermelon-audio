@@ -482,6 +482,24 @@ TEST(LoadCeiling, AC_048_8_ALoadJustOverTheCeilingIsRejectedBeforeAsking) {
     expectRejectedBeforeAsking(font, ceiling, "sobre el techo");
 }
 
+// Bug que atrapa: tsf carga bajo T, pero el lector y la tabla de moduladores reservan por su cuenta (R x G copias y las listas
+// de la tabla) sin descontar lo que tsf ya dejo residente: la suma pasa de T aunque cada parte este bajo su limite. El techo
+// se fija en el pico de tsf + 1/64, asi que lo que queda para el lector (T - residente) es del orden de la hydra y los ~12 MB
+// de la tabla no caben; el mismo font con el T de produccion carga (control). Los copiados (200 k) y el trabajo de `resolve`
+// (2 M) quedan bajo sus limites: lo que rechaza es la memoria.
+TEST(LoadCeiling, AC_048_12_ModulatorsThatDoNotFitInWhatTsfLeavesOfTAreRejected) {
+    const std::vector<uint8_t> font = build(copiedModsDef(2000, 100), pcmRamp(64));
+    expectLoads(font, "T de produccion");
+    const size_t peak = measuredPeak(font);
+    const CeilingGuard guard(peak + peak / 64);
+    const Exact exact(font);
+    tsf* sf = exact.load();
+    ASSERT_NE(sf, nullptr) << "premisa: tsf carga bajo el techo";
+    EXPECT_LT(tsf_ext_load_headroom(sf), 1024u * 1024u) << "premisa: lo que queda de T es poco";
+    tsf_close(sf);
+    expectRejectedBeforeAsking(font, 0, "moduladores sobre T");
+}
+
 // =====================================================================================================================
 // (pendiente (a) de S4) paridad de `regionNum` y del lector cuando la primera pbag trae un instrumento fuera de rango
 // =====================================================================================================================
