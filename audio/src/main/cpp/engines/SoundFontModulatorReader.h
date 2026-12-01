@@ -46,6 +46,7 @@
  * es exactamente el procedimiento que 1.6 dejó escrito.
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -92,13 +93,65 @@ struct Span {
  */
 struct Hydra {
     riff::Span phdr, pbag, pmod, pgen, inst, ibag, imod, igen;
+    riff::Span shdr;  ///< no se lee: cuenta para el presupuesto (registros del hydra)
     bool complete = false;
+    /// REQ-048 S5, D13: `modNdx` de pbag e ibag monótono no decreciente y dentro de su tabla, como S2 hizo
+    /// con `genNdx` en `tsf_hydra_valid`. tsf no mira los moduladores y carga el font; lo que lo rechaza es este lector, y
+    /// `modulatorRange` ya no lee [lo, hi) al revés ni hasta 65535 registros.
+    bool modNdxValid = true;
+};
+
+/// REQ-048 S5, D13: los registros del hydra, la unidad de la que cuelgan los tres presupuestos del lector y la tabla.
+inline std::uint64_t hydraRecordCount(const Hydra& h) {
+    return static_cast<std::uint64_t>(h.phdr.count) + h.pbag.count + h.pmod.count + h.pgen.count + h.inst.count +
+           h.ibag.count + h.imod.count + h.igen.count + h.shdr.count;
+}
+
+/**
+ * REQ-048 S5, D13 (defecto (11)): lo que el lector y la tabla pueden copiar, hacer y reservar a partir de un font que tsf aceptó.
+ * Los tres límites se chequean ANTES de copiar, resolver o reservar; si uno se pasa, `exceeded` queda en `true` y la carga se
+ * rechaza (`SoundFontManager::parseFont`).
+ *  - copiados: Σ de moduladores copiados en todas las regiones ≤ max(1 M, 64 × registros del hydra)
+ *  - trabajo de `resolve`: Σ |base al entrar| × |incoming| ≤ max(16 M, 64 × registros del hydra)
+ *  - memoria: bytes que reservan los vectores ≤ lo que queda de T (`tsf_ext_load_headroom`)
+ */
+struct LoadBudget {
+    static constexpr std::uint64_t kCopiedFloor = 1000000;
+    static constexpr std::uint64_t kWorkFloor = 16000000;
+    static constexpr std::uint64_t kPerRecord = 64;
+
+    std::uint64_t copiedLimit = kCopiedFloor, memoryLimit = 0;
+    std::uint64_t copied = 0, memory = 0;
+    detail::WorkMeter work;
+    bool exceeded = false;
+
+    static LoadBudget forHydra(const Hydra& h, std::uint64_t memoryBytes) {
+        LoadBudget b;
+        const std::uint64_t records = hydraRecordCount(h);
+        b.copiedLimit = std::max(kCopiedFloor, kPerRecord * records);
+        b.work.limit = std::max(kWorkFloor, kPerRecord * records);
+        b.memoryLimit = memoryBytes;
+        b.exceeded = !h.modNdxValid;
+        return b;
+    }
+
+    bool chargeCopied(std::uint64_t n) { return charge(copied, n, copiedLimit); }
+    bool chargeMemory(std::uint64_t bytes) { return charge(memory, bytes, memoryLimit); }
+    bool exceededAny() const { return exceeded || work.exceeded; }
+
+private:
+    // Sin desborde: `used + add > limit` se escribe `add > limit - used`.
+    bool charge(std::uint64_t& used, std::uint64_t add, std::uint64_t limit) {
+        if (used > limit || add > limit - used) { exceeded = true; return false; }
+        used += add;
+        return true;
+    }
 };
 
 namespace detail {
 
 constexpr std::size_t kPhdrSize = 38, kBagSize = 4, kModSize = 10, kGenSize = 4,
-                      kInstSize = 22;
+                      kInstSize = 22, kShdrSize = 46;
 constexpr std::uint16_t kGenInstrument = 41, kGenKeyRange = 43, kGenVelRange = 44,
                         kGenSampleId = 53;
 
@@ -115,14 +168,28 @@ inline Modulator modulatorAt(const riff::Span& span, std::size_t index) {
 }
 
 /** Los moduladores del rango [lo, hi) de un chunk, saltando el terminal. */
-inline std::vector<Modulator> modulatorRange(const riff::Span& span, std::uint16_t lo,
-                                             std::uint16_t hi) {
-    std::vector<Modulator> out;
+inline std::size_t modulatorCount(const riff::Span& span, std::uint16_t lo, std::uint16_t hi) {
     // El último registro de `pmod`/`imod` es el TERMINAL que exige el spec: nunca es
     // un modulador. Sin este tope, un font sin moduladores devolvería uno de ceros.
     const std::size_t last = span.count > 0 ? span.count - 1 : 0;
-    for (std::size_t i = lo; i < hi && i < last; ++i) out.push_back(modulatorAt(span, i));
+    const std::size_t end = hi < last ? hi : last;
+    return lo < end ? end - lo : 0;
+}
+
+inline std::vector<Modulator> modulatorRange(const riff::Span& span, std::uint16_t lo,
+                                             std::uint16_t hi) {
+    std::vector<Modulator> out;
+    // REQ-048 S5: el tamaño se calcula y se reserva antes de llenar (nada de crecer con push_back).
+    const std::size_t n = modulatorCount(span, lo, hi);
+    out.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) out.push_back(modulatorAt(span, lo + i));
     return out;
+}
+
+/// Los bytes que el lector reserva por una región con `copied` moduladores: su entrada en el vector de salida (con la holgura
+/// de su crecimiento) y los cuatro vectores copiados.
+inline std::uint64_t readBytesOfRegion(std::uint64_t copied) {
+    return 2 * sizeof(RegionModulators) + copied * sizeof(Modulator);
 }
 
 /** Un generador de un chunk `pgen`/`igen`: sólo hace falta el oper y el amount. */
@@ -131,6 +198,19 @@ inline std::uint16_t genOperAt(const riff::Span& span, std::size_t index) {
 }
 inline std::uint16_t genAmountAt(const riff::Span& span, std::size_t index) {
     return riff::rd16(span.begin + index * kGenSize + 2);
+}
+
+/// `modNdx` de los bags [0, `lastBag`] (el terminal que cierra la última zona, el mismo tramo que valida `tsf_hydra_valid`
+/// para `genNdx`): no decreciente y ≤ la cantidad de registros de su tabla (el fin exclusivo: un terminal que apunta un
+/// registro más allá del terminal de `pmod` ya se toleraba, `modulatorRange` lo recorta; ver
+/// `UnBagQueApuntaAlTerminalNoLoDevuelveComoModulador`). `lastBagAt` apunta al índice de bag del último phdr / inst.
+inline bool modNdxMonotone(const riff::Span& bags, const std::uint8_t* lastBagAt, std::size_t modCount) {
+    const std::size_t last = riff::rd16(lastBagAt);
+    if (last >= bags.count) return true;  // tsf rechaza este font; lo que el lector no alcanza no se valida
+    for (std::size_t i = 0; i < last; ++i) {
+        if (riff::rd16(bags.begin + i * kBagSize + 2) > riff::rd16(bags.begin + (i + 1) * kBagSize + 2)) return false;
+    }
+    return riff::rd16(bags.begin + last * kBagSize + 2) <= modCount;
 }
 
 /** Los rangos de tecla y velocity que filtran una zona. */
@@ -188,10 +268,15 @@ inline Hydra findHydra(const void* data, std::size_t size) {
                 else if (riff::isFourCC(d + inner, "ibag")) put(h.ibag, detail::kBagSize);
                 else if (riff::isFourCC(d + inner, "imod")) put(h.imod, detail::kModSize);
                 else if (riff::isFourCC(d + inner, "igen")) put(h.igen, detail::kGenSize);
+                else if (riff::isFourCC(d + inner, "shdr")) put(h.shdr, detail::kShdrSize);
                 inner += 8 + isize + (isize & 1);
             }
         }
         at = body + chunkSize + (chunkSize & 1);
+    }
+    if (h.phdr.count > 0 && h.inst.count > 0 && h.pbag.begin && h.ibag.begin && h.pmod.begin && h.imod.begin) {
+        h.modNdxValid = detail::modNdxMonotone(h.pbag, h.phdr.begin + (h.phdr.count - 1) * detail::kPhdrSize + 24, h.pmod.count) &&
+                        detail::modNdxMonotone(h.ibag, h.inst.begin + (h.inst.count - 1) * detail::kInstSize + 20, h.imod.count);
     }
     h.complete = h.phdr.begin && h.pbag.begin && h.pmod.begin && h.pgen.begin && h.inst.begin &&
                  h.ibag.begin && h.imod.begin && h.igen.begin;
@@ -224,11 +309,12 @@ inline std::vector<Modulator> readFileModulators(const void* data, std::size_t s
     return out;
 }
 
-inline std::vector<RegionModulators> readRegionModulators(const void* data, std::size_t size) {
+inline std::vector<RegionModulators> readRegionModulators(const void* data, std::size_t size,
+                                                          LoadBudget* budget = nullptr) {
     using namespace detail;
     std::vector<RegionModulators> out;
     const Hydra h = findHydra(data, size);
-    if (!h.complete || h.phdr.count < 2) return out;
+    if (!h.complete || h.phdr.count < 2 || !h.modNdxValid || (budget && budget->exceeded)) return out;
 
     const std::size_t presetCount = h.phdr.count - 1;  // el último phdr es el terminal
     for (std::size_t p = 0; p < presetCount; ++p) {
@@ -272,8 +358,11 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
                     applyRangeGen(presetRange, oper, amount);
                     continue;
                 }
-                hadInstrument = true;
+                // REQ-048 S5 (pendiente (a) de S4): el instrumento fuera de rango se saltea ANTES de marcar `hadInstrument`,
+                // como `tsf_preset_regions` (`continue` antes de `hadGenInstrument = 1`): con una primera pbag así, tsf la
+                // toma por la zona global del preset y el lector tiene que hacer lo mismo o el índice de región se corre.
                 if (static_cast<std::size_t>(amount) + 1 >= h.inst.count) continue;
+                hadInstrument = true;
 
                 const std::uint16_t iBagLo = riff::rd16(h.inst.begin + amount * kInstSize + 20);
                 const std::uint16_t iBagHi =
@@ -307,6 +396,15 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
                         if (zoneRange.hivel < presetRange.lovel ||
                             zoneRange.lovel > presetRange.hivel) {
                             continue;
+                        }
+                        // REQ-048 S5, D13: lo que esta región copia y reserva se cobra ANTES de copiarlo.
+                        if (budget) {
+                            const std::uint64_t copiedHere = instGlobalMods.size() + presetGlobalMods.size() +
+                                                             modulatorCount(h.imod, iModLo, iModHi) +
+                                                             modulatorCount(h.pmod, modLo, modHi);
+                            if (!budget->chargeCopied(copiedHere) || !budget->chargeMemory(readBytesOfRegion(copiedHere))) {
+                                return std::vector<RegionModulators>{};
+                            }
                         }
                         RegionModulators rm;
                         rm.presetIndex = sortedIndex;

@@ -34,8 +34,10 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <vector>
 
 #include "SoundFontModulatorReader.h"
@@ -270,34 +272,31 @@ class ModulatorTable {
 public:
     /**
      * Thread de CONTROL. Aloca. Los bytes son los del archivo, ANTES del `munmap`.
-     * @return `false` si los bytes no describen un SoundFont; la tabla queda vacía y
-     *         cada consulta devuelve "sin moduladores".
+     * @param memoryBudget lo que el lector y la tabla pueden reservar (REQ-048 S5, D13): lo que queda de T después del tsf
+     *        cargado (`tsf_ext_load_headroom`). Junto con los topes de moduladores copiados y de trabajo de `resolve`
+     *        (`LoadBudget`), se chequea ANTES de copiar, resolver o reservar.
+     * @return `false` si los bytes no describen un SoundFont, o si un presupuesto se pasó (`rejectedForBudget()`); la
+     *         tabla queda vacía y cada consulta devuelve "sin moduladores".
      */
-    bool buildFromFontBytes(const void* data, std::size_t size) {
+    bool buildFromFontBytes(const void* data, std::size_t size, std::uint64_t memoryBudget = UINT64_MAX) {
         mByPreset.clear();
         mCounters = RejectionCounters{};
         mTotal = 0;
-        const std::vector<RegionModulators> regions = readRegionModulators(data, size);
-        if (regions.empty()) return false;
-        // Los contadores, sobre el ARCHIVO: cada pmod/imod una vez.
-        for (const Modulator& m : readFileModulators(data, size)) {
-            ++mTotal;
-            if (std::uint32_t* slot = detail::rejectionSlotFor(m, mCounters)) ++*slot;
+        mRejectedForBudget = false;
+        try {
+            return build(data, size, memoryBudget);
+        } catch (const std::bad_alloc&) {
+            // Un pedido que el presupuesto dejó pasar y el heap no pudo dar: la misma salida que un presupuesto pasado.
+            mByPreset.clear();
+            mCounters = RejectionCounters{};
+            mTotal = 0;
+            mRejectedForBudget = true;
+            return false;
         }
-        for (const RegionModulators& r : regions) {
-            if (r.presetIndex < 0 || r.regionIndex < 0) continue;
-            const auto p = static_cast<std::size_t>(r.presetIndex);
-            const auto g = static_cast<std::size_t>(r.regionIndex);
-            if (mByPreset.size() <= p) mByPreset.resize(p + 1);
-            if (mByPreset[p].size() <= g) mByPreset[p].resize(g + 1);
-            const std::vector<Modulator> resolved = resolve(defaultModulators(), r.scopes);
-            for (const Modulator& m : resolved) {
-                NoteOnModulator n;
-                if (detail::classify(m, n)) mByPreset[p][g].mods.push_back(n);
-            }
-        }
-        return true;
     }
+
+    /** `true` si `buildFromFontBytes` devolvió `false` porque el font pide más de lo que su contenido justifica (no porque no sea un SoundFont). */
+    bool rejectedForBudget() const noexcept { return mRejectedForBudget; }
 
     /**
      * Thread de AUDIO. Sin alocar. Índice fuera de rango ⇒ `nullptr`, que el llamador
@@ -318,9 +317,69 @@ public:
     std::uint32_t declaredInFile() const noexcept { return mTotal; }
 
 private:
+    bool build(const void* data, std::size_t size, std::uint64_t memoryBudget) {
+        LoadBudget budget = LoadBudget::forHydra(findHydra(data, size), memoryBudget);
+        const std::vector<RegionModulators> regions = readRegionModulators(data, size, &budget);
+        if (budget.exceededAny()) return rejectForBudget();
+        if (regions.empty()) return false;
+
+        // Lo que la tabla va a reservar, calculado y cobrado ANTES de reservar nada: la lista de cada región, sus moduladores
+        // (a lo sumo defaults + los copiados), el vector por preset, los conteos y el mayor resolve en curso (tres vectores).
+        const std::uint64_t defaults = defaultModulators().size();
+        std::uint64_t presets = 0, largestScopes = 0, tableBytes = 0;
+        for (const RegionModulators& r : regions) {
+            if (r.presetIndex < 0 || r.regionIndex < 0) continue;
+            const std::uint64_t scopes = r.scopes.instrumentGlobal.size() + r.scopes.instrumentZone.size() +
+                                         r.scopes.presetGlobal.size() + r.scopes.presetZone.size();
+            if (scopes > largestScopes) largestScopes = scopes;
+            if (static_cast<std::uint64_t>(r.presetIndex) >= presets) presets = static_cast<std::uint64_t>(r.presetIndex) + 1;
+            tableBytes += sizeof(RegionModulatorList) + (defaults + scopes) * sizeof(NoteOnModulator);
+        }
+        tableBytes += presets * (sizeof(std::vector<RegionModulatorList>) + sizeof(std::size_t)) +
+                      3 * (defaults + largestScopes) * sizeof(Modulator);
+        if (!budget.chargeMemory(tableBytes)) return rejectForBudget();
+
+        // Las listas, con su tamaño final: el índice de región de `tsf` es consecutivo, así que ningún `resize` crece de a uno.
+        std::vector<std::size_t> regionsOf(static_cast<std::size_t>(presets), 0);
+        for (const RegionModulators& r : regions) {
+            if (r.presetIndex < 0 || r.regionIndex < 0) continue;
+            std::size_t& n = regionsOf[static_cast<std::size_t>(r.presetIndex)];
+            n = std::max(n, static_cast<std::size_t>(r.regionIndex) + 1);
+        }
+        mByPreset.resize(regionsOf.size());
+        for (std::size_t p = 0; p < regionsOf.size(); ++p) mByPreset[p].resize(regionsOf[p]);
+
+        // Los contadores, sobre el ARCHIVO: cada pmod/imod una vez.
+        for (const Modulator& m : readFileModulators(data, size)) {
+            ++mTotal;
+            if (std::uint32_t* slot = detail::rejectionSlotFor(m, mCounters)) ++*slot;
+        }
+        std::vector<Modulator> resolved;
+        for (const RegionModulators& r : regions) {
+            if (r.presetIndex < 0 || r.regionIndex < 0) continue;
+            if (!resolve(defaultModulators(), r.scopes, &budget.work, resolved)) return rejectForBudget();
+            RegionModulatorList& list = mByPreset[static_cast<std::size_t>(r.presetIndex)][static_cast<std::size_t>(r.regionIndex)];
+            list.mods.reserve(resolved.size());
+            for (const Modulator& m : resolved) {
+                NoteOnModulator n;
+                if (detail::classify(m, n)) list.mods.push_back(n);
+            }
+        }
+        return true;
+    }
+
+    bool rejectForBudget() {
+        mByPreset.clear();
+        mCounters = RejectionCounters{};
+        mTotal = 0;
+        mRejectedForBudget = true;
+        return false;
+    }
+
     std::vector<std::vector<RegionModulatorList>> mByPreset;
     RejectionCounters mCounters;
     std::uint32_t mTotal = 0;
+    bool mRejectedForBudget = false;
 };
 
 // ---- La evaluación al disparar (thread de audio) ---------------------------------

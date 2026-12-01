@@ -55,6 +55,14 @@ constexpr size_t kProbeDecoderBufferBytes = 1024 * 1024;
 // alineacion de malloc.
 constexpr size_t kProbeHeader = 16;
 
+// REQ-048 S5: el techo T de la carga que lee tsf.h (TSF_LOAD_CEILING): el de la sonda si no es 0, y si no el de produccion.
+// = TSF_LOAD_CEILING_DEFAULT de tsf.h (static_assert abajo).
+constexpr size_t kProbeProductionCeiling = size_t{640} * 1024 * 1024;
+size_t probeLoadCeiling() {
+    const size_t over = gProbeCeilingOverride.load();
+    return over ? over : kProbeProductionCeiling;
+}
+
 void probeLiveAdd(size_t added, size_t removed) {
     const size_t now = gProbeLiveBytes.fetch_add(added) + added - removed;
     gProbeLiveBytes.fetch_sub(removed);
@@ -126,6 +134,7 @@ void probeTsfFree(void* ptr) {
 }
 }  // namespace
 
+#define TSF_LOAD_CEILING() (static_cast<unsigned long long>(probeLoadCeiling()))
 #define TSF_MALLOC probeTsfMalloc
 #define TSF_REALLOC probeTsfRealloc
 #define TSF_FREE probeTsfFree
@@ -155,11 +164,14 @@ stb_vorbis* probeOpenMemory(const unsigned char* data, int len, int* error,
 #undef stb_vorbis_open_memory
 #endif
 
+#include <stdint.h>
+
 #include "tsf_ext.h"
 
 #ifdef WMA_TSF_TEST_PROBES
 static_assert(kProbeDecoderBufferBytes == TSF_VORBIS_BUFFER_SIZE,
               "la sonda cuenta los buffers del decoder por su tamaño");
+static_assert(kProbeProductionCeiling == TSF_LOAD_CEILING_DEFAULT, "la sonda y tsf.h tienen el mismo T de produccion");
 extern "C" void tsf_ext_probe_reset(void) {
     gProbeLargest = 0;
     gProbeStbHeapRequests = 0;
@@ -173,9 +185,7 @@ extern "C" void tsf_ext_probe_reset(void) {
 extern "C" size_t tsf_ext_probe_live_bytes(void) { return gProbeLiveBytes.load(); }
 extern "C" size_t tsf_ext_probe_peak_live_bytes(void) { return gProbePeakBytes.load(); }
 extern "C" void tsf_ext_probe_set_load_ceiling(size_t bytes) { gProbeCeilingOverride = bytes; }
-// REQ-048 S5, FASE A (stub): nada lee todavia el techo, y el de produccion no existe. La fase B lo reemplaza
-// por la constante de tsf.h (640 MiB) y hace que `tsf_load` rechace antes de pasarla.
-extern "C" size_t tsf_ext_probe_load_ceiling(void) { return gProbeCeilingOverride.load(); }
+extern "C" size_t tsf_ext_probe_load_ceiling(void) { return probeLoadCeiling(); }
 extern "C" size_t tsf_ext_probe_region_bytes(void) { return sizeof(struct tsf_region); }
 extern "C" long tsf_ext_probe_live_allocations(void) { return gProbeLive.load(); }
 extern "C" void tsf_ext_probe_fill_allocations(int on) { gProbeFill = (on != 0); }
@@ -218,6 +228,15 @@ extern "C" int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int reg
     return 1;
 }
 #endif
+
+// REQ-048 S5, D9: lo que le queda de T a quien arma estructuras junto al font (la tabla de moduladores): T menos lo que el tsf
+// cargado tiene residente. Sin API publica: constantes del fork.
+extern "C" size_t tsf_ext_load_headroom(const tsf* f) {
+    const unsigned long long ceiling = TSF_LOAD_CEILING();
+    const unsigned long long resident = f ? f->residentBytes : 0;
+    const unsigned long long left = resident >= ceiling ? 0 : ceiling - resident;
+    return left > static_cast<unsigned long long>(SIZE_MAX) ? SIZE_MAX : static_cast<size_t>(left);
+}
 
 // Preset bank/program accessors (see tsf_ext.h). `struct tsf` / `struct
 // tsf_preset` are fully defined in this TU (TSF_IMPLEMENTATION), so we can read

@@ -163,6 +163,12 @@ void tsf_ext_voice_add_pan(tsf* f, int voiceIndex, float pan);
 // Se llama DESPUES del note-on y ANTES del primer render de la voz. RT-safe.
 void tsf_ext_voice_bypass_lowpass(tsf* f, int voiceIndex);
 
+// ---- REQ-048 S5, D9: lo que queda del techo de la carga (interno, no es API publica) --------------
+//
+// T (640 MiB, constante del fork) menos los bytes que el tsf cargado deja residentes (muestras, presets, regiones). Es el
+// presupuesto de memoria de lo que el motor arma sobre el mismo font (el lector y la tabla de moduladores). 0 si ya no queda.
+size_t tsf_ext_load_headroom(const tsf* f);
+
 // ---- REQ-048 S3: las sondas de los tests y del fuzzer -----------------------------
 //
 // Solo existen con WMA_TSF_TEST_PROBES, que definen el CMake de la suite de host y el del
