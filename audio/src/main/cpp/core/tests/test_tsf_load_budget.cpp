@@ -1132,7 +1132,7 @@ TEST(ModNdxReader, AC_048_12_AHydraTsfRejectsAnywayIsNotRejectedForItsModNdx) {
 // Segunda revision de S5 (D12, D13): el lector ve el MISMO hydra que tsf, y cuenta sus propias visitas
 // =====================================================================================================================
 
-enum class OddChunkAt { TopLevel, InsidePdta };
+enum class OddChunkAt { TopLevel, InsidePdta, AtTheEnd };
 
 /// `junk` de UN byte, de largo impar: con su relleno en cero (`padded`) o sin el (el escritor que no rellena, que tsf carga).
 void putOddJunk(std::vector<uint8_t>& out, bool padded) {
@@ -1142,12 +1142,14 @@ void putOddJunk(std::vector<uint8_t>& out, bool padded) {
     if (padded) out.push_back(0);
 }
 
-/// El font de `def` con un chunk impar antes del hydra (entre `sdta` y `pdta`) o dentro del `pdta` (entre `phdr` y `pbag`).
+/// El font de `def` con un chunk impar antes del hydra (entre `sdta` y `pdta`), dentro del `pdta` (entre `phdr` y `pbag`) o como el ULTIMO
+/// del archivo (sin relleno ni bytes detras: el lector no puede mirar un byte mas alla del buffer; lo caza ASan).
 std::vector<uint8_t> fontWithOddChunk(const FontDef& def, OddChunkAt where, bool padded) {
     const Hydra h = hydra(def);
     std::vector<uint8_t> junk;
     putOddJunk(junk, padded);
     if (where == OddChunkAt::TopLevel) return sfbk({infoList(), sdtaList("smpl", pcmRamp(64)), junk, pdtaList(h)});
+    if (where == OddChunkAt::AtTheEnd) return sfbk({infoList(), sdtaList("smpl", pcmRamp(64)), pdtaList(h), junk});
     std::vector<uint8_t> chunks;
     putChunk(chunks, "phdr", h.phdr);
     chunks.insert(chunks.end(), junk.begin(), junk.end());
@@ -1179,9 +1181,11 @@ TEST_P(OddChunk, AC_048_12_TheReaderSeesTheSameHydraAsTsf) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Tsf, OddChunk,
-                         ::testing::Combine(::testing::Values(OddChunkAt::TopLevel, OddChunkAt::InsidePdta), ::testing::Bool()),
+                         ::testing::Combine(::testing::Values(OddChunkAt::TopLevel, OddChunkAt::InsidePdta, OddChunkAt::AtTheEnd),
+                                            ::testing::Bool()),
                          [](const ::testing::TestParamInfo<std::tuple<OddChunkAt, bool>>& i) {
-                             return std::string(std::get<0>(i.param) == OddChunkAt::TopLevel ? "top_level" : "inside_pdta") +
+                             const OddChunkAt at = std::get<0>(i.param);
+                             return std::string(at == OddChunkAt::TopLevel ? "top_level" : at == OddChunkAt::InsidePdta ? "inside_pdta" : "at_the_end") +
                                     (std::get<1>(i.param) ? "_padded" : "_unpadded");
                          });
 
