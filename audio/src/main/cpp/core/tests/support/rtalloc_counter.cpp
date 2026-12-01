@@ -11,9 +11,10 @@ namespace {
 
 thread_local bool tArmed = false;
 thread_local int64_t tCount = 0;
+thread_local int64_t tFailAt = 0;
 
 void* counted(std::size_t size) {
-    if (tArmed) ++tCount;
+    if (tArmed && ++tCount == tFailAt) throw std::bad_alloc();
     void* p = std::malloc(size != 0 ? size : 1);
     if (p == nullptr) throw std::bad_alloc();
     return p;
@@ -25,7 +26,13 @@ namespace wma_test {
 
 void armAllocCounter() {
     tCount = 0;
+    tFailAt = 0;
     tArmed = true;
+}
+
+void armAllocFailure(int64_t n) {
+    armAllocCounter();
+    tFailAt = n;
 }
 
 int64_t disarmAllocCounter() {

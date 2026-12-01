@@ -40,6 +40,7 @@
 
 #include "engines/SoundFontManager.h"
 #include "engines/SoundFontModulatorReader.h"
+#include "support/RtAllocCounter.h"
 #include "support/TsfFontBuilder.h"
 #include "tsf.h"
 #include "tsf_ext.h"
@@ -725,6 +726,393 @@ TEST(RegionParity, AC_048_9_AFirstZoneWithAnOutOfRangeInstrumentIsTheGlobalZoneF
     for (const auto& r : regions) {
         EXPECT_EQ(r.scopes.presetGlobal.size(), 1u) << "region " << r.regionIndex << ": el modulador de la zona global de preset no llega";
     }
+}
+
+// =====================================================================================================================
+// Mutacion de S5 (5.9): cada limite en su punto exacto y los que escalan con los registros del hydra
+//
+// Los tests de arriba cortan por busqueda con un paso grueso (una zona, un instrumento) o con el piso de cada limite: un limite
+// movido por menos que el paso (`>` por `>=`, 64 por 65) o que solo manda cuando el hydra tiene muchos registros (el 64 x registros
+// de visitas, copiados y trabajo, que el piso tapa hasta ~16 k / ~250 k registros) no se ve. Estos ajustan el font hasta el borde
+// (unidad de visita, un `shdr` de relleno, el tamaño del archivo al byte) y arman hydras con cientos de miles de registros.
+// =====================================================================================================================
+
+/// `n` muestras PCM de relleno: cada una es un registro `shdr` (cuenta en `hydraRecords`) y no produce nada mas.
+FontDef withPadRecords(FontDef def, int n) {
+    def.samples.insert(def.samples.end(), static_cast<size_t>(n), pcmSample(1));
+    return def;
+}
+
+// ---- floats: el limite al float ------------------------------------------------------------------------------------
+
+/// Un Ogg (11072 floats), 125 PCM de smpl/2 = 4100 floats y un PCM de 1228 + `extra` floats sobre un `smpl` de 8200 bytes: 11072 +
+/// 512500 + 1228 = 524800 = 64 x 8200, EXACTO el limite de D2. Antes del ultimo PCM la capacidad es de 524288 floats y lleva 523572:
+/// el ultimo crecimiento (el unico que cruza la capacidad) pide `need` == el limite, con `extra` = 0, y uno mas con `extra` = 1.
+std::vector<uint8_t> floatsAtTheLimitFont(int extra, uint64_t* smplBytes) {
+    std::vector<uint8_t> smpl = controlOgg();
+    const uint32_t oggBytes = static_cast<uint32_t>(smpl.size());
+    constexpr uint32_t kPcmFrames = 4100;
+    smpl.resize(2 * kPcmFrames, 0);
+    *smplBytes = smpl.size();
+    FontDef def = singleSample(oggSample(oggBytes));
+    for (int i = 0; i < 125; ++i) def.samples.push_back(pcmSample(kPcmFrames));
+    def.samples.push_back(pcmSample(1228 + extra));
+    def.eosStart = kPcmFrames;
+    return build(def, smpl);
+}
+
+// Bug que atrapa: un limite de floats que rechaza el ultimo (`need >= limite` en el crecimiento, el limite de bytes sin la muestra de
+// guarda de D5, un paso acotado a limite - 1): la carga cuyo ultimo float es el del limite cae, y un float mas pasa.
+TEST(LoadBudgetFloats, AC_048_8_FloatsExactlyAtTheLimitLoadAndOneMoreIsRejected) {
+    uint64_t smplBytes = 0;
+    expectLoads(floatsAtTheLimitFont(0, &smplBytes), "floats == 64 x smpl");
+    ASSERT_EQ(smplBytes, 8200u);
+    ASSERT_EQ(kControlOggFrames + 125u * (smplBytes / 2) + 1228u, kFloatsPerSmplByte * smplBytes) << "premisa: el font produce EXACTO el limite";
+    expectRejectedBeforeAsking(floatsAtTheLimitFont(1, &smplBytes), sizeof(float) * kFloatsPerSmplByte * smplBytes, "floats == limite + 1");
+}
+
+// ---- visitas ------------------------------------------------------------------------------------------------------
+
+/// El font de visitas justo en `limit` + `over` visitas: el relleno son generadores de preset sin efecto (una visita cada uno).
+FontDef visitsAtDef(int over, uint64_t* visits) {
+    const int p = lastTrue(1, 2000, visitsWithin);
+    FontDef def = disjointRangesDef(p, kVisitInstZones);
+    const uint64_t slack = kVisitsFloor - visitsOf(def);
+    def.presets[0].zones[0].gens.insert(def.presets[0].zones[0].gens.begin(), static_cast<size_t>(slack + over), Gen{48, 0});
+    *visits = visitsOf(def);
+    return def;
+}
+
+// Bug que atrapa: un chequeo de visitas que corta una antes (`>=`) o un bucle que no cuenta (pbag, pgen, ibag, igen): con el font
+// en EXACTAMENTE 1 M visitas carga, y con una mas rechaza. La busqueda por zonas no llega: cada zona suma 1202 visitas.
+TEST(LoadBudgetVisits, AC_048_8_ExactlyTheLimitLoadsAndOneMoreVisitIsRejected) {
+    uint64_t visits = 0;
+    const FontDef atLimit = visitsAtDef(0, &visits);
+    ASSERT_EQ(visits, kVisitsFloor);
+    ASSERT_LE(kVisitsPerRecord * hydraRecords(atLimit), kVisitsFloor) << "premisa: el piso de 1 M es el limite";
+    expectLoads(build(atLimit, pcmRamp(64)), "1 M visitas");
+    const FontDef over = visitsAtDef(1, &visits);
+    ASSERT_EQ(visits, kVisitsFloor + 1);
+    expectRejectedBeforeAsking(build(over, pcmRamp(64)), kRegionBytesFloor, "1 M + 1 visitas");
+}
+
+constexpr int kPadForVisits = 20000;  // 64 x ~22 k registros = 1,4 M: manda el 64 x registros, no el piso
+
+bool paddedVisitsWithin(int presetZones) {
+    const FontDef def = withPadRecords(disjointRangesDef(presetZones, kVisitInstZones), kPadForVisits);
+    return visitsOf(def) <= std::max<uint64_t>(kVisitsFloor, kVisitsPerRecord * hydraRecords(def));
+}
+
+// Bug que atrapa: el limite de visitas sin su parte por registros (64 x registros del hydra, contando los `shdr`): un font grande y
+// legitimo con un instrumento compartido se rechazaria; con 65 o 63 el corte se corre un registro por cada uno de sus ~22 k.
+TEST(LoadBudgetVisits, AC_048_8_TheLimitScalesWithTheRecordsOfTheHydraUnder) {
+    const int p = lastTrue(1, 2000, paddedVisitsWithin);
+    const FontDef def = withPadRecords(disjointRangesDef(p, kVisitInstZones), kPadForVisits);
+    ASSERT_GT(visitsOf(def), kVisitsFloor) << "premisa: manda 64 x registros, no el piso";
+    ASSERT_GT(visitsOf(def), (kVisitsPerRecord - 1) * hydraRecords(def)) << "premisa: pasa de 63 x registros";
+    expectLoads(build(def, pcmRamp(64)), "visitas, 64 x registros debajo");
+}
+
+TEST(LoadBudgetVisits, AC_048_8_TheLimitScalesWithTheRecordsOfTheHydraOver) {
+    const int p = lastTrue(1, 2000, paddedVisitsWithin) + 1;
+    const FontDef def = withPadRecords(disjointRangesDef(p, kVisitInstZones), kPadForVisits);
+    ASSERT_GT(visitsOf(def), kVisitsPerRecord * hydraRecords(def));
+    ASSERT_LE(visitsOf(def), (kVisitsPerRecord + 1) * hydraRecords(def)) << "premisa: no pasa ni de 65 x registros";
+    expectRejectedBeforeAsking(build(def, pcmRamp(64)), kRegionBytesFloor, "visitas, 64 x registros encima");
+}
+
+// ---- bytes de regiones: el archivo, al byte ---------------------------------------------------------------------------
+
+/// Un font de mas de 16 MiB con regiones de `regionBytes` bytes y un archivo de `regionBytes + delta`: el smpl se rellena hasta
+/// que el archivo pese eso.
+bool regionsAsBigAsTheFileFont(int64_t delta, std::vector<uint8_t>* font, uint64_t* regionBytes) {
+    const uint64_t rs = tsf_ext_probe_region_bytes();
+    const int presetZones = static_cast<int>((kRegionBytesFloor + kMiB) / rs / kRegionInstZones) + 1;
+    const FontDef def = crossingRegionsDef(presetZones, kRegionInstZones);
+    *regionBytes = static_cast<uint64_t>(presetZones) * kRegionInstZones * rs;
+    const int64_t smplBytes = static_cast<int64_t>(*regionBytes) + delta - static_cast<int64_t>(build(def, pcmRamp(0)).size());
+    if (smplBytes < 128 || smplBytes % 2) return false;
+    *font = build(def, pcmRamp(static_cast<uint32_t>(smplBytes / 2)));
+    return font->size() == *regionBytes + delta;
+}
+
+// Bug que atrapa: el limite de bytes de regiones sin su parte por archivo (max(16 MiB, el archivo)): un font de mas de 16 MiB con
+// regiones del tamaño del archivo se rechazaria; o contado sin el encabezado del RIFF: el borde cae 8 bytes antes. El limite real es
+// el archivo MENOS 4 bytes (`riffSize` no cuenta «RIFF», el largo ni «sfbk»: son 12 y la cuenta suma 8): el test usa archivo - 4, que
+// carga con las dos lecturas del limite, y no fija esa diferencia de 4 bytes.
+TEST(LoadBudgetRegionBytes, AC_048_8_RegionsAsBigAsTheFileMinusFourBytesInAFileOverTheFloorLoad) {
+    std::vector<uint8_t> font;
+    uint64_t regionBytes = 0;
+    ASSERT_TRUE(regionsAsBigAsTheFileFont(4, &font, &regionBytes));
+    ASSERT_GT(regionBytes, kRegionBytesFloor) << "premisa: el piso de 16 MiB no cubre estas regiones";
+    expectLoads(font, "regiones == archivo - 4");
+}
+
+// ---- moduladores: 64 x registros de copiados y de trabajo -------------------------------------------------------------
+
+// Bug que atrapa: el limite de copiados o el de trabajo de `resolve` sin su parte por registros (64 x registros del hydra, contando los
+// `shdr`), o con 63 / 65. Se mide en el presupuesto que arma el lector (`forHydra`), sobre hydras de 40 k y 300 k registros: el 64 x
+// registros solo manda por encima de ~16 k (copiados, piso de 1 M) y ~250 k (trabajo, piso de 16 M), y cargar un font asi para cortar
+// por trabajo cuesta ~20 s con sanitizers.
+TEST(LoadBudgetModulators, AC_048_12_TheCopiedAndWorkLimitsScaleWithTheRecordsOfTheHydra) {
+    for (const int pad : {0, 40000, 300000}) {
+        const std::vector<uint8_t> font = build(withPadRecords(copiedModsDef(10, 2), pad), pcmRamp(64));
+        const uint64_t records = hydraRecords(withPadRecords(copiedModsDef(10, 2), pad));
+        const wma::sfmod::LoadBudget budget = wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(font.data(), font.size()), UINT64_MAX);
+        EXPECT_EQ(budget.copiedLimit, std::max<uint64_t>(kModCopiedFloor, kModCopiedPerRecord * records)) << pad << " registros de relleno";
+        EXPECT_EQ(budget.work.limit, std::max<uint64_t>(kResolveWorkFloor, kResolvePerRecord * records)) << pad << " registros de relleno";
+        if (pad == 300000) {
+            EXPECT_GT(kResolvePerRecord * records, kResolveWorkFloor) << "premisa: con 300 k registros manda el 64 x registros";
+        }
+    }
+}
+
+// ---- memoria del lector y la tabla: el modelo de lo que cobran -------------------------------------------------------
+
+/// El minimo `memoryBudget` con el que la tabla acepta `font` (busqueda binaria: aceptar es monotono en el presupuesto).
+uint64_t minimalMemoryBudget(const std::vector<uint8_t>& font) {
+    const auto accepts = [&](uint64_t budget) {
+        wma::sfmod::ModulatorTable table;
+        return table.buildFromFontBytes(font.data(), font.size(), budget);
+    };
+    uint64_t lo = 0, hi = uint64_t{1} << 32;  // `lo` rechaza, `hi` acepta
+    if (!accepts(hi)) return 0;
+    while (hi - lo > 1) {
+        const uint64_t mid = lo + (hi - lo) / 2;
+        if (accepts(mid)) hi = mid; else lo = mid;
+    }
+    return hi;
+}
+
+// Lo que cobra la memoria de D13, desde la definicion: el lector, por cada materializacion de una zona global (sizeof(Modulator) por
+// modulador) y por cada region (3 entradas de `RegionModulators`, las del vector de salida mientras crece, y los copiados de sus
+// cuatro ambitos); la tabla, la lista de cada region (defaults + ambitos), el vector por preset, los moduladores del archivo y los
+// tres vectores del mayor `resolve`.
+// Bug que atrapa: un termino que falta o se achica (lo de la tabla, `fileModulatorCount`, el factor 3, los copiados de una zona o de
+// la global del preset): el lector o la tabla reservan mas de lo que cobraron y la suma pasa de T sin que nada lo vea.
+TEST(LoadBudgetModulators, AC_048_12_TheMemoryTheReaderAndTheTableChargeIsTheModel) {
+    using namespace wma::sfmod;
+    constexpr int kRegions = 6, kPresetGlobal = 3, kPresetZone = 2, kInstGlobal = 4;
+    const int zoneMods[kRegions] = {0, 1, 2, 3, 1, 0};
+    FontDef def = singleSample(pcmSample(64));
+    def.presets[0].zones.assign(2, Zone{});  // [0] la global del preset; [1] la del instrumento
+    def.presets[0].zones[1].gens = {instrument(0)};
+    def.instruments[0].zones.assign(1 + kRegions, Zone{{sampleId(0)}});
+    def.instruments[0].zones[0] = Zone{};    // la global del instrumento
+    int next = 0;
+    const auto add = [&](std::vector<Mod>& to, int n) { for (int i = 0; i < n; ++i) to.push_back(distinctModulator(next++)); };
+    add(def.presetZoneMods[{0, 0}], kPresetGlobal);
+    add(def.presetZoneMods[{0, 1}], kPresetZone);
+    add(def.instrumentZoneMods[{0, 0}], kInstGlobal);
+    for (int r = 0; r < kRegions; ++r) add(def.instrumentZoneMods[{0, 1 + r}], zoneMods[r]);
+
+    const uint64_t d = defaultModulators().size(), sm = sizeof(Modulator);
+    uint64_t reader = (kPresetGlobal + kInstGlobal) * sm, table = 0, largest = 0, fileMods = kPresetGlobal + kPresetZone + kInstGlobal;
+    for (int r = 0; r < kRegions; ++r) {
+        const uint64_t scopes = kInstGlobal + kPresetGlobal + zoneMods[r] + kPresetZone;
+        reader += 3 * sizeof(RegionModulators) + scopes * sm;
+        table += sizeof(RegionModulatorList) + (d + scopes) * sizeof(NoteOnModulator);
+        largest = std::max(largest, scopes);
+        fileMods += zoneMods[r];
+    }
+    table += sizeof(std::vector<RegionModulatorList>) + sizeof(std::size_t) + fileMods * sm + 3 * (d + largest) * sm;
+
+    EXPECT_EQ(minimalMemoryBudget(build(def, pcmRamp(64))), reader + table);
+}
+
+// Bug que atrapa: `tsf_ext_load_headroom` que devuelve T entero, o un `residentBytes` que no cuenta las muestras, las regiones o los
+// presets: el lector y la tabla creerian que tienen mas de lo que queda de T. El residente sale de la sonda (bytes vivos de tsf
+// despues de cargar) y el techo se fija a ese residente mas lo que el lector y la tabla cobran, menos 1 byte.
+TEST(LoadCeiling, AC_048_12_TheHeadroomIsTMinusWhatTsfLeavesResident) {
+    const std::vector<uint8_t> font = build(copiedModsDef(200, 100), pcmRamp(64));
+    const Exact exact(font);
+    const size_t before = tsf_ext_probe_live_bytes();
+    tsf* sf = exact.load();
+    ASSERT_NE(sf, nullptr);
+    const size_t resident = tsf_ext_probe_live_bytes() - before;
+    ASSERT_GT(resident, 0u);
+    EXPECT_EQ(tsf_ext_load_headroom(sf), kCeilingBytes - resident);
+    tsf_close(sf);
+
+    const uint64_t need = minimalMemoryBudget(font);
+    ASSERT_GT(need, 100000u) << "premisa: el lector y la tabla cobran mucho mas de lo que tsf deja de margen";
+    {
+        const CeilingGuard guard(resident + need - 1);
+        tsf* under = exact.load();
+        ASSERT_NE(under, nullptr) << "premisa: tsf carga bajo ese techo";
+        EXPECT_EQ(tsf_ext_load_headroom(under), need - 1);
+        tsf_close(under);
+        expectRejectedBeforeAsking(font, 0, "un byte menos de lo que queda de T");
+    }
+    const CeilingGuard guard(resident + need);
+    expectLoads(font, "justo lo que queda de T");
+}
+
+// Bug que atrapa: el buffer de floats de un `smpo` (un solo Ogg, crece de a 65536 floats) que no se recorta apenas termina la
+// decodificacion: el hydra (que viene despues del `sdta`) se lee con el buffer crecido vivo, y el pico pasa del de la decodificacion
+// (el buffer de stb, el primer paso de floats y el `smpl` crudo).
+TEST(LoadCeiling, AC_048_8_AnSmpoFontTrimsItsFloatsBeforeTheHydraIsRead) {
+    const std::vector<uint8_t> ogg = controlOgg();
+    const std::vector<uint8_t> font = build(singleSample(pcmSample(64)), ogg, "smpo");
+    const size_t decodePhase = 1024u * 1024u + 65536u * sizeof(float) + ogg.size();
+    EXPECT_LE(measuredPeak(font), decodePhase);
+}
+
+// ---- la carga rechazada no deja nada --------------------------------------------------------------------------------
+
+// Bug que atrapa: `parseFont` rechaza por el presupuesto del lector pero no cierra el `tsf` que ya cargo: una fuga por cada font
+// hostil que se rechaza.
+TEST(LoadBudgetRejection, AC_048_7_ARejectedModulatorLoadReleasesWhatTsfLoaded) {
+    SoundFontManager manager;
+    const Exact base(baseFont());
+    ASSERT_TRUE(manager.loadFromMemory(base.bytes.get(), static_cast<int>(base.size), 44100));
+    const long live = tsf_ext_probe_live_allocations();
+    const Exact hostile(build(instrumentGlobalPerGenDef(1001, kGlobalPerGenMods), pcmRamp(64)));
+    EXPECT_FALSE(manager.loadFromMemory(hostile.bytes.get(), static_cast<int>(hostile.size), 44100));
+    EXPECT_EQ(tsf_ext_probe_live_allocations(), live) << "el tsf del font rechazado quedo vivo";
+}
+
+// ---- un bad_alloc no sale de la carga -------------------------------------------------------------------------------
+
+// Bug que atrapa: un pedido que el presupuesto dejo pasar y el heap no pudo dar sale como `std::bad_alloc` de la tabla (sin catch,
+// o sin marcar el rechazo): la tabla tiene que devolver `false` con `rejectedForBudget()`, sea cual sea la reserva que falle.
+TEST(LoadBudgetBadAlloc, AC_048_12_ABadAllocBuildingTheTableIsARejectionNotAnException) {
+    const std::vector<uint8_t> font = build(copiedModsDef(30, 3), pcmRamp(64));
+    int64_t total = 0;
+    {
+        wma::sfmod::ModulatorTable warmUp;  // los estaticos de la primera construccion (los defaults) no cuentan en las siguientes
+        EXPECT_TRUE(warmUp.buildFromFontBytes(font.data(), font.size()));
+        wma::sfmod::ModulatorTable table;
+        wma_test::armAllocCounter();
+        EXPECT_TRUE(table.buildFromFontBytes(font.data(), font.size()));
+        total = wma_test::disarmAllocCounter();
+    }
+    ASSERT_GT(total, 40) << "premisa: la construccion hace muchas reservas";
+    for (int64_t k = 1; k <= total; ++k) {
+        wma::sfmod::ModulatorTable table;
+        bool built = true;
+        wma_test::armAllocFailure(k);
+        EXPECT_NO_THROW(built = table.buildFromFontBytes(font.data(), font.size())) << "reserva " << k;
+        wma_test::disarmAllocCounter();
+        EXPECT_FALSE(built) << "reserva " << k << ": construyo con una reserva fallida";
+        EXPECT_TRUE(table.rejectedForBudget()) << "reserva " << k;
+        EXPECT_EQ(table.regionModulators(0, 0), nullptr) << "reserva " << k << ": quedo una tabla a medias";
+    }
+}
+
+// Bug que atrapa: un `bad_alloc` al armar el `ActiveFont` o la tabla sale de `loadFromMemory` (al hilo de JNI) en vez de rechazar la
+// carga, o la rechaza sin cerrar el `tsf` que ya cargo. Las primeras reservas de C++ despues de que tsf cargo estan dentro del `try`.
+TEST(LoadBudgetBadAlloc, AC_048_12_ABadAllocBuildingTheActiveFontRejectsTheLoadAndKeepsThePreviousOne) {
+    const std::vector<uint8_t> candidate = build(copiedModsDef(30, 3), pcmRamp(64));
+    {
+        wma::sfmod::ModulatorTable warmUp;  // los estaticos de la primera construccion (los defaults) no cuentan en las siguientes
+        EXPECT_TRUE(warmUp.buildFromFontBytes(candidate.data(), candidate.size()));
+    }
+    for (int64_t k = 1; k <= 12; ++k) {
+        SoundFontManager manager;
+        const Exact base(baseFont());
+        ASSERT_TRUE(manager.loadFromMemory(base.bytes.get(), static_cast<int>(base.size), 44100));
+        tsf* before = manager.getActiveSF();
+        const long live = tsf_ext_probe_live_allocations();
+        const Exact font(candidate);
+        bool accepted = true;
+        wma_test::armAllocFailure(k);
+        EXPECT_NO_THROW(accepted = manager.loadFromMemory(font.bytes.get(), static_cast<int>(font.size), 44100)) << "reserva " << k;
+        wma_test::disarmAllocCounter();
+        EXPECT_FALSE(accepted) << "reserva " << k;
+        EXPECT_EQ(manager.getActiveSF(), before) << "reserva " << k << ": el font anterior no quedo activo";
+        EXPECT_EQ(tsf_ext_probe_live_allocations(), live) << "reserva " << k << ": el tsf del font rechazado quedo vivo";
+    }
+}
+
+// Bug que atrapa: la misma paridad con el instrumento que es el TERMINAL (EOI, indice == cantidad de instrumentos): tsf lo saltea
+// (`>= instNum - 1`) y el lector, con `+ 1 > count`, lo lee como un instrumento (y su `inst[w + 1]` cae fuera del chunk).
+TEST(RegionParity, AC_048_9_AFirstZoneWithTheTerminalInstrumentIsTheGlobalZoneForTheReaderToo) {
+    FontDef def;
+    def.presets.push_back({"P", 0, 0, {Zone{{keyRange(40, 80), instrument(1)}}, Zone{{instrument(0)}}}});
+    def.instruments.push_back({"I0", {Zone{{keyRange(0, 30), sampleId(0)}}, Zone{{keyRange(50, 60), sampleId(0)}}}});
+    def.samples.push_back(pcmSample(64));
+    def.presetZoneMods[{0, 0}] = {sameModulator()};
+    const Exact font(build(def, pcmRamp(64)));
+
+    tsf* f = font.load();
+    ASSERT_NE(f, nullptr);
+    const int regionNum = tsf_ext_preset_region_count(f, 0);
+    tsf_close(f);
+    ASSERT_EQ(regionNum, 1) << "premisa: la zona [0,30] queda fuera del [40,80] de la zona global";
+
+    const auto regions = wma::sfmod::readRegionModulators(font.bytes.get(), font.size);
+    EXPECT_EQ(static_cast<int>(regions.size()), regionNum) << "el lector cuenta otras regiones que tsf";
+    for (const auto& r : regions) EXPECT_EQ(r.scopes.presetGlobal.size(), 1u) << "region " << r.regionIndex;
+}
+
+// ---- modNdx: los bordes de la validacion y lo que el lector hace solo -----------------------------------------------------
+
+/// El font de `modNdxFont` con los modNdx de los tres bags (dos zonas y el terminal) de pbag o ibag fijados a mano. La tabla tiene 4
+/// registros (3 moduladores y el terminal): el terminal de los bags cierra en 3, y 4 es lo que se tolera (apunta al terminal).
+std::vector<uint8_t> modNdxBagsFont(bool inInstrument, const std::vector<uint16_t>& modNdx, bool phdrTerminalPastTheBags = false) {
+    FontDef def = singleSample(pcmSample(64));
+    def.presets[0].zones.assign(2, Zone{{instrument(0)}});
+    def.instruments[0].zones.assign(2, Zone{{sampleId(0)}});
+    auto& zoneMods = inInstrument ? def.instrumentZoneMods : def.presetZoneMods;
+    zoneMods[{0, 0}] = {sameModulator(), distinctModulator(1)};
+    zoneMods[{0, 1}] = {distinctModulator(2)};
+    Hydra h = hydra(def);
+    std::vector<uint8_t>& bags = inInstrument ? h.ibag : h.pbag;
+    for (size_t bag = 0; bag < modNdx.size(); ++bag) {
+        bags[bag * 4 + 2] = static_cast<uint8_t>(modNdx[bag] & 0xFF);
+        bags[bag * 4 + 3] = static_cast<uint8_t>(modNdx[bag] >> 8);
+    }
+    if (phdrTerminalPastTheBags) h.phdr[38 + 24] = 100;  // el bagNdx del phdr terminal: mas alla de los bags (tsf rechaza este font)
+    return sfbk({infoList(), sdtaList("smpl", pcmRamp(64)), pdtaList(h)});
+}
+
+class ModNdxBoundary : public ::testing::TestWithParam<bool> {};
+
+// Bug que atrapa: la validacion de modNdx con un borde corrido: el salto hacia atras entre los DOS ultimos bags (el recorrido que se
+// queda corto), o una cota que tolera un registro mas alla del terminal de la tabla.
+TEST_P(ModNdxBoundary, AC_048_12_ABackwardsStepBetweenTheLastTwoBagsIsRejected) {
+    const std::vector<uint8_t> font = modNdxBagsFont(GetParam(), {0, 3, 2});
+    const Exact exact(font);
+    tsf* sf = exact.load();
+    EXPECT_NE(sf, nullptr) << "premisa: tsf acepta el font";
+    if (sf) tsf_close(sf);
+    expectRejectedBeforeAsking(font, 0, "modNdx 0,3,2");
+}
+
+TEST_P(ModNdxBoundary, AC_048_12_AModNdxOnePastWhatIsToleratedIsRejected) {
+    const std::vector<uint8_t> font = modNdxBagsFont(GetParam(), {0, 2, 5});
+    expectRejectedBeforeAsking(font, 0, "modNdx 0,2,5 (tabla de 4)");
+}
+
+TEST_P(ModNdxBoundary, AC_048_12_AModNdxPointingAtTheTableTerminalIsTolerated) {
+    expectLoads(modNdxBagsFont(GetParam(), {0, 2, 4}), "modNdx 0,2,4 (tabla de 4)");
+}
+
+INSTANTIATE_TEST_SUITE_P(Tsf, ModNdxBoundary, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& i) { return std::string(i.param ? "ibag" : "pbag"); });
+
+// Bug que atrapa: el lector que depende de que quien lo llame le pase un presupuesto ya rechazado: usado solo (sin `LoadBudget`) tiene
+// que devolver vacio ante un modNdx hostil, y con un presupuesto ya pasado tambien, aunque el font sea valido.
+TEST(ModNdxReader, AC_048_12_TheReaderRefusesAHostileModNdxWithoutABudget) {
+    const Exact exact(modNdxBagsFont(false, {2, 0, 3}));
+    EXPECT_TRUE(wma::sfmod::readRegionModulators(exact.bytes.get(), exact.size).empty());
+}
+
+TEST(ModNdxReader, AC_048_12_TheReaderRefusesAnAlreadyExceededBudget) {
+    const Exact exact(modNdxBagsFont(false, {0, 2, 3}));
+    EXPECT_FALSE(wma::sfmod::readRegionModulators(exact.bytes.get(), exact.size).empty()) << "control: el font es valido";
+    wma::sfmod::LoadBudget budget = wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(exact.bytes.get(), exact.size), UINT64_MAX);
+    ASSERT_FALSE(budget.exceeded);
+    budget.exceeded = true;
+    EXPECT_TRUE(wma::sfmod::readRegionModulators(exact.bytes.get(), exact.size, &budget).empty());
+}
+
+// Bug que atrapa: la validacion que rechaza por un bag que el lector nunca recorre: el phdr terminal que apunta mas alla de los bags
+// es cosa de `tsf_hydra_valid` (tsf rechaza el font); el lector no inventa un rechazo por modNdx y lee las zonas que tiene.
+TEST(ModNdxReader, AC_048_12_AHydraTsfRejectsAnywayIsNotRejectedForItsModNdx) {
+    const Exact exact(modNdxBagsFont(false, {0, 2, 3}, true));
+    EXPECT_EQ(wma::sfmod::readRegionModulators(exact.bytes.get(), exact.size).size(), 4u);
 }
 
 }  // namespace
