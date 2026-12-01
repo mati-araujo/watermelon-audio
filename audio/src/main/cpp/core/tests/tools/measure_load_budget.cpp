@@ -142,7 +142,7 @@ size_t countVisits(const Chunks& c) {
 }
 
 struct ModStats {
-    uint64_t copied = 0, work = 0, regions = 0, readerBytes = 0;
+    uint64_t copied = 0, work = 0, regions = 0, readerBytes = 0, readerVisits = 0;
 };
 
 // Lo que el lector y `resolve` cobran, con limites infinitos: la unidad es la del producto (no una copia de ella).
@@ -160,6 +160,7 @@ ModStats modStats(const void* data, size_t size) {
     }
     s.copied = budget.copied;
     s.readerBytes = budget.memory;
+    s.readerVisits = budget.visits;
     s.work = meter.used;
     return s;
 }
@@ -230,6 +231,7 @@ int measure(const char* path) {
     row("L2 floats / smpl", static_cast<double>(floats), 64.0 * c.smplBytes, "flt");
     row("L3 bytes de regiones", static_cast<double>(regionBytes), std::max(16.0 * kMiB, static_cast<double>(file.size())), "B");
     row("L4 visitas", static_cast<double>(visits), std::max(1e6, 64.0 * records), "vis");
+    row("L4 visitas del lector", static_cast<double>(ms.readerVisits), static_cast<double>(wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(file.data(), file.size()), 0).visitLimit), "vis");
     row("L5 moduladores copiados", static_cast<double>(ms.copied), std::max(1e6, 64.0 * records), "mod");
     row("L5 trabajo de resolve", static_cast<double>(ms.work), std::max(16e6, 64.0 * records), "u");
     row("L5 memoria del lector (cobrada)", static_cast<double>(ms.readerBytes), static_cast<double>(kCeilingBytes - tsfLive), "B");
