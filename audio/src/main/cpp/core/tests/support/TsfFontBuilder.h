@@ -11,11 +11,14 @@
  * de S3 no los alcanzo.
  *
  * Los registros y los terminales son los de `MinimalSoundFont.h` (se reusan sus `put*`). Los
- * moduladores van vacios (sólo el terminal de `pmod` / `imod`): no hacen falta para contar regiones.
+ * moduladores van vacios (sólo el terminal de `pmod` / `imod`) salvo los de `presetZoneMods` /
+ * `instrumentZoneMods` (REQ-048 S5, presupuesto de moduladores).
  */
 
 #include <cstdint>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "MinimalSoundFont.h"
@@ -26,6 +29,7 @@ namespace tsfb {
 using sf2::put16;
 using sf2::put32;
 using sf2::putChunk;
+using sf2::putModulator;
 using sf2::putFourCC;
 using sf2::putName20;
 
@@ -74,11 +78,17 @@ struct SampleDef {
     uint16_t type = 1;  // monoSample; 0x11 = mono + Vorbis (SF3)
 };
 
+/** Un modulador de `pmod` / `imod` (REQ-048 S5): los cinco campos de SF2 §8.2. */
+using Mod = sf2::Modulator;
+
 struct FontDef {
     std::vector<PresetDef> presets;
     std::vector<InstrumentDef> instruments;
     std::vector<SampleDef> samples;  // sin el terminal EOS: lo agrega `hydra()`
     uint32_t eosStart = 0;           // el `start` del EOS (la convencion de GeneralUser lo pone al final)
+    // Moduladores por zona, clave = (indice del preset o del instrumento, indice de su zona). Aparte de `Zone` para
+    // que los `Zone{{...}}` existentes no queden con un campo sin inicializar (-Wextra). La zona global es la 0.
+    std::map<std::pair<int, int>, std::vector<Mod>> presetZoneMods, instrumentZoneMods;
 };
 
 /** Los nueve chunks de la hydra, ya serializados (sin su cabecera de chunk). */
@@ -88,44 +98,61 @@ struct Hydra {
 
 inline Hydra hydra(const FontDef& def) {
     Hydra h;
-    uint16_t bagNdx = 0, genNdx = 0;
+    uint16_t bagNdx = 0, genNdx = 0, modNdx = 0;
+    int presetIndex = 0;
     for (const PresetDef& p : def.presets) {
         putName20(h.phdr, p.name.c_str());
         put16(h.phdr, p.program);
         put16(h.phdr, p.bank);
         put16(h.phdr, bagNdx);
         put32(h.phdr, 0); put32(h.phdr, 0); put32(h.phdr, 0);
+        int zoneIndex = 0;
         for (const Zone& z : p.zones) {
             put16(h.pbag, genNdx);
-            put16(h.pbag, 0);
+            put16(h.pbag, modNdx);
             for (const Gen& g : z.gens) { put16(h.pgen, g.oper); put16(h.pgen, g.amount); }
             genNdx = static_cast<uint16_t>(genNdx + z.gens.size());
+            const auto mods = def.presetZoneMods.find({presetIndex, zoneIndex++});
+            if (mods != def.presetZoneMods.end()) {
+                for (const Mod& m : mods->second) putModulator(h.pmod, m);
+                modNdx = static_cast<uint16_t>(modNdx + mods->second.size());
+            }
             ++bagNdx;
         }
+        ++presetIndex;
     }
     putName20(h.phdr, "EOP");
     put16(h.phdr, 0); put16(h.phdr, 0); put16(h.phdr, bagNdx);
     put32(h.phdr, 0); put32(h.phdr, 0); put32(h.phdr, 0);
-    put16(h.pbag, genNdx); put16(h.pbag, 0);
+    put16(h.pbag, genNdx); put16(h.pbag, modNdx);
     put16(h.pgen, 0); put16(h.pgen, 0);
     for (int i = 0; i < 5; ++i) put16(h.pmod, 0);
 
     bagNdx = 0;
     genNdx = 0;
+    modNdx = 0;
+    int instrumentIndex = 0;
     for (const InstrumentDef& in : def.instruments) {
         putName20(h.inst, in.name.c_str());
         put16(h.inst, bagNdx);
+        int zoneIndex = 0;
         for (const Zone& z : in.zones) {
             put16(h.ibag, genNdx);
-            put16(h.ibag, 0);
+            put16(h.ibag, modNdx);
             for (const Gen& g : z.gens) { put16(h.igen, g.oper); put16(h.igen, g.amount); }
             genNdx = static_cast<uint16_t>(genNdx + z.gens.size());
+            const auto mods = def.instrumentZoneMods.find({instrumentIndex, zoneIndex++});
+            if (mods != def.instrumentZoneMods.end()) {
+                for (const Mod& m : mods->second) putModulator(h.imod, m);
+                modNdx = static_cast<uint16_t>(modNdx + mods->second.size());
+            }
             ++bagNdx;
         }
+        ++instrumentIndex;
     }
     putName20(h.inst, "EOI");
     put16(h.inst, bagNdx);
-    put16(h.ibag, genNdx); put16(h.ibag, 0);
+    put16(h.ibag, genNdx); put16(h.ibag, modNdx);
     put16(h.igen, 0); put16(h.igen, 0);
     for (int i = 0; i < 5; ++i) put16(h.imod, 0);
 
