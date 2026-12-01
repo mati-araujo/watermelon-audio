@@ -121,9 +121,11 @@ struct LoadBudget {
     static constexpr std::uint64_t kCopiedFloor = 1000000;
     static constexpr std::uint64_t kWorkFloor = 16000000;
     static constexpr std::uint64_t kPerRecord = 64;
+    static constexpr std::uint64_t kVisitsFloor = 1000000;
 
     std::uint64_t copiedLimit = kCopiedFloor, memoryLimit = 0;
     std::uint64_t copied = 0, memory = 0;
+    std::uint64_t visits = 0, visitLimit = kVisitsFloor;
     /// Lo que el lector efectivamente copió (moduladores y bytes de vectores): se anota DESPUÉS de copiar, así que una guarda que
     /// cobre tarde deja `materialized > copied` / `materializedBytes > memory`. Para los tests (D4), nadie lo lee en producción.
     std::uint64_t materialized = 0, materializedBytes = 0;
@@ -140,6 +142,10 @@ struct LoadBudget {
         return b;
     }
 
+    bool chargeVisit() {
+        if (++visits > visitLimit) { exceeded = true; return false; }
+        return true;
+    }
     bool chargeCopied(std::uint64_t n) { return charge(copied, n, copiedLimit); }
     bool chargeMemory(std::uint64_t bytes) { return charge(memory, bytes, memoryLimit); }
     /// Cobra ANTES de copiar `n` moduladores: copiados y los bytes de su vector (reserva exacta).

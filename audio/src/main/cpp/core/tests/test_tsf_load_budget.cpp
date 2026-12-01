@@ -334,14 +334,16 @@ bool copiedWithin(int globalMods) {
 }
 
 // Bug que atrapa: el lector copia los moduladores de las zonas globales a CADA region (R x G) sin tope: GB de RAM y un
-// `bad_alloc` sin atrapar desde un archivo chico. Con identidades iguales lo que se mide es la copia y el trabajo juntos.
-TEST(LoadBudgetModulators, AC_048_12_CopiedModulatorsJustUnderTheLimitLoad) {
+// `bad_alloc` sin atrapar desde un archivo chico. Con 5000 regiones bajo una global de G iguales, el primero que se pasa es el TRABAJO de
+// `resolve` (G = 51 / 52), no los copiados: este par fija ese corte. El limite de copiados POR REGION lo fija el par de abajo
+// (`PerRegionCopies…`), y el de la global por GenInstrument, `InstrumentGlobalCopiedPerGenInstrument…`.
+TEST(LoadBudgetModulators, AC_048_12_RegionCopiesWhoseResolveWorkIsJustUnderTheLimitLoad) {
     const int g = lastTrue(1, 1000, copiedWithin);
     ASSERT_GT(g, 1);
-    expectLoads(build(copiedModsDef(kModRegions, g), pcmRamp(64)), "copiados debajo");
+    expectLoads(build(copiedModsDef(kModRegions, g), pcmRamp(64)), "copias por region, trabajo debajo");
 }
 
-TEST(LoadBudgetModulators, AC_048_12_CopiedModulatorsJustOverTheLimitAreRejected) {
+TEST(LoadBudgetModulators, AC_048_12_RegionCopiesWhoseResolveWorkIsJustOverTheLimitAreRejected) {
     const int g = lastTrue(1, 1000, copiedWithin) + 1;
     ASSERT_FALSE(copiedWithin(g));
     const std::vector<uint8_t> font = build(copiedModsDef(kModRegions, g), pcmRamp(64));
@@ -349,7 +351,7 @@ TEST(LoadBudgetModulators, AC_048_12_CopiedModulatorsJustOverTheLimitAreRejected
     tsf* sf = exact.load();
     EXPECT_NE(sf, nullptr) << "premisa: tsf acepta el font; lo que lo rechaza es el presupuesto del lector";
     if (sf) tsf_close(sf);
-    expectRejectedBeforeAsking(font, 0, "copiados encima");
+    expectRejectedBeforeAsking(font, 0, "copias por region, trabajo encima");
 }
 
 /// `regions` zonas bajo una global de instrumento con `instMods` moduladores DISTINTOS y un preset con `presetMods`
@@ -837,15 +839,26 @@ bool regionsAsBigAsTheFileFont(int64_t delta, std::vector<uint8_t>* font, uint64
 }
 
 // Bug que atrapa: el limite de bytes de regiones sin su parte por archivo (max(16 MiB, el archivo)): un font de mas de 16 MiB con
-// regiones del tamaño del archivo se rechazaria; o contado sin el encabezado del RIFF: el borde cae 8 bytes antes. El limite real es
-// el archivo MENOS 4 bytes (`riffSize` no cuenta «RIFF», el largo ni «sfbk»: son 12 y la cuenta suma 8): el test usa archivo - 4, que
-// carga con las dos lecturas del limite, y no fija esa diferencia de 4 bytes.
-TEST(LoadBudgetRegionBytes, AC_048_8_RegionsAsBigAsTheFileMinusFourBytesInAFileOverTheFloorLoad) {
+// regiones del tamaño del archivo se rechazaria; o contado con un encabezado de menos (+8 en vez de los 12 de «RIFF», el largo y «sfbk»:
+// el limite queda en archivo - 4): las regiones == archivo se rechazarian. El archivo mide siempre un numero par (el relleno de
+// RIFF), asi que el escalon mas chico es 2 bytes: archivo + 2 carga, archivo exacto carga, archivo - 2 rechaza.
+TEST(LoadBudgetRegionBytes, AC_048_8_RegionsAsBigAsTheFileInAFileOverTheFloorLoad) {
+    for (const int64_t delta : {2, 0}) {
+        std::vector<uint8_t> font;
+        uint64_t regionBytes = 0;
+        ASSERT_TRUE(regionsAsBigAsTheFileFont(delta, &font, &regionBytes));
+        ASSERT_GT(regionBytes, kRegionBytesFloor) << "premisa: el piso de 16 MiB no cubre estas regiones";
+        expectLoads(font, delta ? "regiones == archivo - 2" : "regiones == archivo");
+    }
+}
+
+TEST(LoadBudgetRegionBytes, AC_048_8_RegionsTwoBytesOverTheFileAreRejectedBeforeAsking) {
     std::vector<uint8_t> font;
     uint64_t regionBytes = 0;
-    ASSERT_TRUE(regionsAsBigAsTheFileFont(4, &font, &regionBytes));
+    ASSERT_TRUE(regionsAsBigAsTheFileFont(-2, &font, &regionBytes));
     ASSERT_GT(regionBytes, kRegionBytesFloor) << "premisa: el piso de 16 MiB no cubre estas regiones";
-    expectLoads(font, "regiones == archivo - 4");
+    // Sin techo de pedido: el mayor es el buffer de floats del `smpl` (2 x el archivo), que no es lo que se mide aca.
+    expectRejectedBeforeAsking(font, 0, "regiones == archivo + 2");
 }
 
 // ---- moduladores: 64 x registros de copiados y de trabajo -------------------------------------------------------------
@@ -1114,5 +1127,175 @@ TEST(ModNdxReader, AC_048_12_AHydraTsfRejectsAnywayIsNotRejectedForItsModNdx) {
     const Exact exact(modNdxBagsFont(false, {0, 2, 3}, true));
     EXPECT_EQ(wma::sfmod::readRegionModulators(exact.bytes.get(), exact.size).size(), 4u);
 }
+
+// =====================================================================================================================
+// Segunda revision de S5 (D12, D13): el lector ve el MISMO hydra que tsf, y cuenta sus propias visitas
+// =====================================================================================================================
+
+enum class OddChunkAt { TopLevel, InsidePdta };
+
+/// `junk` de UN byte, de largo impar: con su relleno en cero (`padded`) o sin el (el escritor que no rellena, que tsf carga).
+void putOddJunk(std::vector<uint8_t>& out, bool padded) {
+    putFourCC(out, "junk");
+    put32(out, 1);
+    out.push_back('J');
+    if (padded) out.push_back(0);
+}
+
+/// El font de `def` con un chunk impar antes del hydra (entre `sdta` y `pdta`) o dentro del `pdta` (entre `phdr` y `pbag`).
+std::vector<uint8_t> fontWithOddChunk(const FontDef& def, OddChunkAt where, bool padded) {
+    const Hydra h = hydra(def);
+    std::vector<uint8_t> junk;
+    putOddJunk(junk, padded);
+    if (where == OddChunkAt::TopLevel) return sfbk({infoList(), sdtaList("smpl", pcmRamp(64)), junk, pdtaList(h)});
+    std::vector<uint8_t> chunks;
+    putChunk(chunks, "phdr", h.phdr);
+    chunks.insert(chunks.end(), junk.begin(), junk.end());
+    putChunk(chunks, "pbag", h.pbag); putChunk(chunks, "pmod", h.pmod); putChunk(chunks, "pgen", h.pgen);
+    putChunk(chunks, "inst", h.inst); putChunk(chunks, "ibag", h.ibag); putChunk(chunks, "imod", h.imod);
+    putChunk(chunks, "igen", h.igen); putChunk(chunks, "shdr", h.shdr);
+    return sfbk({infoList(), sdtaList("smpl", pcmRamp(64)), listChunk("pdta", chunks)});
+}
+
+class OddChunk : public ::testing::TestWithParam<std::tuple<OddChunkAt, bool>> {};
+
+// Bug que atrapa (revision de S5, bloqueante): `findHydra` salteaba SIEMPRE el byte tras un chunk de largo impar; tsf toma ese byte como
+// el primero del id siguiente si no es cero (escritor sin relleno). Con un chunk impar sin relleno el lector leia un hydra que tsf nunca
+// vio (ni valido ni conto visitas) y lo recorria sin medidor. Los dos tienen que ver el mismo hydra: las mismas regiones y los mismos
+// moduladores. Con relleno en cero (el caso normal) siempre coincidieron: es el control.
+TEST_P(OddChunk, AC_048_12_TheReaderSeesTheSameHydraAsTsf) {
+    const FontDef def = copiedModsDef(3, 2);
+    const Exact font(fontWithOddChunk(def, std::get<0>(GetParam()), std::get<1>(GetParam())));
+    tsf* f = font.load();
+    ASSERT_NE(f, nullptr) << "premisa: tsf carga el font (con o sin relleno)";
+    const int regionNum = tsf_ext_preset_region_count(f, 0);
+    tsf_close(f);
+    ASSERT_EQ(regionNum, 3);
+
+    EXPECT_TRUE(wma::sfmod::findHydra(font.bytes.get(), font.size).complete) << "el lector no encontro el hydra que tsf cargo";
+    const auto regions = wma::sfmod::readRegionModulators(font.bytes.get(), font.size);
+    ASSERT_EQ(static_cast<int>(regions.size()), regionNum) << "el lector cuenta otras regiones que tsf";
+    for (const auto& r : regions) EXPECT_EQ(r.scopes.instrumentGlobal.size(), 2u) << "region " << r.regionIndex;
+}
+
+INSTANTIATE_TEST_SUITE_P(Tsf, OddChunk,
+                         ::testing::Combine(::testing::Values(OddChunkAt::TopLevel, OddChunkAt::InsidePdta), ::testing::Bool()),
+                         [](const ::testing::TestParamInfo<std::tuple<OddChunkAt, bool>>& i) {
+                             return std::string(std::get<0>(i.param) == OddChunkAt::TopLevel ? "top_level" : "inside_pdta") +
+                                    (std::get<1>(i.param) ? "_padded" : "_unpadded");
+                         });
+
+// Bug que atrapa: el lector con un medidor de visitas que cuenta otra unidad que tsf (un bucle sin contar, o contado dos veces), o un
+// limite corrido en uno (`>=`): con el limite en EXACTAMENTE las visitas del font carga y con una menos rechaza. La unidad es la de
+// tsf: cada iteracion de pbag, pgen, ibag e igen. El limite se fija a mano (determinista): lo que se mide es el contador, no una carga.
+class ReaderVisits : public ::testing::TestWithParam<bool> {};  // true: el font produce regiones
+
+TEST_P(ReaderVisits, AC_048_8_TheReaderChargesEachVisitOfItsFourLoopsAndRejectsOneOverTheLimit) {
+    const FontDef def = GetParam() ? crossingRegionsDef(3, 4) : disjointRangesDef(3, 4);
+    const uint64_t visits = visitsOf(def);
+    const Exact font(build(def, pcmRamp(64)));
+    const auto run = [&](uint64_t limit, wma::sfmod::LoadBudget* budget) {
+        *budget = wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(font.bytes.get(), font.size), UINT64_MAX);
+        budget->visitLimit = limit;
+        return wma::sfmod::readRegionModulators(font.bytes.get(), font.size, budget);
+    };
+
+    wma::sfmod::LoadBudget atLimit;
+    const auto regions = run(visits, &atLimit);
+    EXPECT_FALSE(atLimit.exceeded) << "rechazo un recorrido que cabe justo";
+    EXPECT_EQ(atLimit.visits, visits) << "el lector cuenta otras visitas que tsf";
+    EXPECT_EQ(regions.empty(), !GetParam());
+
+    wma::sfmod::LoadBudget over;
+    EXPECT_TRUE(run(visits - 1, &over).empty());
+    EXPECT_TRUE(over.exceeded) << "un recorrido una visita encima del limite no se rechazo";
+    EXPECT_TRUE(over.exceededAny());
+}
+
+INSTANTIATE_TEST_SUITE_P(Tsf, ReaderVisits, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& i) { return std::string(i.param ? "with_regions" : "disjoint_ranges"); });
+
+// Bug que atrapa: el limite de visitas del lector sin su parte por registros (64 x registros del hydra, contando los `shdr`), o sin su
+// piso de 1 M, o con 63 / 65: es el MISMO limite que el de tsf (D8), y un font grande y legitimo con un instrumento compartido se
+// rechazaria. Sobre hydras de 0, 40 k y 300 k registros: el 64 x registros manda por encima de ~16 k.
+TEST(ReaderVisitLimit, AC_048_8_TheReaderLimitIsTheSameAsTsfs) {
+    for (const int pad : {0, 40000, 300000}) {
+        const FontDef def = withPadRecords(copiedModsDef(10, 2), pad);
+        const std::vector<uint8_t> font = build(def, pcmRamp(64));
+        const wma::sfmod::LoadBudget budget = wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(font.data(), font.size()), UINT64_MAX);
+        EXPECT_EQ(budget.visitLimit, std::max<uint64_t>(kVisitsFloor, kVisitsPerRecord * hydraRecords(def))) << pad << " registros de relleno";
+    }
+}
+
+// ---- copiados por region: el limite, en el termino de cada ambito -------------------------------------------------------------
+
+enum class CopyScope { PresetGlobal, PresetZone };
+
+constexpr int kCopyPresetZones = 100, kCopyInstZones = 900;
+
+/// 100 zonas de preset con instrumento sobre un instrumento de 900 zonas con muestra: 90 000 regiones, y en cada una `k` moduladores
+/// IGUALES (se funden en `resolve`) en el ambito `scope` del PRESET. Los del instrumento no sirven para este par: con ellos corta antes
+/// el trabajo de `resolve` (cada region mezcla los `k` contra los defaults), no los copiados.
+FontDef perRegionCopiesDef(CopyScope scope, int k) {
+    FontDef def = singleSample(pcmSample(64));
+    def.presets[0].zones.assign(kCopyPresetZones, Zone{{instrument(0)}});
+    def.instruments[0].zones.assign(kCopyInstZones, Zone{{sampleId(0)}});
+    if (scope == CopyScope::PresetGlobal) {
+        def.presets[0].zones.insert(def.presets[0].zones.begin(), Zone{{}});
+        def.presetZoneMods[{0, 0}].assign(k, sameModulator());
+    } else {
+        for (int z = 0; z < kCopyPresetZones; ++z) def.presetZoneMods[{0, z}].assign(k, sameModulator());
+    }
+    return def;
+}
+
+/// Lo que el lector copia (D13): `k` por region, mas la materializacion de la global del preset (una vez).
+uint64_t perRegionCopies(CopyScope scope, int k) {
+    const uint64_t regions = static_cast<uint64_t>(kCopyPresetZones) * kCopyInstZones;
+    uint64_t copied = regions * k;
+    if (scope == CopyScope::PresetGlobal) copied += k;
+    return copied;
+}
+
+class PerRegionCopies : public ::testing::TestWithParam<CopyScope> {
+protected:
+    static int largestUnderTheLimit(CopyScope scope) {
+        return lastTrue(1, 40, [&](int k) {
+            return perRegionCopies(scope, k) <= std::max<uint64_t>(kModCopiedFloor, kModCopiedPerRecord * hydraRecords(perRegionCopiesDef(scope, k)));
+        });
+    }
+};
+
+// Bug que atrapa (revision de S5, menor): un termino de `copiedHere` que falta (los moduladores de la global o de la zona del preset):
+// el lector copia R x k y cobra menos. Cada par es JUSTO DEBAJO (carga) y JUSTO ENCIMA (rechaza) del limite de
+// COPIADOS: la global del preset con k = 11 copia 990 011 y con 12, 1 080 011; el trabajo de `resolve` (16 M) no corta en ninguno de los dos.
+TEST_P(PerRegionCopies, AC_048_12_JustUnderTheCopiedLimitLoads) {
+    const int k = largestUnderTheLimit(GetParam());
+    ASSERT_EQ(k, 11) << "premisa: 90 000 regiones x 11 = 990 000 <= 1 M < 90 000 x 12";
+    expectLoads(build(perRegionCopiesDef(GetParam(), k), pcmRamp(64)), "copiados por region debajo");
+}
+
+TEST_P(PerRegionCopies, AC_048_12_JustOverTheCopiedLimitIsRejectedByTheReader) {
+    const int k = largestUnderTheLimit(GetParam()) + 1;
+    const std::vector<uint8_t> font = build(perRegionCopiesDef(GetParam(), k), pcmRamp(64));
+    const Exact exact(font);
+    tsf* sf = exact.load();
+    EXPECT_NE(sf, nullptr) << "premisa: tsf acepta el font; lo que lo rechaza es el presupuesto del lector";
+    if (sf) tsf_close(sf);
+
+    // El lector solo, con memoria y trabajo sin tope: lo unico que le queda para cortar son los copiados.
+    wma::sfmod::LoadBudget budget = wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(exact.bytes.get(), exact.size), UINT64_MAX);
+    const auto regions = wma::sfmod::readRegionModulators(exact.bytes.get(), exact.size, &budget);
+    EXPECT_TRUE(budget.exceeded) << "el lector copio " << perRegionCopies(GetParam(), k) << " moduladores (limite " << budget.copiedLimit << ") sin rechazar";
+    EXPECT_TRUE(regions.empty());
+    EXPECT_LT(budget.visits, budget.visitLimit) << "premisa: no son las visitas lo que corta";
+    expectRejectedBeforeAsking(font, 0, "copiados por region encima");
+}
+
+INSTANTIATE_TEST_SUITE_P(Tsf, PerRegionCopies,
+                         ::testing::Values(CopyScope::PresetGlobal, CopyScope::PresetZone),
+                         [](const ::testing::TestParamInfo<CopyScope>& i) {
+                             return std::string(i.param == CopyScope::PresetGlobal ? "preset_global" : "preset_zone");
+                         });
 
 }  // namespace
