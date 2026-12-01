@@ -332,6 +332,9 @@ gate_guardrails() {
     # todavia llamandose "contrato".
     step guardrails ituner-self   python3 scripts/check-ituner-implementations.py --self-test || return 1
     step guardrails ituner-impls  python3 scripts/check-ituner-implementations.py || return 1
+    # REQ-048 S5 (D12) — toda reserva de la carga de un SoundFont pasa por el presupuesto (tsf.h), source-only.
+    step guardrails tsf-alloc-self python3 scripts/check-tsf-load-alloc.py --self-test || return 1
+    step guardrails tsf-alloc     python3 scripts/check-tsf-load-alloc.py || return 1
     # REQ-013 — "?quien LLAMA a esto?". REQ-012 entrego un mecanismo completo,
     # verificado con TSan y mutacion, que nadie llamaba en produccion: en un
     # telefono el DSP de entrada seguia sin seguir al rate, con la suite entera
@@ -341,9 +344,6 @@ gate_guardrails() {
     # lint tiene una degradacion silenciosa propia —si `DEF_RE` deja de matchear,
     # el conjunto detectado queda vacio, coincide con "no hay deuda nueva" y el
     # lint queda VERDE PARA SIEMPRE revisando nada.
-    # REQ-048 S5 (D12) — toda reserva de la carga de un SoundFont pasa por el presupuesto (tsf.h), source-only.
-    step guardrails tsf-alloc-self python3 scripts/check-tsf-load-alloc.py --self-test || return 1
-    step guardrails tsf-alloc     python3 scripts/check-tsf-load-alloc.py || return 1
     step guardrails callers-self  python3 scripts/check-mechanism-callers.py --self-test || return 1
     step guardrails callers       python3 scripts/check-mechanism-callers.py || return 1
     step guardrails doc-self      python3 scripts/check-doc-counts.py --self-test || return 1
