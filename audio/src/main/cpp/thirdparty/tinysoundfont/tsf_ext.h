@@ -215,6 +215,20 @@ int tsf_ext_probe_region_is_unwritten(const tsf* f, int presetIndex, int regionI
 // unico camino al desborde de `pos + count`, que `tsf_load_memory` tapa acotando el RIFF al buffer.
 int tsf_ext_probe_memory_skip(unsigned int total, unsigned int pos, unsigned int count,
                               unsigned int* posAfter);
+
+// ---- REQ-048 S5: el techo de la carga (T) y su pico, para los tests ---------------------------------
+//
+// Bytes vivos que pidio tsf (TSF_MALLOC / TSF_REALLOC menos TSF_FREE; un realloc cuenta como reemplazo:
+// vivos - viejo + nuevo) y el mayor valor que alcanzaron desde el ultimo `reset`. Sin el header de la sonda.
+size_t tsf_ext_probe_live_bytes(void);
+size_t tsf_ext_probe_peak_live_bytes(void);
+// Cambia el techo T de la carga (`bytes` = 0 vuelve al de produccion). Un test lo baja para no pedir 640 MiB.
+// Persiste entre cargas: quien lo cambia lo restaura.
+void tsf_ext_probe_set_load_ceiling(size_t bytes);
+// El techo que la carga aplica ahora: el de la sonda si no es 0, y si no el de produccion (640 MiB).
+size_t tsf_ext_probe_load_ceiling(void);
+// sizeof(struct tsf_region): el tipo es opaco fuera de tsf_impl.cpp y el limite de bytes de regiones se cuenta con el.
+size_t tsf_ext_probe_region_bytes(void);
 #endif
 
 #ifdef __cplusplus

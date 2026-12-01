@@ -44,6 +44,10 @@ std::atomic<size_t> gProbeReservations{0};
 std::atomic<size_t> gProbeFailAt{0};
 std::atomic<bool> gProbeFailed{false};
 std::atomic<bool> gProbeFill{false};
+// REQ-048 S5: bytes vivos de tsf y su pico (un realloc cuenta como reemplazo), y el techo de la carga.
+std::atomic<size_t> gProbeLiveBytes{0};
+std::atomic<size_t> gProbePeakBytes{0};
+std::atomic<size_t> gProbeCeilingOverride{0};
 // = TSF_VORBIS_BUFFER_SIZE de tsf.h, que todavia no se incluyo (static_assert abajo).
 constexpr size_t kProbeDecoderBufferBytes = 1024 * 1024;
 // Cada bloque de tsf lleva delante su tamaño: el relleno de un realloc necesita el viejo, y el
@@ -51,6 +55,13 @@ constexpr size_t kProbeDecoderBufferBytes = 1024 * 1024;
 // alineacion de malloc.
 constexpr size_t kProbeHeader = 16;
 
+void probeLiveAdd(size_t added, size_t removed) {
+    const size_t now = gProbeLiveBytes.fetch_add(added) + added - removed;
+    gProbeLiveBytes.fetch_sub(removed);
+    size_t peak = gProbePeakBytes.load();
+    while (now > peak && !gProbePeakBytes.compare_exchange_weak(peak, now)) {
+    }
+}
 void probeSeen(size_t bytes) {
     size_t seen = gProbeLargest.load();
     while (bytes > seen && !gProbeLargest.compare_exchange_weak(seen, bytes)) {
@@ -86,6 +97,7 @@ void* probeTsfMalloc(size_t bytes) {
     unsigned char* raw = static_cast<unsigned char*>(malloc(bytes + kProbeHeader));
     if (!raw) return nullptr;
     ++gProbeLive;
+    probeLiveAdd(bytes, 0);
     return probeAdopt(raw, bytes, 0);
 }
 // Como realloc: si falla devuelve NULL y el bloque original sigue vivo.
@@ -96,17 +108,20 @@ void* probeTsfRealloc(void* ptr, size_t bytes) {
         unsigned char* raw = static_cast<unsigned char*>(malloc(bytes + kProbeHeader));
         if (!raw) return nullptr;
         ++gProbeLive;
+        probeLiveAdd(bytes, 0);
         return probeAdopt(raw, bytes, 0);
     }
     const size_t old = probeBlockBytes(ptr);
     unsigned char* raw = static_cast<unsigned char*>(
         realloc(static_cast<unsigned char*>(ptr) - kProbeHeader, bytes + kProbeHeader));
     if (!raw) return nullptr;
+    probeLiveAdd(bytes, old);
     return probeAdopt(raw, bytes, old);
 }
 void probeTsfFree(void* ptr) {
     if (!ptr) return;
     --gProbeLive;
+    probeLiveAdd(0, probeBlockBytes(ptr));
     free(static_cast<unsigned char*>(ptr) - kProbeHeader);
 }
 }  // namespace
@@ -153,7 +168,15 @@ extern "C" void tsf_ext_probe_reset(void) {
     gProbeReservations = 0;
     gProbeFailAt = 0;
     gProbeFailed = false;
+    gProbePeakBytes = gProbeLiveBytes.load();
 }
+extern "C" size_t tsf_ext_probe_live_bytes(void) { return gProbeLiveBytes.load(); }
+extern "C" size_t tsf_ext_probe_peak_live_bytes(void) { return gProbePeakBytes.load(); }
+extern "C" void tsf_ext_probe_set_load_ceiling(size_t bytes) { gProbeCeilingOverride = bytes; }
+// REQ-048 S5, FASE A (stub): nada lee todavia el techo, y el de produccion no existe. La fase B lo reemplaza
+// por la constante de tsf.h (640 MiB) y hace que `tsf_load` rechace antes de pasarla.
+extern "C" size_t tsf_ext_probe_load_ceiling(void) { return gProbeCeilingOverride.load(); }
+extern "C" size_t tsf_ext_probe_region_bytes(void) { return sizeof(struct tsf_region); }
 extern "C" long tsf_ext_probe_live_allocations(void) { return gProbeLive.load(); }
 extern "C" void tsf_ext_probe_fill_allocations(int on) { gProbeFill = (on != 0); }
 extern "C" void tsf_ext_probe_fail_at_reservation(size_t k) {
