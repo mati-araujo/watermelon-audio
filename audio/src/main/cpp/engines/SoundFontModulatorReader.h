@@ -108,7 +108,7 @@ struct Chunk {
 /// o >= 'z', el hijo que no cabe en su padre, el RIFF anidado y el RIFF/LIST de menos de 4 bytes cortan acá donde cortan en tsf. Si tsf
 /// cambia una condición cambia ésta; `ReaderParity.*` cruza cada una.
 inline bool readChunk(Chunk* parent, Chunk& chunk, Cursor& s) {
-    constexpr std::size_t kHead = 8;  // sizeof(tsf_fourcc) + sizeof(tsf_u32); la suma en size_t es la de tsf, con su vuelta en 32 bits
+    constexpr std::uint32_t kHead = 8;  // sizeof(tsf_fourcc) + sizeof(tsf_u32), en u32 como `parent->size`: tsf no suma el largo del hijo a la cabecera
     unsigned idRead = 0;
     chunk.padPending = 0;
     if (parent && parent->padPending && parent->size > 0) {
@@ -122,9 +122,10 @@ inline bool readChunk(Chunk* parent, Chunk& chunk, Cursor& s) {
     std::uint8_t sz[4];
     if (!s.readExact(sz, 4)) return false;
     chunk.size = rd32(sz);
-    if (parent && kHead + chunk.size > parent->size) return false;
+    if (parent && chunk.size > parent->size - kHead) return false;  // el padre ya tiene >= kHead (arriba): sin sumar, que da la vuelta en 32 bits
     if (parent) {
-        parent->size -= static_cast<std::uint32_t>(kHead + chunk.size);
+        parent->size -= kHead;
+        parent->size -= chunk.size;
         parent->padPending = static_cast<std::uint8_t>(chunk.size & 1);
     }
     const bool isRiff = isFourCC(chunk.id, "RIFF"), isList = isFourCC(chunk.id, "LIST");

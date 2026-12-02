@@ -568,8 +568,11 @@ static TSF_BOOL tsf_riffchunk_read(struct tsf_riffchunk* parent, struct tsf_riff
 	if (parent && sizeof(tsf_fourcc) + sizeof(tsf_u32) > parent->size) return TSF_FALSE;
 	if (!tsf_stream_read_exact(stream, &chunk->id[idRead], sizeof(tsf_fourcc) - idRead) || *chunk->id <= ' ' || *chunk->id >= 'z') return TSF_FALSE;
 	if (!tsf_stream_read_exact(stream, &chunk->size, sizeof(tsf_u32))) return TSF_FALSE;
-	if (parent && sizeof(tsf_fourcc) + sizeof(tsf_u32) + chunk->size > parent->size) return TSF_FALSE;
-	if (parent) parent->size -= sizeof(tsf_fourcc) + sizeof(tsf_u32) + chunk->size, parent->padPending = (tsf_u8)(chunk->size & 1);
+	// watermelon-audio (REQ-048 S5): `8 + chunk->size` en size_t daba la vuelta en 32 bits (armeabi-v7a, x86) con un largo de
+	// 0xFFFFFFF8..0xFFFFFFFF y el hijo "cabia"; el padre ya tiene >= 8 (arriba), asi que se compara contra lo que le queda tras la
+	// cabecera y se descuentan por separado, sin sumar antes. El mismo font se comportaba distinto segun la ABI.
+	if (parent && chunk->size > parent->size - (tsf_u32)(sizeof(tsf_fourcc) + sizeof(tsf_u32))) return TSF_FALSE;
+	if (parent) parent->size -= (tsf_u32)(sizeof(tsf_fourcc) + sizeof(tsf_u32)), parent->size -= chunk->size, parent->padPending = (tsf_u8)(chunk->size & 1);
 	IsRiff = TSF_FourCCEquals(chunk->id, "RIFF"), IsList = TSF_FourCCEquals(chunk->id, "LIST");
 	if (IsRiff && parent) return TSF_FALSE; //not allowed
 	if (!IsRiff && !IsList) return TSF_TRUE; //custom type without sub type
