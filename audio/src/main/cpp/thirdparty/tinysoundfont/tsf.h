@@ -283,6 +283,11 @@ TSFDEF float tsf_channel_get_tuning(tsf* f, int channel);
 #  define TSF_REALLOC realloc
 #endif
 
+#if !defined(TSF_QSORT)
+#  include <stdlib.h>
+#  define TSF_QSORT   qsort // watermelon-audio (REQ-048 S5, D14): el orden de los presets
+#endif
+
 #if !defined(TSF_MEMCPY) || !defined(TSF_MEMSET)
 #  include <string.h>
 #  define TSF_MEMCPY  memcpy
@@ -823,7 +828,7 @@ static void tsf_region_envtosecs(struct tsf_envelope* p, TSF_BOOL sustainIsGain)
 #  define TSF_ORDER_STEP() ((void)0) // sonda de los tests: un paso del orden de los presets (REQ-048 S5, D14)
 #endif
 
-enum { TSF_BUDGET_HYDRA, TSF_BUDGET_RAW, TSF_BUDGET_FLOATS, TSF_BUDGET_STB, TSF_BUDGET_PRESETS, TSF_BUDGET_REGIONS, TSF_BUDGET_STRUCT, TSF_BUDGET_CATEGORIES };
+enum { TSF_BUDGET_HYDRA, TSF_BUDGET_RAW, TSF_BUDGET_FLOATS, TSF_BUDGET_STB, TSF_BUDGET_PRESETS, TSF_BUDGET_REGIONS, TSF_BUDGET_STRUCT, TSF_BUDGET_SCRATCH, TSF_BUDGET_CATEGORIES };
 
 struct tsf_load_budget
 {
@@ -1091,10 +1096,26 @@ static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hy
 	return regionCount;
 }
 
+// watermelon-audio (REQ-048 S5, D14): el lugar de cada preset es su posicion en el orden por (bank, preset, posicion en el archivo),
+// un orden total estricto: el mismo que daba contar, para cada `phdr`, cuantos otros lo preceden (O(P^2): 120 000 `phdr` vacios
+// con el mismo `presetBagNdx` tardaban 8,6 s), ahora con un sort de indices (O(P log P)). Las dos tablas de 12 B por preset pasan por el
+// presupuesto (categoria SCRATCH: cuenta en el techo T pero no queda residente) y se liberan al terminar (la de claves, antes de reservar las regiones).
+struct tsf_preset_key { tsf_u16 bank, preset; tsf_u32 index; };
+
+static int tsf_preset_key_compare(const void* a, const void* b)
+{
+	const struct tsf_preset_key *x = (const struct tsf_preset_key*)a, *y = (const struct tsf_preset_key*)b;
+	TSF_ORDER_STEP();
+	if (x->bank != y->bank) return (x->bank < y->bank ? -1 : 1);
+	if (x->preset != y->preset) return (x->preset < y->preset ? -1 : 1);
+	return (x->index < y->index ? -1 : (x->index > y->index ? 1 : 0));
+}
+
 static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int fontSampleCount, struct tsf_load_budget* budget)
 {
 	// Read each preset.
 	struct tsf_hydra_phdr *pphdr, *pphdrMax;
+	struct tsf_preset_key* keys; tsf_u32* sortedIndexOf;
 	// watermelon-audio (REQ-048 S5, D8): visitas <= max(1 M, 64 x los registros del hydra), contados en la pasada de conteo.
 	tsf_u64 records = (tsf_u64)hydra->phdrNum + hydra->pbagNum + hydra->pmodNum + hydra->pgenNum + hydra->instNum + hydra->ibagNum + hydra->imodNum + hydra->igenNum + hydra->shdrNum;
 	if (records * TSF_LOAD_VISITS_PER_RECORD > budget->visitLimit) budget->visitLimit = records * TSF_LOAD_VISITS_PER_RECORD;
@@ -1102,20 +1123,24 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 	res->presets = (struct tsf_preset*)tsf_budget_malloc(budget, TSF_BUDGET_PRESETS, (tsf_u64)res->presetNum * sizeof(struct tsf_preset));
 	if (!res->presets) return 0;
 	else { int i; for (i = 0; i != res->presetNum; i++) res->presets[i].regions = TSF_NULL; }
+	keys = (struct tsf_preset_key*)tsf_budget_malloc(budget, TSF_BUDGET_SCRATCH, (tsf_u64)res->presetNum * sizeof(struct tsf_preset_key));
+	sortedIndexOf = (tsf_u32*)tsf_budget_malloc(budget, TSF_BUDGET_SCRATCH, (tsf_u64)res->presetNum * sizeof(tsf_u32));
+	if (!keys || !sortedIndexOf)
+	{
+		TSF_FREE(keys); TSF_FREE(sortedIndexOf); TSF_FREE(res->presets);
+		return 0;
+	}
+	{
+		int i;
+		for (i = 0; i != res->presetNum; i++) { keys[i].bank = hydra->phdrs[i].bank; keys[i].preset = hydra->phdrs[i].preset; keys[i].index = (tsf_u32)i; }
+		TSF_QSORT(keys, (size_t)res->presetNum, sizeof(*keys), tsf_preset_key_compare);
+		for (i = 0; i != res->presetNum; i++) sortedIndexOf[keys[i].index] = (tsf_u32)i;
+	}
+	TSF_FREE(keys);
 	for (pphdr = hydra->phdrs, pphdrMax = pphdr + hydra->phdrNum - 1; pphdr != pphdrMax; pphdr++)
 	{
-		int sortedIndex = 0;
-		struct tsf_hydra_phdr *otherphdr;
+		int sortedIndex = (int)sortedIndexOf[pphdr - hydra->phdrs];
 		struct tsf_preset* preset;
-		for (otherphdr = hydra->phdrs; otherphdr != pphdrMax; otherphdr++)
-		{
-			TSF_ORDER_STEP();
-			if (otherphdr == pphdr || otherphdr->bank > pphdr->bank) continue;
-			else if (otherphdr->bank < pphdr->bank) sortedIndex++;
-			else if (otherphdr->preset > pphdr->preset) continue;
-			else if (otherphdr->preset < pphdr->preset) sortedIndex++;
-			else if (otherphdr < pphdr) sortedIndex++;
-		}
 
 		preset = &res->presets[sortedIndex];
 		TSF_MEMCPY(preset->presetName, pphdr->presetName, sizeof(preset->presetName));
@@ -1129,10 +1154,12 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 		{
 			int i; for (i = 0; i != res->presetNum; i++) TSF_FREE(res->presets[i].regions);
 			TSF_FREE(res->presets);
+			TSF_FREE(sortedIndexOf);
 			return 0;
 		}
 		tsf_preset_regions(hydra, pphdr, fontSampleCount, TSF_NULL, preset->regions);
 	}
+	TSF_FREE(sortedIndexOf);
 	return 1;
 }
 
