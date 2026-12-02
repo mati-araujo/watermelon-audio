@@ -76,12 +76,64 @@ inline bool isFourCC(const std::uint8_t* d, const char* cc) {
     return std::memcmp(d, cc, 4) == 0;
 }
 
-/// Dónde empieza el hermano de un chunk de `size` bytes cuyo cuerpo termina en `bodyEnd`, dentro de un padre que termina en `parentEnd`.
-/// LA MISMA regla que `tsf_riffchunk_read` (tsf.h, S2 2.2c y S4): tras un chunk de largo impar el byte siguiente es el relleno SÓLO si
-/// es cero y el padre todavía tiene bytes; si no, es el primer byte del id del hermano (el escritor que no rellena). Saltearlo siempre
-/// hacía que el lector leyera un hydra que tsf no vio.
-inline std::size_t siblingOffset(const std::uint8_t* d, std::size_t bodyEnd, std::size_t parentEnd, std::uint32_t size) {
-    return ((size & 1) && bodyEnd < parentEnd && d[bodyEnd] == 0) ? bodyEnd + 1 : bodyEnd;
+/// El recorrido de chunks de `tsf_load`, copiado de `tsf_riffchunk_read` (tsf.h): el lector camina el archivo con las MISMAS condiciones
+/// de corte que tsf, sobre el mismo stream (lectura exacta, skip contra lo que queda), y por eso ve siempre el mismo hydra que tsf.
+/// Todo se compara contra lo que QUEDA, nunca contra una suma que pueda dar la vuelta con un size_t de 32 bits.
+struct Cursor {
+    const std::uint8_t* d = nullptr;
+    std::size_t total = 0, pos = 0;
+    // Como `tsf_stream_memory_read`: una lectura corta consume lo que había y falla.
+    bool readExact(void* out, std::size_t n) {
+        const bool whole = n <= total - pos;
+        const std::size_t got = whole ? n : total - pos;
+        if (got) std::memcpy(out, d + pos, got);
+        pos += got;
+        return whole;
+    }
+    // Como `tsf_stream_memory_skip`: `count > total - pos` falla sin mover.
+    bool skip(std::uint32_t count) {
+        if (count > total - pos) return false;
+        pos += count;
+        return true;
+    }
+};
+
+struct Chunk {
+    std::uint8_t id[4] = {0, 0, 0, 0};
+    std::uint32_t size = 0;
+    std::uint8_t padPending = 0;
+};
+
+/// `tsf_riffchunk_read`, línea por línea: el relleno de un largo impar (sólo si es 0 y el padre tiene bytes), el id con primer byte <= ' '
+/// o >= 'z', el hijo que no cabe en su padre, el RIFF anidado y el RIFF/LIST de menos de 4 bytes cortan acá donde cortan en tsf. Si tsf
+/// cambia una condición cambia ésta; `ReaderParity.*` cruza cada una.
+inline bool readChunk(Chunk* parent, Chunk& chunk, Cursor& s) {
+    constexpr std::size_t kHead = 8;  // sizeof(tsf_fourcc) + sizeof(tsf_u32); la suma en size_t es la de tsf, con su vuelta en 32 bits
+    unsigned idRead = 0;
+    chunk.padPending = 0;
+    if (parent && parent->padPending && parent->size > 0) {
+        if (!s.readExact(&chunk.id[0], 1)) return false;
+        if (chunk.id[0] == 0) parent->size--;
+        else idRead = 1;
+    }
+    if (parent) parent->padPending = 0;
+    if (parent && kHead > parent->size) return false;
+    if (!s.readExact(&chunk.id[idRead], 4 - idRead) || chunk.id[0] <= ' ' || chunk.id[0] >= 'z') return false;
+    std::uint8_t sz[4];
+    if (!s.readExact(sz, 4)) return false;
+    chunk.size = rd32(sz);
+    if (parent && kHead + chunk.size > parent->size) return false;
+    if (parent) {
+        parent->size -= static_cast<std::uint32_t>(kHead + chunk.size);
+        parent->padPending = static_cast<std::uint8_t>(chunk.size & 1);
+    }
+    const bool isRiff = isFourCC(chunk.id, "RIFF"), isList = isFourCC(chunk.id, "LIST");
+    if (isRiff && parent) return false;
+    if (!isRiff && !isList) return true;
+    if (chunk.size < 4) return false;
+    if (!s.readExact(chunk.id, 4) || chunk.id[0] <= ' ' || chunk.id[0] >= 'z') return false;
+    chunk.size -= 4;
+    return true;
 }
 
 /** Un chunk localizado dentro del `LIST pdta`. */
@@ -261,48 +313,57 @@ inline void applyRangeGen(Range& r, std::uint16_t oper, std::uint16_t amount) {
 }  // namespace detail
 
 /**
- * Localiza los nueve chunks de la hydra dentro de un `.sf2` en memoria.
+ * Localiza los nueve chunks de la hydra dentro de un `.sf2` en memoria, con el recorrido de `tsf_load`.
  *
- * Devuelve `complete = false` si falta alguno o el archivo no es un `RIFF…sfbk`:
- * un font que `tsf` no va a poder cargar tampoco tiene moduladores que leer, y
- * decirlo es mejor que devolver una lista vacía que se lee como "no tiene".
+ * Devuelve `complete = false` si falta alguno, si el archivo no es un `RIFF…sfbk` o si tsf lo rechazaría en el recorrido: un font que
+ * `tsf` no va a poder cargar tampoco tiene moduladores que leer, y decirlo es mejor que devolver una lista vacía que se lee como
+ * "no tiene". Un chunk del hydra repetido o un segundo `LIST pdta` es un rechazo de tsf (D6): el lector devuelve el hydra vacío en vez
+ * de elegir uno de los dos, así nunca ve un hydra que tsf no haya visto.
  */
 inline Hydra findHydra(const void* data, std::size_t size) {
     Hydra h;
-    const auto* d = static_cast<const std::uint8_t*>(data);
-    if (size < 12 || !riff::isFourCC(d, "RIFF") || !riff::isFourCC(d + 8, "sfbk")) return h;
+    const Hydra rejected;
+    riff::Cursor s;
+    s.d = static_cast<const std::uint8_t*>(data);
+    s.total = size;
+    // `tsf_load_memory`: el RIFF declarado tiene que caber en el buffer.
+    if (size >= 8 && riff::rd32(s.d + 4) > size - 8) return rejected;
+    riff::Chunk head;
+    if (!riff::readChunk(nullptr, head, s) || !riff::isFourCC(head.id, "sfbk")) return rejected;
 
-    const std::size_t riffEnd = std::min<std::size_t>(size, 8 + riff::rd32(d + 4));
-    std::size_t at = 12;
-    while (at + 8 <= riffEnd) {
-        const std::uint32_t chunkSize = riff::rd32(d + at + 4);
-        const std::size_t body = at + 8;
-        if (riff::isFourCC(d + at, "LIST") && body + 4 <= size && riff::isFourCC(d + body, "pdta")) {
-            std::size_t inner = body + 4;
-            const std::size_t innerEnd = std::min<std::size_t>(size, body + chunkSize);
-            while (inner + 8 <= innerEnd) {
-                const std::uint32_t isize = riff::rd32(d + inner + 4);
-                const std::uint8_t* ibody = d + inner + 8;
-                if (inner + 8 + isize > size) break;
-                auto put = [&](riff::Span& span, std::size_t recordSize) {
-                    if (isize % recordSize == 0) {
-                        span.begin = ibody;
-                        span.count = isize / recordSize;
+    bool pdtaSeen = false;
+    riff::Chunk list;
+    while (riff::readChunk(&head, list, s)) {
+        riff::Chunk chunk;
+        if (riff::isFourCC(list.id, "pdta")) {
+            if (pdtaSeen) return rejected;
+            pdtaSeen = true;
+            while (riff::readChunk(&list, chunk, s)) {
+                // `HandleChunk` de tsf: el id coincide y el largo es múltiplo del registro; si no, cae al skip.
+                auto take = [&](const char* cc, riff::Span& span, std::size_t recordSize, bool& dup) {
+                    if (!riff::isFourCC(chunk.id, cc) || chunk.size % recordSize != 0) return false;
+                    if (span.begin) dup = true;
+                    else {
+                        span.begin = s.d + s.pos;
+                        span.count = chunk.size / recordSize;
                     }
+                    return true;
                 };
-                if (riff::isFourCC(d + inner, "phdr")) put(h.phdr, detail::kPhdrSize);
-                else if (riff::isFourCC(d + inner, "pbag")) put(h.pbag, detail::kBagSize);
-                else if (riff::isFourCC(d + inner, "pmod")) put(h.pmod, detail::kModSize);
-                else if (riff::isFourCC(d + inner, "pgen")) put(h.pgen, detail::kGenSize);
-                else if (riff::isFourCC(d + inner, "inst")) put(h.inst, detail::kInstSize);
-                else if (riff::isFourCC(d + inner, "ibag")) put(h.ibag, detail::kBagSize);
-                else if (riff::isFourCC(d + inner, "imod")) put(h.imod, detail::kModSize);
-                else if (riff::isFourCC(d + inner, "igen")) put(h.igen, detail::kGenSize);
-                else if (riff::isFourCC(d + inner, "shdr")) put(h.shdr, detail::kShdrSize);
-                inner = riff::siblingOffset(d, inner + 8 + isize, innerEnd, isize);
+                bool dup = false;
+                (void)(take("phdr", h.phdr, detail::kPhdrSize, dup) || take("pbag", h.pbag, detail::kBagSize, dup) ||
+                                     take("pmod", h.pmod, detail::kModSize, dup) || take("pgen", h.pgen, detail::kGenSize, dup) ||
+                                     take("inst", h.inst, detail::kInstSize, dup) || take("ibag", h.ibag, detail::kBagSize, dup) ||
+                                     take("imod", h.imod, detail::kModSize, dup) || take("igen", h.igen, detail::kGenSize, dup) ||
+                                     take("shdr", h.shdr, detail::kShdrSize, dup));
+                if (dup || !s.skip(chunk.size)) return rejected;  // lo que tsf lee registro a registro o salta: sin bytes, rechaza
             }
+        } else if (riff::isFourCC(list.id, "sdta")) {
+            while (riff::readChunk(&list, chunk, s)) {
+                if (!s.skip(chunk.size)) return rejected;  // smpl (lectura exacta) y el resto (skip) avanzan chunk.size o rechazan
+            }
+        } else if (!s.skip(list.size)) {
+            return rejected;
         }
-        at = riff::siblingOffset(d, body + chunkSize, riffEnd, chunkSize);
     }
     if (h.phdr.count > 0 && h.inst.count > 0 && h.pbag.begin && h.ibag.begin && h.pmod.begin && h.imod.begin) {
         h.modNdxValid = detail::modNdxMonotone(h.pbag, h.phdr.begin + (h.phdr.count - 1) * detail::kPhdrSize + 24, h.pmod.count) &&
