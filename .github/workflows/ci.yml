@@ -229,6 +229,9 @@ jobs:
       # apt (la linea mas fragil del CI) SOLO si g++-multilib no viene en la imagen.
       # Y el lector de moduladores (S5, D12): `findHydra` sumaba offsets con un size_t que en 32 bits da la vuelta (un chunk de
       # largo 0xFFFFFFF0 lo dejaba sin terminar o con un `pgen` fuera del buffer); `modulator_reader_32.cpp` arma los dos escenarios.
+      # Y la cuarta revision: `tsf_riffchunk_read` (y su espejo en el lector) sumaba `8 + size` en un size_t que en 32 bits da la
+      # vuelta con un largo >= 0xFFFFFFF8; el mismo TU incluye tsf (con stb_vorbis, de ahi el -I y el -lm) y compara los escenarios con
+      # lo que da el host.
       - name: stb_vorbis con buffer acotado y lector de moduladores en 32 bits — REQ-048
         timeout-minutes: 10
         run: |
@@ -242,8 +245,8 @@ jobs:
           g++ -m32 -std=c++20 -O1 -w -I"$cpp/thirdparty/tinysoundfont" -I"$cpp/core/tests" \
             "$cpp/core/tests/tools/stb_alloc_buffer_32.cpp" -o "$RUNNER_TEMP/stb_alloc_buffer_32"
           "$RUNNER_TEMP/stb_alloc_buffer_32"
-          g++ -m32 -std=c++20 -O1 -w -I"$cpp/engines" -I"$cpp/core/tests" \
-            "$cpp/core/tests/tools/modulator_reader_32.cpp" -o "$RUNNER_TEMP/modulator_reader_32"
+          g++ -m32 -std=c++20 -O1 -w -I"$cpp/engines" -I"$cpp/thirdparty/tinysoundfont" -I"$cpp/core/tests" \
+            "$cpp/core/tests/tools/modulator_reader_32.cpp" -o "$RUNNER_TEMP/modulator_reader_32" -lm
           "$RUNNER_TEMP/modulator_reader_32"
 
       # ---------------------------------------------------------------------
