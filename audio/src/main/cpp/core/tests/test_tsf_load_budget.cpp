@@ -36,6 +36,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1522,6 +1523,244 @@ TEST(ReaderParity, AC_048_12_ARiffThatClaimsMoreThanTheBufferIsNoHydra) {
 // afirma lo mismo en 32 bits: este test pasa con y sin el arreglo (en 64 bits no ve la vuelta); lo que lo ata a la vuelta es el otro.
 TEST(ReaderParity, AC_048_12_AChildThatDeclaresNearly4GbStopsTsfAndTheReaderTheSameOnEveryAbi) {
     for (const auto& s : wma_test::riffscn::scenarios()) expectSameHydra(s.font, s.regions, s.name.c_str());
+}
+
+// =====================================================================================================================
+// D14 — el orden de los presets es O(P log P), no O(P^2) (AC-048.8)
+// =====================================================================================================================
+
+/// Una clave de orden de un `phdr`: lo unico que el orden mira (con el indice del archivo para desempatar).
+struct PresetKey {
+    uint16_t bank, preset;
+};
+
+/// EL ORACULO: el algoritmo que `tsf_load_presets` y el lector tenian antes de D14, copiado tal cual (O(P^2)): el lugar de cada
+/// `phdr` es cuantos otros lo preceden por (bank, preset) y, a igualdad, por posicion en el archivo.
+std::vector<int> oracleSortedIndex(const std::vector<PresetKey>& keys) {
+    std::vector<int> ranks(keys.size());
+    for (size_t p = 0; p < keys.size(); ++p) {
+        int sortedIndex = 0;
+        for (size_t q = 0; q < keys.size(); ++q) {
+            if (q == p || keys[q].bank > keys[p].bank) continue;
+            else if (keys[q].bank < keys[p].bank) sortedIndex++;
+            else if (keys[q].preset > keys[p].preset) continue;
+            else if (keys[q].preset < keys[p].preset) sortedIndex++;
+            else if (q < p) sortedIndex++;
+        }
+        ranks[p] = sortedIndex;
+    }
+    return ranks;
+}
+
+/// Un font con un preset por clave (cada uno con su nombre `p<i>`); el preset 0 con una zona sobre un instrumento, el resto vacio (el
+/// vector del auditor: `presetBagNdx` iguales y ningun registro), o todos con una zona si `withRegions`.
+FontDef presetsDef(const std::vector<PresetKey>& keys, bool withRegions) {
+    FontDef def;
+    def.instruments.push_back({"I", {Zone{{sampleId(0)}}}});
+    def.samples.push_back(pcmSample(64));
+    for (size_t i = 0; i < keys.size(); ++i) {
+        PresetDef p;
+        p.name = "p" + std::to_string(i);
+        p.program = keys[i].preset;
+        p.bank = keys[i].bank;
+        if (withRegions || i == 0) p.zones.push_back(Zone{{instrument(0)}});
+        def.presets.push_back(p);
+    }
+    return def;
+}
+
+/// Las claves de los patrones que un quicksort ingenuo lleva al peor caso: ordenadas, al reves, todas iguales, y azar con muchos empates.
+std::vector<PresetKey> keyPattern(const std::string& pattern, int count) {
+    std::vector<PresetKey> keys(count);
+    uint32_t state = 12345;
+    const auto next = [&state] { state = state * 1664525u + 1013904223u; return state >> 8; };
+    for (int i = 0; i < count; ++i) {
+        if (pattern == "ascending") keys[i] = {static_cast<uint16_t>(i / 128), static_cast<uint16_t>(i % 128)};
+        else if (pattern == "descending") keys[i] = {static_cast<uint16_t>((count - 1 - i) / 128), static_cast<uint16_t>((count - 1 - i) % 128)};
+        else if (pattern == "equal") keys[i] = {7, 7};
+        else keys[i] = {static_cast<uint16_t>(next() % 4), static_cast<uint16_t>(next() % 16)};
+    }
+    return keys;
+}
+
+constexpr int kOrderPresets = 4096;
+// Cota de pasos del orden: c x P x log2(P) con c = 3. Un sort por comparaciones hace ~1 x P x log2(P) (el quicksort con mediana de tres
+// y el introsort, entre 0,9 y 1,3); 3 deja margen para la libc de cada plataforma y queda 113 veces por debajo de los P^2 = 16,7 M del
+// recorrido cuadratico (49 152 x 3 = 147 456).
+constexpr uint64_t kOrderStepsBound = 3ull * kOrderPresets * 12;
+
+// Bug que atrapa: el orden de los presets por conteo de cada uno contra todos (P^2 pasos): 120 000 `phdr` vacios con el mismo
+// `presetBagNdx` (4,6 MB) tardaban 8,6 s en tsf y 24,1 s en el lector. Un contador determinista de pasos, no un tiempo.
+class OrderSteps : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(OrderSteps, AC_048_8_TsfOrdersPresetsInNLogNSteps) {
+    const Exact font(build(presetsDef(keyPattern(GetParam(), kOrderPresets), false), pcmRamp(64)));
+    tsf_ext_probe_reset();
+    tsf* f = font.load();
+    ASSERT_NE(f, nullptr);
+    EXPECT_EQ(tsf_get_presetcount(f), kOrderPresets);
+    EXPECT_LE(tsf_ext_probe_order_steps(), kOrderStepsBound) << "el orden de " << kOrderPresets << " presets (" << GetParam() << ") no es O(P log P)";
+    EXPECT_GT(tsf_ext_probe_order_steps(), 0u) << "premisa: la sonda cuenta";
+    tsf_close(f);
+}
+
+TEST_P(OrderSteps, AC_048_8_TheReaderOrdersPresetsInNLogNSteps) {
+    const Exact font(build(presetsDef(keyPattern(GetParam(), kOrderPresets), false), pcmRamp(64)));
+    wma::sfmod::LoadBudget budget = wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(font.bytes.get(), font.size), UINT64_MAX);
+    wma::sfmod::readRegionModulators(font.bytes.get(), font.size, &budget);
+    EXPECT_FALSE(budget.exceeded);
+    EXPECT_LE(budget.orderSteps, kOrderStepsBound) << "el orden de " << kOrderPresets << " presets (" << GetParam() << ") no es O(P log P)";
+    EXPECT_GT(budget.orderSteps, 0u) << "premisa: el lector cuenta";
+}
+
+INSTANTIATE_TEST_SUITE_P(Patterns, OrderSteps, ::testing::Values("ascending", "descending", "equal", "random"),
+                         [](const ::testing::TestParamInfo<const char*>& i) { return std::string(i.param); });
+
+// Bug que atrapa: un comparador que cambia el orden (una clave de menos, bank y preset al reves, o el desempate por posicion que falta
+// o al reves). El oraculo es el algoritmo viejo; el nuevo tiene que dar EXACTAMENTE el mismo lugar a cada `phdr`, en tsf (por nombre
+// en la posicion ordenada) y en el lector (por `presetIndex` de la region de cada preset), sobre muchos arreglos al azar con muchos
+// empates (pocos valores de bank y de preset).
+TEST(OrderDifferential, AC_048_8_TheNewOrderIsTheOldOneInTsfAndInTheReader) {
+    constexpr int kCases = 600;
+    uint32_t state = 2024;
+    const auto next = [&state](uint32_t mod) { state = state * 1664525u + 1013904223u; return (state >> 8) % mod; };
+    const uint16_t banks[] = {0, 1, 2, 128, 255, 256, 65535}, programs[] = {0, 1, 5, 127, 128, 256, 65535};
+    int differences = 0, withTies = 0;
+    for (int c = 0; c < kCases; ++c) {
+        const int count = 1 + static_cast<int>(next(c % 10 == 0 ? 200 : 40));
+        const uint32_t bankPool = 1 + next(7), programPool = 1 + next(7);
+        std::vector<PresetKey> keys(count);
+        for (PresetKey& k : keys) k = {banks[next(bankPool)], programs[next(programPool)]};
+        const std::vector<int> ranks = oracleSortedIndex(keys);
+        std::vector<int> seen(count, 0);
+        for (int r : ranks) ++seen[r];
+        ASSERT_EQ(*std::min_element(seen.begin(), seen.end()), 1) << "premisa: el oraculo da una permutacion";
+        std::set<std::pair<int, int>> distinct;
+        for (const PresetKey& k : keys) distinct.insert({k.bank, k.preset});
+        if (static_cast<int>(distinct.size()) < count) ++withTies;
+
+        const Exact font(build(presetsDef(keys, true), pcmRamp(64)));
+        tsf* f = font.load();
+        ASSERT_NE(f, nullptr);
+        ASSERT_EQ(tsf_get_presetcount(f), count);
+        for (int i = 0; i < count; ++i) {
+            if (std::string(tsf_get_presetname(f, ranks[i])) != "p" + std::to_string(i)) ++differences;
+        }
+        tsf_close(f);
+
+        wma::sfmod::LoadBudget budget = wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(font.bytes.get(), font.size), UINT64_MAX);
+        const auto regions = wma::sfmod::readRegionModulators(font.bytes.get(), font.size, &budget);
+        ASSERT_EQ(regions.size(), static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            if (regions[i].presetIndex != ranks[i]) ++differences;
+        }
+    }
+    EXPECT_EQ(differences, 0);
+    EXPECT_GT(withTies, kCases / 2) << "premisa: la mayoria de los arreglos tienen empates de (bank, preset)";
+}
+
+// =====================================================================================================================
+// D15 — los bytes de los Ogg que se abren <= 4 x los bytes de `smpl` (AC-048.8)
+// =====================================================================================================================
+
+constexpr uint64_t kOggOpenFactor = 4;  // D15: sum de los bytes de los rangos Ogg abiertos <= 4 x smpl
+
+/// El Ogg sin su audio: solo las paginas de encabezado (stb lo abre y no decodifica ni un frame).
+std::vector<uint8_t> headersOnlyOgg(const std::vector<uint8_t>& ogg) {
+    size_t at = 0;
+    while (at + 27 <= ogg.size() && std::memcmp(&ogg[at], "OggS", 4) == 0) {
+        const uint8_t segments = ogg[at + 26];
+        size_t pageBytes = 27 + segments;
+        for (int i = 0; i < segments; ++i) pageBytes += ogg[at + 27 + i];
+        uint64_t granule = 0;
+        for (int i = 7; i >= 0; --i) granule = (granule << 8) | ogg[at + 6 + i];
+        if (granule != 0 && granule != ~uint64_t{0}) break;
+        at += pageBytes;
+    }
+    return std::vector<uint8_t>(ogg.begin(), ogg.begin() + static_cast<std::ptrdiff_t>(at));
+}
+
+struct OggOpensFont {
+    std::vector<uint8_t> font;
+    uint64_t smplBytes = 0, opened = 0;  ///< lo que `smpl` mide y lo que sus rangos abren en total
+};
+
+/// `smpl` = [el Ogg de control][sus encabezados][relleno hasta `smplBytes`]; un `shdr` sobre el Ogg entero (el unico que produce audio:
+/// un font sin floats no carga) y `headerShdrs` sobre los encabezados (cada uno una apertura completa sin un solo float).
+OggOpensFont oggOpensFont(int headerShdrs, uint64_t smplBytes) {
+    const std::vector<uint8_t> ogg = controlOgg(), headers = headersOnlyOgg(ogg);
+    OggOpensFont r;
+    std::vector<uint8_t> smpl = ogg;
+    smpl.insert(smpl.end(), headers.begin(), headers.end());
+    smpl.resize(smplBytes, 0);
+    FontDef def = singleSample(oggSample(static_cast<uint32_t>(ogg.size())));
+    for (int i = 0; i < headerShdrs; ++i) {
+        SampleDef s = oggSample(static_cast<uint32_t>(ogg.size() + headers.size()));
+        s.start = static_cast<uint32_t>(ogg.size());
+        def.samples.push_back(s);
+    }
+    def.eosStart = static_cast<uint32_t>(smpl.size() / 2);
+    r.font = build(def, smpl);
+    r.smplBytes = smpl.size();
+    r.opened = ogg.size() + static_cast<uint64_t>(headerShdrs) * headers.size();
+    return r;
+}
+
+/// Los `headerShdrs` y el `smpl` para los que lo abierto es EXACTAMENTE 4 x smpl (con `smpl` >= Ogg + encabezados + 1, para poder
+/// acortarlo en un byte).
+struct ExactOpens {
+    int headerShdrs = 0;
+    uint64_t smplBytes = 0;
+};
+
+ExactOpens exactOpens() {
+    const uint64_t o = controlOgg().size(), h = headersOnlyOgg(controlOgg()).size();
+    for (int k = 4; k < 256; ++k) {
+        if ((o + k * h) % kOggOpenFactor == 0 && (o + k * h) / kOggOpenFactor > o + h) return {k, (o + k * h) / kOggOpenFactor};
+    }
+    return {};
+}
+
+// Bug que atrapa: un Ogg de solo encabezados referenciado por N `shdr` abria N veces el decoder sin producir un float ni cobrarse
+// (10 000 `shdr` en 469 KB tardaban 1,39 s). La suma de los bytes de los rangos Ogg abiertos queda acotada por 4 x `smpl`:
+// justo en el limite carga (`>` y no `>=`, y el factor es 4 y no 3), y 4 bytes por encima rechaza ANTES de abrir el que no cabe.
+TEST(LoadBudgetOggOpens, AC_048_8_OggRangesOpenedExactlyAtTheLimitLoad) {
+    const ExactOpens x = exactOpens();
+    ASSERT_GT(x.headerShdrs, 0);
+    const OggOpensFont at = oggOpensFont(x.headerShdrs, x.smplBytes);
+    ASSERT_EQ(at.opened, kOggOpenFactor * at.smplBytes) << "premisa: lo abierto es justo 4 x smpl";
+    expectLoads(at.font, "Ogg abiertos == 4 x smpl");
+}
+
+TEST(LoadBudgetOggOpens, AC_048_8_OggRangesOpenedOverTheLimitAreRejectedBeforeOpeningTheOneThatDoesNotFit) {
+    const ExactOpens x = exactOpens();
+    ASSERT_GT(x.headerShdrs, 0);
+    const OggOpensFont over = oggOpensFont(x.headerShdrs, x.smplBytes - 1);
+    ASSERT_EQ(over.opened, kOggOpenFactor * over.smplBytes + kOggOpenFactor) << "premisa: 4 bytes encima de 4 x smpl";
+    expectRejectedBeforeAsking(over.font, 0, "Ogg abiertos 4 bytes sobre 4 x smpl");
+
+    const Exact font(over.font);
+    tsf_ext_probe_reset();
+    tsf* f = font.load();
+    EXPECT_EQ(f, nullptr);
+    if (f) tsf_close(f);
+    EXPECT_LE(tsf_ext_probe_ogg_open_bytes(), kOggOpenFactor * over.smplBytes) << "abrio un rango que no cabia (el chequeo va ANTES de abrir)";
+    EXPECT_EQ(tsf_ext_probe_ogg_opens(), static_cast<size_t>(x.headerShdrs)) << "premisa: el Ogg y todos los encabezados menos el ultimo";
+}
+
+// Bug que atrapa: el vector del auditor a escala de test: 2000 `shdr` sobre los mismos encabezados en un `smpl` de unos KB. Se rechaza
+// y las aperturas quedan acotadas por el limite, no por la cantidad de `shdr`.
+TEST(LoadBudgetOggOpens, AC_048_8_ManyShdrOnAnOggWithoutAudioAreRejectedAfterAFewOpens) {
+    const uint64_t smplBytes = controlOgg().size() + headersOnlyOgg(controlOgg()).size();
+    const OggOpensFont hostile = oggOpensFont(2000, smplBytes);
+    expectRejectedBeforeAsking(hostile.font, 0, "2000 shdr sobre un Ogg sin audio");
+    const Exact font(hostile.font);
+    tsf_ext_probe_reset();
+    tsf* f = font.load();
+    EXPECT_EQ(f, nullptr);
+    if (f) tsf_close(f);
+    EXPECT_LE(tsf_ext_probe_ogg_open_bytes(), kOggOpenFactor * smplBytes);
+    EXPECT_LT(tsf_ext_probe_ogg_opens(), 100u) << "las aperturas dependen de los `shdr` y no del limite";
 }
 
 }  // namespace

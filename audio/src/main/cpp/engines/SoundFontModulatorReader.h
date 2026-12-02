@@ -192,6 +192,8 @@ struct LoadBudget {
     /// Lo que el lector efectivamente copió (moduladores y bytes de vectores): se anota DESPUÉS de copiar, así que una guarda que
     /// cobre tarde deja `materialized > copied` / `materializedBytes > memory`. Para los tests (D4), nadie lo lee en producción.
     std::uint64_t materialized = 0, materializedBytes = 0;
+    /// Los pasos del orden de los presets (D14): una iteracion del recorrido o una comparacion del sort. Para los tests.
+    std::uint64_t orderSteps = 0;
     detail::WorkMeter work;
     bool exceeded = false;
 
@@ -428,6 +430,7 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
         // El mismo orden que `tsf`: por (bank, program), y a igualdad, por posición.
         int sortedIndex = 0;
         for (std::size_t q = 0; q < presetCount; ++q) {
+            if (budget) ++budget->orderSteps;
             if (q == p) continue;
             const std::uint8_t* other = h.phdr.begin + q * kPhdrSize;
             const std::uint16_t oPreset = riff::rd16(other + 20);

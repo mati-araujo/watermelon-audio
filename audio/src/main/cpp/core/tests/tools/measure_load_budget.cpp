@@ -26,6 +26,8 @@
 //    superior de las comparaciones), sumado en todas las regiones (instrumento: defaults <- global <- zona; preset:
 //    vacio <- global <- zona; e instrumento <- preset).
 //  - memoria del lector: lo que cobra `LoadBudget::chargeMemory` (cota superior; lo que la tabla suma esta aparte).
+//  - bytes Ogg abiertos: la suma de los largos de los rangos que `tsf_decode_ogg` le pasa a `stb_vorbis_open_memory` (L7, D15),
+//    contra 4 x los bytes de `smpl`; un SF2 no abre ninguno y `smpo` abre el chunk una vez.
 //  - pico: bytes vivos que pide tsf (un realloc cuenta como reemplazo: vivos - viejo + nuevo) y, sobre lo que
 //    queda vivo al volver de `tsf_load`, el pico de las reservas del lector y la tabla.
 
@@ -191,6 +193,7 @@ int measure(const char* path) {
     const size_t tsfPeak = tsf_ext_probe_peak_live_bytes() - liveBefore;
     const size_t tsfLive = tsf_ext_probe_live_bytes() - liveBefore;
     const size_t largest = tsf_ext_probe_largest_request();
+    const size_t oggOpened = tsf_ext_probe_ogg_open_bytes();
     const size_t floats = tsf_ext_probe_block_bytes(f->fontSamples) / sizeof(float) - 1;  // sin la guarda
     size_t regionBytes = 0, regionNum = 0;
     for (int p = 0; p < f->presetNum; ++p) {
@@ -230,6 +233,7 @@ int measure(const char* path) {
                 static_cast<double>(floats) / (c.smplBytes / 2.0), largest / kMiB);
     row("L2 floats / smpl", static_cast<double>(floats), 64.0 * c.smplBytes, "flt");
     row("L3 bytes de regiones", static_cast<double>(regionBytes), std::max(16.0 * kMiB, static_cast<double>(file.size())), "B");
+    row("L7 bytes Ogg abiertos", static_cast<double>(oggOpened), 4.0 * c.smplBytes, "B");
     row("L4 visitas", static_cast<double>(visits), std::max(1e6, 64.0 * records), "vis");
     row("L4 visitas del lector", static_cast<double>(ms.readerVisits), static_cast<double>(wma::sfmod::LoadBudget::forHydra(wma::sfmod::findHydra(file.data(), file.size()), 0).visitLimit), "vis");
     row("L5 moduladores copiados", static_cast<double>(ms.copied), std::max(1e6, 64.0 * records), "mod");

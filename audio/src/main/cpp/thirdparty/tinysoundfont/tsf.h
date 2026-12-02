@@ -819,6 +819,9 @@ static void tsf_region_envtosecs(struct tsf_envelope* p, TSF_BOOL sustainIsGain)
 #define TSF_LOAD_VISITS_FLOOR ((tsf_u64)1000000)
 #define TSF_LOAD_VISITS_PER_RECORD 64
 #define TSF_LOAD_FLOATS_PER_SMPL_BYTE 64
+#ifndef TSF_ORDER_STEP
+#  define TSF_ORDER_STEP() ((void)0) // sonda de los tests: un paso del orden de los presets (REQ-048 S5, D14)
+#endif
 
 enum { TSF_BUDGET_HYDRA, TSF_BUDGET_RAW, TSF_BUDGET_FLOATS, TSF_BUDGET_STB, TSF_BUDGET_PRESETS, TSF_BUDGET_REGIONS, TSF_BUDGET_STRUCT, TSF_BUDGET_CATEGORIES };
 
@@ -1106,6 +1109,7 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 		struct tsf_preset* preset;
 		for (otherphdr = hydra->phdrs; otherphdr != pphdrMax; otherphdr++)
 		{
+			TSF_ORDER_STEP();
 			if (otherphdr == pphdr || otherphdr->bank > pphdr->bank) continue;
 			else if (otherphdr->bank < pphdr->bank) sortedIndex++;
 			else if (otherphdr->preset > pphdr->preset) continue;
