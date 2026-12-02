@@ -27,10 +27,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -1301,5 +1303,215 @@ INSTANTIATE_TEST_SUITE_P(Tsf, PerRegionCopies,
                          [](const ::testing::TestParamInfo<CopyScope>& i) {
                              return std::string(i.param == CopyScope::PresetGlobal ? "preset_global" : "preset_zone");
                          });
+
+// =====================================================================================================================
+// Tercera revision de S5 (D12): el lector corta donde corta tsf, en cada nivel (`ReaderParity`)
+// =====================================================================================================================
+
+constexpr int kRegionsA = 3, kRegionsB = 5;  // el hydra que ve tsf (A) y uno distinto que no tiene que ver (B)
+
+/// Un chunk crudo: `id` de 4 bytes cualesquiera, el `size` que se declara (no el del cuerpo) y el cuerpo tal cual (sin relleno).
+std::vector<uint8_t> rawChunk(const std::array<uint8_t, 4>& id, uint32_t size, const std::vector<uint8_t>& body = {}) {
+    std::vector<uint8_t> out(id.begin(), id.end());
+    put32(out, size);
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+std::array<uint8_t, 4> idOf(const char* cc) { return {static_cast<uint8_t>(cc[0]), static_cast<uint8_t>(cc[1]), static_cast<uint8_t>(cc[2]), static_cast<uint8_t>(cc[3])}; }
+
+std::vector<uint8_t> concat(std::initializer_list<std::vector<uint8_t>> parts) {
+    std::vector<uint8_t> out;
+    for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
+    return out;
+}
+
+/// INFO, sdta y despues `tail`: el font al que le falta (o no) el hydra segun lo que tsf alcance a leer de `tail`.
+std::vector<uint8_t> fontWith(const std::vector<std::vector<uint8_t>>& tail) {
+    std::vector<std::vector<uint8_t>> lists{infoList(), sdtaList("smpl", pcmRamp(64))};
+    lists.insert(lists.end(), tail.begin(), tail.end());
+    return sfbk(lists);
+}
+
+/// tsf y el lector sobre los mismos bytes: tsf carga con `regions` regiones (o lo rechaza, `regions` = -1) y el lector ve EL MISMO hydra:
+/// completo si y solo si tsf cargo, y con las mismas regiones.
+void expectSameHydra(const std::vector<uint8_t>& bytes, int regions, const char* what) {
+    SCOPED_TRACE(what);
+    const Exact font(bytes);
+    tsf* f = font.load();
+    ASSERT_EQ(f != nullptr, regions >= 0) << "premisa: lo que tsf hace con este font";
+    if (f) {
+        ASSERT_EQ(tsf_ext_preset_region_count(f, 0), regions) << "premisa: el hydra que tsf cargo";
+        tsf_close(f);
+    }
+    EXPECT_EQ(wma::sfmod::findHydra(font.bytes.get(), font.size).complete, regions >= 0) << "el lector ve otro hydra que tsf";
+    EXPECT_EQ(static_cast<int>(wma::sfmod::readRegionModulators(font.bytes.get(), font.size).size()), regions < 0 ? 0 : regions)
+        << "el lector cuenta otras regiones que tsf";
+}
+
+const Hydra& hydraA() { static const Hydra h = hydra(copiedModsDef(kRegionsA, 2)); return h; }
+const Hydra& hydraB() { static const Hydra h = hydra(copiedModsDef(kRegionsB, 4)); return h; }
+
+// Bug que atrapa: el id cuyo primer byte es <= ' ' o >= 'z' no corta el recorrido del lector. tsf deja de leer chunks ahi (el `LIST pdta`
+// que sigue nunca existio para el); un lector que salta el chunk por su largo y sigue ve el hydra B (ultimo gana) en vez del A. Los bordes:
+// ' ' y 'z' mismos (`<` en lugar de `<=`, `>` en lugar de `>=`), un byte de control y uno de bit alto. 'y' es el control: un id valido,
+// asi que el `pdta` de atras es un SEGUNDO pdta y tsf rechaza el font (D6).
+class BadChunkId : public ::testing::TestWithParam<uint8_t> {};
+
+TEST_P(BadChunkId, AC_048_12_TheReaderStopsWhereTsfStopsOnAnInvalidChunkId) {
+    const uint8_t first = GetParam();
+    const bool validId = first > ' ' && first < 'z';
+    const std::vector<uint8_t> bad = rawChunk({first, 'a', 'd', 'd'}, 4, {1, 2, 3, 4});
+    expectSameHydra(fontWith({pdtaList(hydraA()), bad, pdtaList(hydraB())}), validId ? -1 : kRegionsA, "A, id, B");
+    expectSameHydra(fontWith({bad, pdtaList(hydraB())}), validId ? kRegionsB : -1, "id, B");
+}
+
+INSTANTIATE_TEST_SUITE_P(Tsf, BadChunkId, ::testing::Values(uint8_t{0x01}, uint8_t{' '}, uint8_t{'!'}, uint8_t{'y'}, uint8_t{'z'}, uint8_t{0xFF}),
+                         [](const ::testing::TestParamInfo<uint8_t>& i) { return "first_byte_" + std::to_string(i.param); });
+
+// Bug que atrapa: el lector sin el chequeo del TIPO de un LIST (id de 4 bytes tras el largo): con su primer byte invalido tsf corta; el
+// lector que lo toma por un hermano sigue hasta el B. Y el LIST de menos de 4 bytes (ni tiene tipo): tsf corta, el lector que lo salta
+// por su largo (0 o 2) lee B.
+TEST(ReaderParity, AC_048_12_AListWithABadTypeOrNoRoomForOneStopsTheReaderAsItStopsTsf) {
+    const std::vector<uint8_t> badType = concat({rawChunk(idOf("LIST"), 8, {0x01, 'b', 'c', 'd'}), {1, 2, 3, 4}});
+    expectSameHydra(fontWith({pdtaList(hydraA()), badType, pdtaList(hydraB())}), kRegionsA, "LIST de tipo invalido");
+    expectSameHydra(fontWith({pdtaList(hydraA()), rawChunk(idOf("LIST"), 0), pdtaList(hydraB())}), kRegionsA, "LIST de largo 0");
+    expectSameHydra(fontWith({pdtaList(hydraA()), rawChunk(idOf("LIST"), 2, {0, 0}), pdtaList(hydraB())}), kRegionsA, "LIST de largo 2");
+    expectSameHydra(fontWith({pdtaList(hydraA()), rawChunk(idOf("LIST"), 3, {'a', 'b', 'c'}), pdtaList(hydraB())}), kRegionsA, "LIST de largo 3");
+    expectSameHydra(fontWith({pdtaList(hydraA()), rawChunk(idOf("LIST"), 4, {'T', 'y', 'p', 'e'}), pdtaList(hydraB())}), -1,
+                    "LIST de largo 4 (el minimo, valido): el pdta de atras es un segundo pdta");
+    // Los bordes del tipo: ' ' y 'z' cortan; '!' e 'y' no (el pdta de atras es un segundo pdta).
+    for (const uint8_t first : {uint8_t{0x01}, uint8_t{' '}, uint8_t{'!'}, uint8_t{'y'}, uint8_t{'z'}, uint8_t{0xFF}}) {
+        const bool valid = first > ' ' && first < 'z';
+        expectSameHydra(fontWith({pdtaList(hydraA()), rawChunk(idOf("LIST"), 8, {first, 'b', 'c', 'd', 1, 2, 3, 4}), pdtaList(hydraB())}),
+                        valid ? -1 : kRegionsA, ("tipo de LIST que empieza en " + std::to_string(first)).c_str());
+    }
+}
+
+// Bug que atrapa: el lector que acepta un RIFF que no es `sfbk` (un WAVE con chunks que parecen un hydra): tsf lo rechaza.
+TEST(ReaderParity, AC_048_12_ARiffThatIsNotAnSfbkIsNoHydra) {
+    std::vector<uint8_t> font = build(copiedModsDef(kRegionsA, 2), pcmRamp(64));
+    expectSameHydra(font, kRegionsA, "control");
+    std::memcpy(font.data() + 8, "WAVE", 4);
+    expectSameHydra(font, -1, "RIFF WAVE");
+}
+
+// Bug que atrapa: un chunk del hydra cuyo largo no es multiplo de su registro. tsf lo salta como a un chunk comun (el hydra queda sin
+// ese chunk y rechaza el font); el lector que lo toma igual completa un hydra con un registro de menos.
+TEST(ReaderParity, AC_048_12_AHydraChunkWhoseSizeIsNotARecordMultipleIsNoHydra) {
+    Hydra h = hydraA();
+    h.pgen.resize(h.pgen.size() - 2);
+    expectSameHydra(fontWith({pdtaList(h)}), -1, "pgen con medio registro");
+}
+
+/// Un `LIST pdta` del hydra A con `extra` detras de los nueve chunks, de largo EXACTO (sin relleno: un LIST de largo impar tampoco lo lleva).
+std::vector<uint8_t> pdtaWithTail(const std::vector<uint8_t>& extra) {
+    std::vector<uint8_t> body;
+    putFourCC(body, "pdta");
+    const std::vector<uint8_t> chunks = hydraChunks(hydraA());
+    body.insert(body.end(), chunks.begin(), chunks.end());
+    body.insert(body.end(), extra.begin(), extra.end());
+    return rawChunk(idOf("LIST"), static_cast<uint32_t>(body.size()), body);
+}
+
+// Bug que atrapa: el relleno que se lee aunque el padre ya no tenga bytes. Un `pdta` que termina en un chunk impar SIN relleno: tsf no lee
+// ese byte (al padre no le queda nada) y el `LIST pdta` de B que sigue es un segundo pdta; el lector que lo lee se come la `L` de B y
+// pierde el hilo.
+TEST(ReaderParity, AC_048_12_TheOddPaddingByteIsNotReadWhenTheParentHasNoBytesLeft) {
+    expectSameHydra(fontWith({pdtaWithTail(rawChunk(idOf("odd1"), 1, {'x'})), pdtaList(hydraB())}), -1, "pdta que termina en un chunk impar sin relleno");
+}
+
+// Bug que atrapa: el relleno consumido que no se descuenta del padre: el padre cree tener un byte de mas, y un hijo que pasa su fin
+// por EXACTAMENTE ese byte se acepta (tsf lo corta: retoma desde el cuerpo del hijo, un `junk` vacio, y ve el segundo pdta; el lector que
+// lo acepta salta 1 byte de B y pierde el hilo).
+TEST(ReaderParity, AC_048_12_ThePaddingByteIsDiscountedFromTheParent) {
+    const std::vector<uint8_t> emptyJunk = rawChunk(idOf("junk"), 0);  // 8 bytes: el cuerpo del hijo que no cabe
+    const std::vector<uint8_t> odd = concat({rawChunk(idOf("odd1"), 1, {'x'}), {0}});
+    expectSameHydra(fontWith({pdtaWithTail(concat({odd, rawChunk(idOf("junk"), 9, emptyJunk)})), pdtaList(hydraB()),
+                                std::vector<uint8_t>(8, 0)}),  // los 8 de cola compensan los del cuerpo que tsf lee dos veces (ver arriba)
+                    -1,
+                    "hijo que pasa el fin del padre por el byte de relleno");
+}
+
+// Bug que atrapa: un RIFF anidado ("not allowed" en tsf) que el lector toma por un chunk cualquiera. tsf corta en el: el B que viene
+// despues no existe. Con el RIFF antes de todo hydra, tsf rechaza el font (le falta el hydra) y el lector tambien.
+TEST(ReaderParity, AC_048_12_ANestedRiffStopsTheReaderAsItStopsTsf) {
+    const std::vector<uint8_t> nested = rawChunk(idOf("RIFF"), 4, {'s', 'f', 'b', 'k'});
+    expectSameHydra(fontWith({pdtaList(hydraA()), nested, pdtaList(hydraB())}), kRegionsA, "A, RIFF, B");
+    expectSameHydra(fontWith({nested, pdtaList(hydraB())}), -1, "RIFF, B");
+}
+
+// Bug que atrapa: un hijo que no cabe en su padre. Dentro del `pdta`, un `igen` cuyo largo pasa el fin del LIST pero entra en el archivo:
+// el lector que lo mide contra el archivo en vez de contra el padre lo toma (completa un hydra al que tsf, que corta ahi, le falta el
+// `igen`). Al final del archivo: un hermano de largo mayor que lo que queda del RIFF (tsf corta; da igual).
+TEST(ReaderParity, AC_048_12_AChildThatDoesNotFitItsParentStopsTheReaderAsItStopsTsf) {
+    const Hydra& h = hydraA();
+    std::vector<uint8_t> body = concat({[&] { std::vector<uint8_t> o; putChunk(o, "phdr", h.phdr); putChunk(o, "pbag", h.pbag); putChunk(o, "pmod", h.pmod);
+                                              putChunk(o, "pgen", h.pgen); putChunk(o, "inst", h.inst); putChunk(o, "ibag", h.ibag);
+                                              putChunk(o, "imod", h.imod); putChunk(o, "shdr", h.shdr); return o; }(),
+                                        rawChunk(idOf("igen"), static_cast<uint32_t>(8 + h.igen.size()))});
+    std::vector<uint8_t> pdta;
+    putFourCC(pdta, "pdta");
+    pdta.insert(pdta.end(), body.begin(), body.end());
+    std::vector<uint8_t> list;
+    putChunk(list, "LIST", pdta);
+    std::vector<uint8_t> igenBytes = h.igen;
+    expectSameHydra(fontWith({list, concat({rawChunk(idOf("junk"), static_cast<uint32_t>(igenBytes.size()), igenBytes)})}), -1,
+                    "igen que pasa el fin del pdta");
+    expectSameHydra(fontWith({pdtaList(hydraA()), rawChunk(idOf("junk"), 1000, {1, 2, 3, 4}), pdtaList(hydraB())}), kRegionsA, "hermano mas grande que el RIFF");
+}
+
+// Bug que atrapa: el padre al que le quedan menos de 8 bytes (cabecera de un hijo). tsf corta SIN leer; el lector que lee los 8 igual
+// deja el stream 8 bytes mas adelante y el siguiente hermano se lee corrido: aca el `LIST pdta` de B, que tsf ve (como segundo pdta,
+// y rechaza) y un lector corrido no.
+TEST(ReaderParity, AC_048_12_AParentWithLessThanAChunkHeaderLeftStopsWithoutReading) {
+    std::vector<uint8_t> pdta;
+    putFourCC(pdta, "pdta");
+    const std::vector<uint8_t> chunks = hydraChunks(hydraA());
+    pdta.insert(pdta.end(), chunks.begin(), chunks.end());
+    putFourCC(pdta, "tail");  // 4 bytes: no alcanza para la cabecera de un hijo
+    std::vector<uint8_t> list;
+    putChunk(list, "LIST", pdta);
+    // tsf retoma desde `tail`: id "tail", largo = los 4 bytes que siguen (4), cuerpo = los 4 siguientes (el segundo pdta ya viene). Esos
+    // 12 bytes se descuentan del RIFF aunque 4 ya estaban en el LIST: los 4 ceros del final lo compensan para que el segundo pdta entre.
+    expectSameHydra(fontWith({list, rawChunk(idOf("\x04\0\0\0"), 0, {}), pdtaList(hydraB()), {0, 0, 0, 0}}), -1, "padre con 4 bytes de sobra");
+}
+
+// Bug que atrapa: el lector que toma el ultimo (o cualquiera) de un chunk del hydra repetido, o de dos `LIST pdta`: tsf los rechaza
+// (D6), el lector tiene que decir "no hay hydra" en vez de elegir uno (el que tsf nunca cargo).
+TEST(ReaderParity, AC_048_12_ARepeatedHydraChunkOrASecondPdtaIsNoHydra) {
+    expectSameHydra(fontWith({pdtaList(hydraA()), pdtaList(hydraB())}), -1, "dos LIST pdta");
+    expectSameHydra(fontWith({pdtaList(hydraA()), listChunk("pdta", {})}), -1, "un segundo LIST pdta vacio (no repite ningun chunk)");
+    const Hydra& h = hydraA();
+    for (const char* repeated : {"phdr", "pbag", "pmod", "pgen", "inst", "ibag", "imod", "igen", "shdr"}) {
+        std::vector<uint8_t> pdta;
+        putFourCC(pdta, "pdta");
+        const std::vector<uint8_t> chunks = hydraChunks(h);
+        pdta.insert(pdta.end(), chunks.begin(), chunks.end());
+        const std::vector<uint8_t>& same = std::string(repeated) == "phdr" ? h.phdr : std::string(repeated) == "pbag" ? h.pbag
+            : std::string(repeated) == "pmod" ? h.pmod : std::string(repeated) == "pgen" ? h.pgen : std::string(repeated) == "inst" ? h.inst
+            : std::string(repeated) == "ibag" ? h.ibag : std::string(repeated) == "imod" ? h.imod : std::string(repeated) == "igen" ? h.igen : h.shdr;
+        putChunk(pdta, repeated, same);
+        std::vector<uint8_t> list;
+        putChunk(list, "LIST", pdta);
+        expectSameHydra(fontWith({list}), -1, repeated);
+    }
+}
+
+// Bug que atrapa: el archivo cortado (el RIFF declara mas de lo que el buffer tiene): tsf lo rechaza antes de leer. El lector no puede
+// quedarse con un hydra a medias.
+TEST(ReaderParity, AC_048_12_ABodyBeyondTheFileIsNoHydra) {
+    std::vector<uint8_t> font = build(copiedModsDef(kRegionsA, 2), pcmRamp(64));
+    font.resize(font.size() - 6);  // el RIFF declara mas de lo que el buffer tiene: tsf_load_memory lo rechaza
+    expectSameHydra(font, -1, "archivo cortado");
+}
+
+// Bug que atrapa: el lector que acota el RIFF con el tamano del buffer (`min`) donde tsf rechaza el font que declara mas.
+TEST(ReaderParity, AC_048_12_ARiffThatClaimsMoreThanTheBufferIsNoHydra) {
+    const std::vector<uint8_t> ok = build(copiedModsDef(kRegionsA, 2), pcmRamp(64));
+    std::vector<uint8_t> lie = ok;
+    lie[4] += 1;  // un byte mas de lo que hay (el tamano es multiplo de 4: no hay acarreo)
+    expectSameHydra(ok, kRegionsA, "control");
+    expectSameHydra(lie, -1, "RIFF declara un byte de mas");
+}
 
 }  // namespace
