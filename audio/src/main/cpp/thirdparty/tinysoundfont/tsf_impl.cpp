@@ -203,7 +203,7 @@ extern "C" size_t tsf_ext_probe_peak_live_bytes(void) { return gProbePeakBytes.l
 extern "C" void tsf_ext_probe_set_load_ceiling(size_t bytes) { gProbeCeilingOverride = bytes; }
 extern "C" size_t tsf_ext_probe_load_ceiling(void) { return probeLoadCeiling(); }
 extern "C" void tsf_ext_probe_set_ogg_open_factor(size_t factor) { gProbeOggFactorOverride = factor; }
-extern "C" size_t tsf_ext_probe_region_bytes(void) { return sizeof(struct tsf_region); }
+extern "C" size_t tsf_ext_probe_region_bytes(void) { return sizeof(struct tsf_region) + 4; }
 extern "C" long tsf_ext_probe_live_allocations(void) { return gProbeLive.load(); }
 extern "C" void tsf_ext_probe_fill_allocations(int on) { gProbeFill = (on != 0); }
 extern "C" void tsf_ext_probe_fail_at_reservation(size_t k) {

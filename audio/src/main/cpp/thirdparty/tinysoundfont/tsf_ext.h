@@ -247,7 +247,8 @@ void tsf_ext_probe_set_load_ceiling(size_t bytes);
 void tsf_ext_probe_set_ogg_open_factor(size_t factor);
 // El techo que la carga aplica ahora: el de la sonda si no es 0, y si no el de produccion (640 MiB).
 size_t tsf_ext_probe_load_ceiling(void);
-// sizeof(struct tsf_region): el tipo es opaco fuera de tsf_impl.cpp y el limite de bytes de regiones se cuenta con el.
+// Lo que la carga cobra al presupuesto de regiones por cada region: sizeof(struct tsf_region) + 4 B del arreglo compacto de rangos
+// (MINI-063, D2). El tipo es opaco fuera de tsf_impl.cpp y el limite de bytes de regiones se cuenta con esto.
 size_t tsf_ext_probe_region_bytes(void);
 #endif
 

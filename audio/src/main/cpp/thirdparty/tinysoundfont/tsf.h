@@ -186,6 +186,11 @@ TSFDEF void tsf_note_off_all(tsf* f);
 // Returns the number of active voices
 TSFDEF int tsf_active_voice_count(tsf* f);
 
+// watermelon-audio (MINI-063, D1/D2): lo que un note-on puede hacer sin importar el font. Sin #ifndef: no se tocan desde afuera
+// (SoundFontNoteOn.h ata `kMaxVoicesPerNoteOn` a la segunda con un static_assert). 16 384 = 128 teclas x 128 velocities.
+#define TSF_MAX_REGIONS_PER_PRESET 16384
+#define TSF_MAX_REGIONS_PER_NOTE_ON 16
+
 // Render output samples into a buffer
 // You can either render as signed 16-bit values (tsf_render_short) or
 // as 32-bit float values (tsf_render_float)
@@ -494,6 +499,9 @@ struct tsf_preset
 	tsf_u16 preset, bank;
 	struct tsf_region* regions;
 	int regionNum;
+	// watermelon-audio (MINI-063, D2): lokey, hikey, lovel, hivel de cada region, 4 B por region (el indice i es la region i).
+	// El note-on busca aca y solo toca el `tsf_region` de las que calzan. Lo comparte `tsf_copy` junto con `regions`.
+	unsigned char* ranges;
 };
 
 struct tsf_voice
@@ -1079,8 +1087,9 @@ static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hy
 							if (zoneRegion.end && zoneRegion.end < fontSampleCount) zoneRegion.end++;
 							else zoneRegion.end = fontSampleCount;
 
+							// MINI-063 (D2, D6): un preset con mas regiones que celdas del teclado se rechaza al contar, antes de escribir.
+							if (regionCount == TSF_MAX_REGIONS_PER_PRESET) return -1;
 							if (out) out[regionCount] = zoneRegion;
-							if (regionCount == 0x7FFFFFFF) return -1;
 							regionCount++;
 							hadSampleID = 1;
 						}
@@ -1155,7 +1164,7 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 	res->presetNum = hydra->phdrNum - 1;
 	res->presets = (struct tsf_preset*)tsf_budget_malloc(budget, TSF_BUDGET_PRESETS, (tsf_u64)res->presetNum * sizeof(struct tsf_preset));
 	if (!res->presets) return 0;
-	else { int i; for (i = 0; i != res->presetNum; i++) res->presets[i].regions = TSF_NULL; }
+	else { int i; for (i = 0; i != res->presetNum; i++) res->presets[i].regions = TSF_NULL, res->presets[i].ranges = TSF_NULL; }
 	keys = (struct tsf_preset_key*)tsf_budget_malloc(budget, TSF_BUDGET_SCRATCH, (tsf_u64)res->presetNum * sizeof(struct tsf_preset_key));
 	keysTmp = (struct tsf_preset_key*)tsf_budget_malloc(budget, TSF_BUDGET_SCRATCH, (tsf_u64)res->presetNum * sizeof(struct tsf_preset_key));
 	sortedIndexOf = (tsf_u32*)tsf_budget_malloc(budget, TSF_BUDGET_SCRATCH, (tsf_u64)res->presetNum * sizeof(tsf_u32));
@@ -1184,14 +1193,23 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 		// watermelon-audio (REQ-048 S4, D4): se cuenta y se llena con el mismo recorrido.
 		preset->regionNum = tsf_preset_regions(hydra, pphdr, fontSampleCount, budget, TSF_NULL);
 		preset->regions = (preset->regionNum < 0 ? TSF_NULL : (struct tsf_region*)tsf_budget_malloc(budget, TSF_BUDGET_REGIONS, (tsf_u64)preset->regionNum * sizeof(struct tsf_region)));
-		if (!preset->regions)
+		// MINI-063 (D2): el arreglo compacto de rangos, cobrado al mismo presupuesto de regiones.
+		preset->ranges = (!preset->regions ? TSF_NULL : (unsigned char*)tsf_budget_malloc(budget, TSF_BUDGET_REGIONS, (tsf_u64)preset->regionNum * 4));
+		if (!preset->regions || !preset->ranges)
 		{
-			int i; for (i = 0; i != res->presetNum; i++) TSF_FREE(res->presets[i].regions);
+			int i; for (i = 0; i != res->presetNum; i++) { TSF_FREE(res->presets[i].regions); TSF_FREE(res->presets[i].ranges); }
 			TSF_FREE(res->presets);
 			TSF_FREE(sortedIndexOf);
 			return 0;
 		}
 		tsf_preset_regions(hydra, pphdr, fontSampleCount, TSF_NULL, preset->regions);
+		{
+			int r; for (r = 0; r != preset->regionNum; r++)
+			{
+				preset->ranges[4 * r] = preset->regions[r].lokey; preset->ranges[4 * r + 1] = preset->regions[r].hikey;
+				preset->ranges[4 * r + 2] = preset->regions[r].lovel; preset->ranges[4 * r + 3] = preset->regions[r].hivel;
+			}
+		}
 	}
 	TSF_FREE(sortedIndexOf);
 	return 1;
@@ -1983,7 +2001,7 @@ TSFDEF void tsf_close(tsf* f)
 	if (!f->refCount || !--(*f->refCount))
 	{
 		struct tsf_preset *preset = f->presets, *presetEnd = preset + f->presetNum;
-		for (; preset != presetEnd; preset++) TSF_FREE(preset->regions);
+		for (; preset != presetEnd; preset++) { TSF_FREE(preset->regions); TSF_FREE(preset->ranges); }
 		TSF_FREE(f->presets);
 		TSF_FREE(f->fontSamples);
 		TSF_FREE(f->refCount);
@@ -2056,18 +2074,25 @@ TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 {
 	short midiVelocity = (short)(vel * 127);
 	unsigned int voicePlayIndex;
-	struct tsf_region *region, *regionEnd;
+	const struct tsf_preset* preset;
+	const unsigned char *range, *rangeEnd;
+	int matched = 0;
 
 	if (preset_index < 0 || preset_index >= f->presetNum) return 1;
 	if (vel <= 0.0f) { tsf_note_off(f, preset_index, key); return 1; }
 
 	// Play all matching regions.
 	voicePlayIndex = f->voicePlayIndex++;
-	for (region = f->presets[preset_index].regions, regionEnd = region + f->presets[preset_index].regionNum; region != regionEnd; region++)
+	// MINI-063 (D1-D3): se busca en el arreglo compacto de rangos y se procesan a lo sumo TSF_MAX_REGIONS_PER_NOTE_ON regiones que
+	// calzan; la cuenta sube al calzar, aunque la region no consiga voz, y el recorrido termina despues de procesar la ultima.
+	preset = &f->presets[preset_index];
+	for (range = preset->ranges, rangeEnd = range + 4 * (size_t)preset->regionNum; range != rangeEnd && matched != TSF_MAX_REGIONS_PER_NOTE_ON; range += 4)
 	{
-		struct tsf_voice *voice, *v, *vEnd; TSF_BOOL doLoop;
+		struct tsf_voice *voice, *v, *vEnd; TSF_BOOL doLoop; struct tsf_region* region;
+		if (key < range[0] || key > range[1] || midiVelocity < range[2] || midiVelocity > range[3]) continue;
+		region = preset->regions + (range - preset->ranges) / 4;
+		matched++;
 		TSF_NOTE_ON_STEP(0);
-		if (key < region->lokey || key > region->hikey || midiVelocity < region->lovel || midiVelocity > region->hivel) continue;
 
 		voice = TSF_NULL, v = f->voices, vEnd = v + f->voiceNum;
 		if (region->group)
