@@ -42,6 +42,7 @@
 
 #include "engines/SoundFontManager.h"
 #include "engines/SoundFontModulatorReader.h"
+#include "support/RiffLengthScenarios.h"
 #include "support/RtAllocCounter.h"
 #include "support/TsfFontBuilder.h"
 #include "tsf.h"
@@ -1512,6 +1513,13 @@ TEST(ReaderParity, AC_048_12_ARiffThatClaimsMoreThanTheBufferIsNoHydra) {
     lie[4] += 1;  // un byte mas de lo que hay (el tamano es multiplo de 4: no hay acarreo)
     expectSameHydra(ok, kRegionsA, "control");
     expectSameHydra(lie, -1, "RIFF declara un byte de mas");
+}
+
+// Bug que atrapa (cuarta revision de S5): el hijo que declara 0xFFFFFFF8..0xFFFFFFFC. En 64 bits `8 + size` no da la vuelta y tsf (y el
+// lector) lo cortan; en 32 bits (armeabi-v7a, x86) daba 0..7 y el hijo "cabia". Aca se FIJA lo que da el host, y `tools/modulator_reader_32.cpp`
+// afirma lo mismo en 32 bits: este test pasa con y sin el arreglo (en 64 bits no ve la vuelta); lo que lo ata a la vuelta es el otro.
+TEST(ReaderParity, AC_048_12_AChildThatDeclaresNearly4GbStopsTsfAndTheReaderTheSameOnEveryAbi) {
+    for (const auto& s : wma_test::riffscn::scenarios()) expectSameHydra(s.font, s.regions, s.name.c_str());
 }
 
 }  // namespace
