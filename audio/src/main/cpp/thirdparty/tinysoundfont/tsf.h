@@ -1109,8 +1109,8 @@ static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hy
 
 // watermelon-audio (REQ-048 S5, D14): el lugar de cada preset es su posicion en el orden por (bank, preset, posicion en el archivo),
 // un orden total estricto: el mismo que daba contar, para cada `phdr`, cuantos otros lo preceden (O(P^2): 120 000 `phdr` vacios
-// con el mismo `presetBagNdx` tardaban 8,6 s), ahora con un mergesort propio (O(P log P) en el peor caso). Las tres tablas de 12 B, 12 B y 4 B por preset pasan por el
-// presupuesto (categoria SCRATCH: cuenta en el techo T pero no queda residente) y se liberan al terminar (las de claves, antes de reservar las regiones).
+// con el mismo `presetBagNdx` tardaban 8,6 s), ahora con un mergesort propio (O(P log P) en el peor caso). Las tres tablas (claves, copia de trabajo y lugar: 8 B + 8 B + 4 B = 20 B por preset) pasan por el
+// presupuesto (categoria SCRATCH) y se liberan al terminar, pero el presupuesto no descuenta TSF_FREE: siguen contadas en `budget.total` hasta el final de la carga.
 struct tsf_preset_key { tsf_u16 bank, preset; tsf_u32 index; };
 
 static int tsf_preset_key_compare(const void* a, const void* b)

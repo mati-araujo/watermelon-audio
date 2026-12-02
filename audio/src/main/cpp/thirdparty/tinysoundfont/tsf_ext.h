@@ -189,8 +189,8 @@ size_t tsf_ext_probe_decoder_buffers(void);
 size_t tsf_ext_probe_ogg_opens(void);
 // La suma de los bytes de los rangos Ogg que tsf abrio desde el ultimo reset (D15).
 size_t tsf_ext_probe_ogg_open_bytes(void);
-// Los pasos del orden de los presets de `tsf_load_presets` desde el ultimo reset (D14): una iteracion del
-// recorrido o una comparacion del sort. Para afirmar con un contador determinista que no es cuadratico.
+// Los pasos del orden de los presets de `tsf_load_presets` desde el ultimo reset (D14): las comparaciones
+// del sort. Para afirmar con un contador determinista que no es cuadratico.
 size_t tsf_ext_probe_order_steps(void);
 // La tecla y la velocity mas bajas que la region acepta, para disparar cada region una vez
 // (D10). Devuelve 1 y escribe las dos, o 0 sin tocar nada si el preset o la region no existen.
