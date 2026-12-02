@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -1582,6 +1583,33 @@ FontDef presetsDef(const std::vector<PresetKey>& keys, bool withRegions) {
     return def;
 }
 
+/// El adversario de McIlroy ("A Killer Adversary for Quicksort"): corre el `qsort` de esta libc sobre `count` valores aun sin fijar y los
+/// fija a medida que las comparaciones los obligan, de modo que el pivote siempre quede en un extremo. El resultado es la entrada que
+/// vuelve cuadratico a ese quicksort (a cualquiera con pivote por mediana de tres o por muestra); un mergesort no depende de la entrada.
+std::vector<int> mcilroyKiller(int count) {
+    struct Adversary {
+        std::vector<int> val;
+        int solid = 0, candidate = 0, gas = 0;
+    };
+    static thread_local Adversary* adv = nullptr;
+    Adversary a;
+    a.val.assign(count, count);
+    a.gas = count;
+    adv = &a;
+    std::vector<int> ptr(count);
+    for (int i = 0; i < count; ++i) ptr[i] = i;
+    std::qsort(ptr.data(), static_cast<size_t>(count), sizeof(int), [](const void* px, const void* py) {
+        const int x = *static_cast<const int*>(px), y = *static_cast<const int*>(py);
+        Adversary& g = *adv;
+        if (g.val[x] == g.gas && g.val[y] == g.gas) (x == g.candidate ? g.val[x] : g.val[y]) = g.solid++;
+        if (g.val[x] == g.gas) g.candidate = x;
+        else if (g.val[y] == g.gas) g.candidate = y;
+        return g.val[x] - g.val[y];
+    });
+    adv = nullptr;
+    return a.val;
+}
+
 /// Las claves de los patrones que un quicksort ingenuo lleva al peor caso: ordenadas, al reves, todas iguales, y azar con muchos empates.
 std::vector<PresetKey> keyPattern(const std::string& pattern, int count) {
     std::vector<PresetKey> keys(count);
@@ -1591,7 +1619,11 @@ std::vector<PresetKey> keyPattern(const std::string& pattern, int count) {
         if (pattern == "ascending") keys[i] = {static_cast<uint16_t>(i / 128), static_cast<uint16_t>(i % 128)};
         else if (pattern == "descending") keys[i] = {static_cast<uint16_t>((count - 1 - i) / 128), static_cast<uint16_t>((count - 1 - i) % 128)};
         else if (pattern == "equal") keys[i] = {7, 7};
-        else keys[i] = {static_cast<uint16_t>(next() % 4), static_cast<uint16_t>(next() % 16)};
+        else if (pattern == "random") keys[i] = {static_cast<uint16_t>(next() % 4), static_cast<uint16_t>(next() % 16)};
+    }
+    if (pattern == "mcilroy") {
+        const std::vector<int> killer = mcilroyKiller(count);
+        for (int i = 0; i < count; ++i) keys[i] = {static_cast<uint16_t>(killer[i]), 0};
     }
     return keys;
 }
@@ -1626,7 +1658,7 @@ TEST_P(OrderSteps, AC_048_8_TheReaderOrdersPresetsInNLogNSteps) {
     EXPECT_GT(budget.orderSteps, 0u) << "premisa: el lector cuenta";
 }
 
-INSTANTIATE_TEST_SUITE_P(Patterns, OrderSteps, ::testing::Values("ascending", "descending", "equal", "random"),
+INSTANTIATE_TEST_SUITE_P(Patterns, OrderSteps, ::testing::Values("ascending", "descending", "equal", "random", "mcilroy"),
                          [](const ::testing::TestParamInfo<const char*>& i) { return std::string(i.param); });
 
 // Bug que atrapa: un comparador que cambia el orden (una clave de menos, bank y preset al reves, o el desempate por posicion que falta
