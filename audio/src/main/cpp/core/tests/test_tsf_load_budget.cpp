@@ -143,7 +143,9 @@ Attempt attemptLoad(const std::vector<uint8_t>& candidate) {
 void expectRejectedBeforeAsking(const std::vector<uint8_t>& font, uint64_t ceiling, const char* what) {
     const Attempt a = attemptLoad(font);
     EXPECT_FALSE(a.accepted) << what << ": un font que se pasa del limite se cargo";
-    if (!a.accepted) EXPECT_TRUE(a.previousKept) << what << ": el font anterior no quedo intacto (AC-048.7)";
+    if (!a.accepted) {
+        EXPECT_TRUE(a.previousKept) << what << ": el font anterior no quedo intacto (AC-048.7)";
+    }
     if (ceiling) {
         EXPECT_LE(a.largestRequest, ceiling) << what << ": pidio " << a.largestRequest << " B antes de rechazar (limite " << ceiling << ")";
     }
