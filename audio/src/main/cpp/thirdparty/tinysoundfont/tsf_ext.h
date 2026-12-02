@@ -236,6 +236,10 @@ size_t tsf_ext_probe_peak_live_bytes(void);
 // Cambia el techo T de la carga (`bytes` = 0 vuelve al de produccion). Un test lo baja para no pedir 640 MiB.
 // Persiste entre cargas: quien lo cambia lo restaura.
 void tsf_ext_probe_set_load_ceiling(size_t bytes);
+// Cambia el factor de D15 (los bytes de Ogg abiertos <= factor x `smpl`; `factor` = 0 vuelve al de produccion, 4). Un test de OTRO limite
+// (los floats de D2: 64 por byte de `smpl`, que un Ogg legitimo, de ~2 floats por byte, no alcanza abriendo 4 x smpl) lo sube para
+// aislarlo. Persiste entre cargas: quien lo cambia lo restaura.
+void tsf_ext_probe_set_ogg_open_factor(size_t factor);
 // El techo que la carga aplica ahora: el de la sonda si no es 0, y si no el de produccion (640 MiB).
 size_t tsf_ext_probe_load_ceiling(void);
 // sizeof(struct tsf_region): el tipo es opaco fuera de tsf_impl.cpp y el limite de bytes de regiones se cuenta con el.

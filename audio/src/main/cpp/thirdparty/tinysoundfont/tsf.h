@@ -824,6 +824,10 @@ static void tsf_region_envtosecs(struct tsf_envelope* p, TSF_BOOL sustainIsGain)
 #define TSF_LOAD_VISITS_FLOOR ((tsf_u64)1000000)
 #define TSF_LOAD_VISITS_PER_RECORD 64
 #define TSF_LOAD_FLOATS_PER_SMPL_BYTE 64
+#define TSF_LOAD_OGG_OPEN_PER_SMPL_BYTE 4
+#ifndef TSF_LOAD_OGG_OPEN_FACTOR
+#  define TSF_LOAD_OGG_OPEN_FACTOR() ((tsf_u64)TSF_LOAD_OGG_OPEN_PER_SMPL_BYTE) // la sonda de los tests lo sobreescribe
+#endif
 #ifndef TSF_ORDER_STEP
 #  define TSF_ORDER_STEP() ((void)0) // sonda de los tests: un paso del orden de los presets (REQ-048 S5, D14)
 #endif
@@ -836,6 +840,7 @@ struct tsf_load_budget
 	tsf_u64 limit[TSF_BUDGET_CATEGORIES];
 	tsf_u64 total, peak, ceiling;         // vivos de todas las categorias, el maximo que alcanzaron, y T
 	tsf_u64 floatLimit;                   // floats producidos <= 64 x bytes del chunk `smpl`
+	tsf_u64 oggOpened, oggLimit;          // D15: suma de los bytes de los rangos Ogg abiertos <= 4 x bytes del chunk `smpl`
 	tsf_u64 visits, visitLimit;           // visitas de la pasada de conteo de regiones
 };
 
@@ -853,11 +858,22 @@ static void tsf_budget_init(struct tsf_load_budget* b, tsf_u64 riffSize)
 }
 
 // D2: los floats que la carga puede producir, segun los bytes del chunk de muestras. +1 de la muestra de guarda en el limite de bytes.
+// D15: y los bytes de Ogg que puede abrir, segun los mismos bytes.
 static void tsf_budget_set_float_limit(struct tsf_load_budget* b, tsf_u64 smplBytes)
 {
 	b->floatLimit = smplBytes * TSF_LOAD_FLOATS_PER_SMPL_BYTE;
 	if (b->floatLimit > 0x7FFFFFFFULL) b->floatLimit = 0x7FFFFFFFULL; // `resNum` es de 32 bits
 	b->limit[TSF_BUDGET_FLOATS] = (b->floatLimit + 1) * sizeof(float);
+	b->oggLimit = smplBytes * TSF_LOAD_OGG_OPEN_FACTOR(); // en 64 bits: smplBytes < 2^32
+}
+
+// D15: cobra los `bytes` de un rango Ogg ANTES de abrirlo. Un Ogg de solo encabezados (sin audio) bajo N `shdr` abre N decoders completos
+// sin producir un float, asi que ni el limite de floats ni el de memoria lo ven: lo acota lo que se abre. 0 (sin cobrar) si no cabe.
+static int tsf_budget_charge_ogg_open(struct tsf_load_budget* b, tsf_u64 bytes)
+{
+	if (b->oggOpened > b->oggLimit || bytes > b->oggLimit - b->oggOpened) return 0;
+	b->oggOpened += bytes;
+	return 1;
 }
 
 // 1 si una reserva de `newBytes` que reemplaza a `oldBytes` (0 si no hay) cabe en el limite de su categoria y en T.
@@ -1176,6 +1192,8 @@ static int tsf_decode_ogg(const tsf_u8 *pSmpl, const tsf_u8 *pSmplEnd, float** p
 	float *res = *pRes; tsf_u32 resNum = *pResNum; stb_vorbis *v;
 	stb_vorbis_alloc vorbisMem;
 
+	// watermelon-audio (REQ-048 S5, D15): el rango se cobra ANTES de abrirlo (un `smpo` abre el chunk entero, una sola vez: 1 x smpl).
+	if (!tsf_budget_charge_ogg_open(budget, (tsf_u64)(pSmplEnd - pSmpl))) return 0;
 	// El unico punto donde se reserva la memoria del decoder.
 	if (!*pVorbisBuffer && !(*pVorbisBuffer = (char*)tsf_budget_malloc(budget, TSF_BUDGET_STB, TSF_VORBIS_BUFFER_SIZE))) return 0;
 	vorbisMem.alloc_buffer = *pVorbisBuffer;

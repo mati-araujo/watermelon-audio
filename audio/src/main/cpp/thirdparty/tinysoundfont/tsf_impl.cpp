@@ -48,6 +48,7 @@ std::atomic<bool> gProbeFill{false};
 std::atomic<size_t> gProbeLiveBytes{0};
 std::atomic<size_t> gProbePeakBytes{0};
 std::atomic<size_t> gProbeCeilingOverride{0};
+std::atomic<size_t> gProbeOggFactorOverride{0};
 // = TSF_VORBIS_BUFFER_SIZE de tsf.h, que todavia no se incluyo (static_assert abajo).
 constexpr size_t kProbeDecoderBufferBytes = 1024 * 1024;
 // Cada bloque de tsf lleva delante su tamaño: el relleno de un realloc necesita el viejo, y el
@@ -135,6 +136,7 @@ void probeTsfFree(void* ptr) {
 }  // namespace
 
 #define TSF_LOAD_CEILING() (static_cast<unsigned long long>(probeLoadCeiling()))
+#define TSF_LOAD_OGG_OPEN_FACTOR() (static_cast<unsigned long long>(gProbeOggFactorOverride.load() ? gProbeOggFactorOverride.load() : 4))
 #define TSF_MALLOC probeTsfMalloc
 #define TSF_REALLOC probeTsfRealloc
 #define TSF_FREE probeTsfFree
@@ -176,6 +178,7 @@ stb_vorbis* probeOpenMemory(const unsigned char* data, int len, int* error,
 static_assert(kProbeDecoderBufferBytes == TSF_VORBIS_BUFFER_SIZE,
               "la sonda cuenta los buffers del decoder por su tamaño");
 static_assert(kProbeProductionCeiling == TSF_LOAD_CEILING_DEFAULT, "la sonda y tsf.h tienen el mismo T de produccion");
+static_assert(TSF_LOAD_OGG_OPEN_PER_SMPL_BYTE == 4, "la sonda y tsf.h tienen el mismo factor de produccion (D15)");
 extern "C" void tsf_ext_probe_reset(void) {
     gProbeLargest = 0;
     gProbeStbHeapRequests = 0;
@@ -192,6 +195,7 @@ extern "C" size_t tsf_ext_probe_live_bytes(void) { return gProbeLiveBytes.load()
 extern "C" size_t tsf_ext_probe_peak_live_bytes(void) { return gProbePeakBytes.load(); }
 extern "C" void tsf_ext_probe_set_load_ceiling(size_t bytes) { gProbeCeilingOverride = bytes; }
 extern "C" size_t tsf_ext_probe_load_ceiling(void) { return probeLoadCeiling(); }
+extern "C" void tsf_ext_probe_set_ogg_open_factor(size_t factor) { gProbeOggFactorOverride = factor; }
 extern "C" size_t tsf_ext_probe_region_bytes(void) { return sizeof(struct tsf_region); }
 extern "C" long tsf_ext_probe_live_allocations(void) { return gProbeLive.load(); }
 extern "C" void tsf_ext_probe_fill_allocations(int on) { gProbeFill = (on != 0); }

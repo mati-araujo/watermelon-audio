@@ -111,6 +111,7 @@ std::vector<uint8_t> controlSmpo() {
 std::vector<uint8_t> sixOggSamples() {
     const std::vector<uint8_t> ogg = controlOgg();
     std::vector<uint8_t> smpl = ogg;
+    smpl.resize(2 * ogg.size(), 0);  // REQ-048 D15: 6 aperturas del Ogg caben en 4 x smpl; el relleno no se abre ni se lee
     if (smpl.size() % 2) smpl.push_back(0);
     FontDef def = singleSample(oggSample(static_cast<uint32_t>(ogg.size())));
     for (int i = 1; i < 6; ++i) def.samples.push_back(oggSample(static_cast<uint32_t>(ogg.size())));

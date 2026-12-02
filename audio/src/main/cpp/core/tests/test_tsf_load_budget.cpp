@@ -161,6 +161,13 @@ void expectLoads(const std::vector<uint8_t>& font, const char* what) {
 // L2 — floats producidos <= 64 x bytes de `smpl` (D2, defecto (3))
 // =====================================================================================================================
 
+/// El limite de D15 (4 x smpl en bytes de Ogg abiertos) fuera del camino: estos tests afirman el de floats (D2) y el techo T sobre N
+/// `shdr` del mismo Ogg, y un Ogg legitimo (~2 floats por byte) nunca llega a 64 floats por byte abriendo 4 x smpl. Los de D15 no lo usan.
+struct OggOpensUnlimited {
+    OggOpensUnlimited() { tsf_ext_probe_set_ogg_open_factor(1000000); }
+    ~OggOpensUnlimited() { tsf_ext_probe_set_ogg_open_factor(0); }
+};
+
 /// `shdr` Ogg sobre el MISMO Ogg: cada uno lo decodifica de nuevo (el artefacto (3) del fuzzer, a escala).
 std::vector<uint8_t> repeatedOggFont(int oggShdrs, int pcmShdrs, uint64_t* smplBytes) {
     std::vector<uint8_t> smpl = controlOgg();
@@ -183,6 +190,7 @@ uint64_t floatsOf(int oggShdrs, int pcmShdrs, uint64_t smplBytes) {
 // Bug que atrapa: el mismo Ogg decodificado una vez por `shdr` (artefacto (3): 513 `shdr` sobre 22 KB de `smpl` pedian
 // 88 MiB y tardaban 11,7 s). Cada Ogg se decodifica COMPLETO, asi que N `shdr` producen N x 11072 floats.
 TEST(LoadBudgetFloats, AC_048_8_OggDecodedJustUnderTheLimitLoads) {
+    const OggOpensUnlimited unlimited;
     uint64_t smplBytes = 0;
     repeatedOggFont(1, 0, &smplBytes);
     const int n = lastTrue(1, 200, [&](int k) { return floatsOf(k, 0, smplBytes) <= kFloatsPerSmplByte * smplBytes; });
@@ -192,6 +200,7 @@ TEST(LoadBudgetFloats, AC_048_8_OggDecodedJustUnderTheLimitLoads) {
 }
 
 TEST(LoadBudgetFloats, AC_048_8_OggDecodedJustOverTheLimitIsRejectedBeforeAsking) {
+    const OggOpensUnlimited unlimited;
     uint64_t smplBytes = 0;
     repeatedOggFont(1, 0, &smplBytes);
     const int n = lastTrue(1, 200, [&](int k) { return floatsOf(k, 0, smplBytes) <= kFloatsPerSmplByte * smplBytes; }) + 1;
@@ -627,6 +636,7 @@ TEST(LoadCeiling, AC_048_8_TheProductionCeilingIs640MiB) {
 // Bug que atrapa: un techo que cuenta de menos (olvida el buffer de stb, el `smpl` crudo o el hydra) rechaza lo que cabe;
 // con 1/64 de holgura (el techo vale el pico medido mas un 1,6 %) el font carga.
 TEST(LoadCeiling, AC_048_8_ALoadJustUnderTheCeilingLoads) {
+    const OggOpensUnlimited unlimited;
     uint64_t smplBytes = 0;
     const std::vector<uint8_t> font = repeatedOggFont(kCeilingOggs, 0, &smplBytes);
     const size_t peak = measuredPeak(font);
@@ -653,6 +663,7 @@ size_t ceilingJustUnderWhatTheLoadNeeds(const std::vector<uint8_t>& font, size_t
 // Bug que atrapa: un techo que no se aplica (hoy nadie lo lee), o que se aplica DESPUES de pedir: la carga que pasa de T
 // se rechaza antes de la reserva que lo cruza, y el font anterior queda. Menos de 4 kB bajo lo que la carga necesita.
 TEST(LoadCeiling, AC_048_8_ALoadJustOverTheCeilingIsRejectedBeforeAsking) {
+    const OggOpensUnlimited unlimited;
     uint64_t smplBytes = 0;
     const std::vector<uint8_t> font = repeatedOggFont(kCeilingOggs, 0, &smplBytes);
     const size_t peak = measuredPeak(font);
@@ -684,6 +695,7 @@ TEST(LoadCeiling, AC_048_12_ModulatorsThatDoNotFitInWhatTsfLeavesOfTAreRejected)
 // queda de T: un SF3 cuyo `need` cabe en T se rechazaba porque el paso (el doble, hasta 1 Mi floats) no cabia. El techo se fija
 // 100 kB debajo del pico medido (el paso de 1 MiB) y por encima de lo que el font necesita (886 kB de floats).
 TEST(LoadCeiling, AC_048_8_AStepThatDoesNotFitInTButTheNeedDoesLoads) {
+    const OggOpensUnlimited unlimited;
     uint64_t smplBytes = 0;
     const std::vector<uint8_t> font = repeatedOggFont(kCeilingOggs, 0, &smplBytes);
     const size_t peak = measuredPeak(font);
