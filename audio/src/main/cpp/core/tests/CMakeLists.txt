@@ -182,6 +182,7 @@ add_executable(core_tests
     test_hostile_corpus.cpp
     test_tsf_memory_safety.cpp
     test_tsf_load_budget.cpp
+    test_tsf_note_on_budget.cpp
     test_stb_vorbis_alloc_buffer.cpp
     test_fuzz_seed_corpus.cpp
     test_soundfont_fine_tune_keytrack.cpp
