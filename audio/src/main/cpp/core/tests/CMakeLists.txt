@@ -181,6 +181,7 @@ add_executable(core_tests
     test_sf3_decode_baseline.cpp
     test_hostile_corpus.cpp
     test_tsf_memory_safety.cpp
+    test_tsf_load_budget.cpp
     test_stb_vorbis_alloc_buffer.cpp
     test_fuzz_seed_corpus.cpp
     test_soundfont_fine_tune_keytrack.cpp
@@ -329,6 +330,16 @@ target_link_libraries(core_cost_tests PRIVATE
     Threads::Threads
 )
 wma_gtest_discover_tests(core_cost_tests)
+
+# REQ-048 S5: la herramienta que mide la carga de un font contra cada limite (tools/measure_load_budget.cpp). No es un test
+# (ctest no la corre: necesita fonts que no se versionan), pero SE COMPILA con la suite: asi no se pudre cuando cambian las
+# definiciones de los limites. Incluye `tsf_impl.cpp` adentro (ve `struct tsf` y cuenta las reservas con la sonda), por eso no
+# se linkea contra `tinysoundfont`.
+add_executable(measure_load_budget tools/measure_load_budget.cpp)
+target_include_directories(measure_load_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${WMA_CPP_ROOT}
+    ${WMA_CPP_ROOT}/engines ${WMA_CPP_ROOT}/thirdparty/tinysoundfont)
+# `-w`: incluye `tsf_impl.cpp` + stb_vorbis.c, que la libreria `tinysoundfont` compila sin `-Werror` (codigo vendorizado).
+target_compile_options(measure_load_budget PRIVATE -w)
 
 # REQ-040, criterio de muerte (I-2): el render de host que produce el Δ_host = 1/1 − 0/0 por
 # preset. EXCLUDE_FROM_ALL a proposito: no es un test, no lo construye el gate ni el CI, y no

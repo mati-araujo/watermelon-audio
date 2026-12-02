@@ -163,6 +163,12 @@ void tsf_ext_voice_add_pan(tsf* f, int voiceIndex, float pan);
 // Se llama DESPUES del note-on y ANTES del primer render de la voz. RT-safe.
 void tsf_ext_voice_bypass_lowpass(tsf* f, int voiceIndex);
 
+// ---- REQ-048 S5, D9: lo que queda del techo de la carga (interno, no es API publica) --------------
+//
+// T (640 MiB, constante del fork) menos los bytes que el tsf cargado deja residentes (muestras, presets, regiones). Es el
+// presupuesto de memoria de lo que el motor arma sobre el mismo font (el lector y la tabla de moduladores). 0 si ya no queda.
+size_t tsf_ext_load_headroom(const tsf* f);
+
 // ---- REQ-048 S3: las sondas de los tests y del fuzzer -----------------------------
 //
 // Solo existen con WMA_TSF_TEST_PROBES, que definen el CMake de la suite de host y el del
@@ -181,6 +187,11 @@ size_t tsf_ext_probe_stb_heap_requests(void);
 size_t tsf_ext_probe_decoder_buffers(void);
 // Cuantos Ogg abrio tsf (`stb_vorbis_open_memory`) desde el ultimo reset.
 size_t tsf_ext_probe_ogg_opens(void);
+// La suma de los bytes de los rangos Ogg que tsf abrio desde el ultimo reset (D15).
+size_t tsf_ext_probe_ogg_open_bytes(void);
+// Los pasos del orden de los presets de `tsf_load_presets` desde el ultimo reset (D14): las comparaciones
+// del sort. Para afirmar con un contador determinista que no es cuadratico.
+size_t tsf_ext_probe_order_steps(void);
 // La tecla y la velocity mas bajas que la region acepta, para disparar cada region una vez
 // (D10). Devuelve 1 y escribe las dos, o 0 sin tocar nada si el preset o la region no existen.
 int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
@@ -215,6 +226,24 @@ int tsf_ext_probe_region_is_unwritten(const tsf* f, int presetIndex, int regionI
 // unico camino al desborde de `pos + count`, que `tsf_load_memory` tapa acotando el RIFF al buffer.
 int tsf_ext_probe_memory_skip(unsigned int total, unsigned int pos, unsigned int count,
                               unsigned int* posAfter);
+
+// ---- REQ-048 S5: el techo de la carga (T) y su pico, para los tests ---------------------------------
+//
+// Bytes vivos que pidio tsf (TSF_MALLOC / TSF_REALLOC menos TSF_FREE; un realloc cuenta como reemplazo:
+// vivos - viejo + nuevo) y el mayor valor que alcanzaron desde el ultimo `reset`. Sin el header de la sonda.
+size_t tsf_ext_probe_live_bytes(void);
+size_t tsf_ext_probe_peak_live_bytes(void);
+// Cambia el techo T de la carga (`bytes` = 0 vuelve al de produccion). Un test lo baja para no pedir 640 MiB.
+// Persiste entre cargas: quien lo cambia lo restaura.
+void tsf_ext_probe_set_load_ceiling(size_t bytes);
+// Cambia el factor de D15 (los bytes de Ogg abiertos <= factor x `smpl`; `factor` = 0 vuelve al de produccion, 4). Un test de OTRO limite
+// (los floats de D2: 64 por byte de `smpl`, que un Ogg legitimo, de ~2 floats por byte, no alcanza abriendo 4 x smpl) lo sube para
+// aislarlo. Persiste entre cargas: quien lo cambia lo restaura.
+void tsf_ext_probe_set_ogg_open_factor(size_t factor);
+// El techo que la carga aplica ahora: el de la sonda si no es 0, y si no el de produccion (640 MiB).
+size_t tsf_ext_probe_load_ceiling(void);
+// sizeof(struct tsf_region): el tipo es opaco fuera de tsf_impl.cpp y el limite de bytes de regiones se cuenta con el.
+size_t tsf_ext_probe_region_bytes(void);
 #endif
 
 #ifdef __cplusplus

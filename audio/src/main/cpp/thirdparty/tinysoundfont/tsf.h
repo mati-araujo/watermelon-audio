@@ -325,6 +325,8 @@ typedef unsigned char tsf_u8;
 typedef unsigned short tsf_u16;
 typedef signed short tsf_s16;
 typedef unsigned int tsf_u32;
+// watermelon-audio (REQ-048 S5, D12): la contabilidad de la carga es en 64 bits aunque size_t sea de 32.
+typedef unsigned long long tsf_u64;
 typedef char tsf_char20[20];
 
 #define TSF_FourCCEquals(value1, value2) (value1[0] == value2[0] && value1[1] == value2[1] && value1[2] == value2[2] && value1[3] == value2[3])
@@ -353,6 +355,9 @@ struct tsf
 	float* sendReverbBus;
 	float* sendChorusBus;
 	int* refCount;
+	// watermelon-audio (REQ-048 S5, D9): lo que este font tiene vivo (muestras, presets, regiones, struct); `tsf_ext_load_headroom`
+	// descuenta esto del techo T para el lector de moduladores.
+	tsf_u64 residentBytes;
 };
 
 // watermelon-audio (REQ-048 S2, F11 de S0): los callbacks de stream reciben `void*` y castean
@@ -563,8 +568,11 @@ static TSF_BOOL tsf_riffchunk_read(struct tsf_riffchunk* parent, struct tsf_riff
 	if (parent && sizeof(tsf_fourcc) + sizeof(tsf_u32) > parent->size) return TSF_FALSE;
 	if (!tsf_stream_read_exact(stream, &chunk->id[idRead], sizeof(tsf_fourcc) - idRead) || *chunk->id <= ' ' || *chunk->id >= 'z') return TSF_FALSE;
 	if (!tsf_stream_read_exact(stream, &chunk->size, sizeof(tsf_u32))) return TSF_FALSE;
-	if (parent && sizeof(tsf_fourcc) + sizeof(tsf_u32) + chunk->size > parent->size) return TSF_FALSE;
-	if (parent) parent->size -= sizeof(tsf_fourcc) + sizeof(tsf_u32) + chunk->size, parent->padPending = (tsf_u8)(chunk->size & 1);
+	// watermelon-audio (REQ-048 S5): `8 + chunk->size` en size_t daba la vuelta en 32 bits (armeabi-v7a, x86) con un largo de
+	// 0xFFFFFFF8..0xFFFFFFFF y el hijo "cabia"; el padre ya tiene >= 8 (arriba), asi que se compara contra lo que le queda tras la
+	// cabecera y se descuentan por separado, sin sumar antes. El mismo font se comportaba distinto segun la ABI.
+	if (parent && chunk->size > parent->size - (tsf_u32)(sizeof(tsf_fourcc) + sizeof(tsf_u32))) return TSF_FALSE;
+	if (parent) parent->size -= (tsf_u32)(sizeof(tsf_fourcc) + sizeof(tsf_u32)), parent->size -= chunk->size, parent->padPending = (tsf_u8)(chunk->size & 1);
 	IsRiff = TSF_FourCCEquals(chunk->id, "RIFF"), IsList = TSF_FourCCEquals(chunk->id, "LIST");
 	if (IsRiff && parent) return TSF_FALSE; //not allowed
 	if (!IsRiff && !IsList) return TSF_TRUE; //custom type without sub type
@@ -797,6 +805,145 @@ static void tsf_region_envtosecs(struct tsf_envelope* p, TSF_BOOL sustainIsGain)
 	else p->sustain = 1.0f - (p->sustain / 1000.0f);
 }
 
+// watermelon-audio (REQ-048 S5, D12): el presupuesto de la carga. UN contador (bytes vivos por categoria, visitas) por el que
+// pasa TODA reserva que depende del contenido del font (`tsf_budget_malloc` / `tsf_budget_realloc`): chequea ANTES de pedir el
+// limite de su categoria y el techo T, sin desborde (comparaciones `a > lim - b`, en 64 bits aunque size_t sea de 32). Un
+// TSF_MALLOC / TSF_REALLOC en el camino de carga fuera de estos dos lo rechaza `scripts/check-tsf-load-alloc.py`. Lo que se
+// libera no se descuenta: el presupuesto muere con `tsf_load` y un TSF_FREE no puede abrir margen que una reserva use despues.
+#define TSF_VORBIS_BUFFER_SIZE (1024 * 1024)
+#define TSF_LOAD_CEILING_DEFAULT ((tsf_u64)640 * 1024 * 1024)
+#ifndef TSF_LOAD_CEILING
+#  define TSF_LOAD_CEILING() TSF_LOAD_CEILING_DEFAULT
+#endif
+#define TSF_LOAD_REGION_BYTES_FLOOR ((tsf_u64)16 * 1024 * 1024)
+#define TSF_LOAD_VISITS_FLOOR ((tsf_u64)1000000)
+#define TSF_LOAD_VISITS_PER_RECORD 64
+#define TSF_LOAD_FLOATS_PER_SMPL_BYTE 64
+#define TSF_LOAD_OGG_OPEN_PER_SMPL_BYTE 4
+#ifndef TSF_LOAD_OGG_OPEN_FACTOR
+#  define TSF_LOAD_OGG_OPEN_FACTOR() ((tsf_u64)TSF_LOAD_OGG_OPEN_PER_SMPL_BYTE) // la sonda de los tests lo sobreescribe
+#endif
+#ifndef TSF_ORDER_STEP
+#  define TSF_ORDER_STEP() ((void)0) // sonda de los tests: un paso del orden de los presets (REQ-048 S5, D14)
+#endif
+
+enum { TSF_BUDGET_HYDRA, TSF_BUDGET_RAW, TSF_BUDGET_FLOATS, TSF_BUDGET_STB, TSF_BUDGET_PRESETS, TSF_BUDGET_REGIONS, TSF_BUDGET_STRUCT, TSF_BUDGET_SCRATCH, TSF_BUDGET_CATEGORIES };
+
+struct tsf_load_budget
+{
+	tsf_u64 live[TSF_BUDGET_CATEGORIES];  // bytes vivos por categoria
+	tsf_u64 limit[TSF_BUDGET_CATEGORIES];
+	tsf_u64 total, peak, ceiling;         // vivos de todas las categorias, el maximo que alcanzaron, y T
+	tsf_u64 floatLimit;                   // floats producidos <= 64 x bytes del chunk `smpl`
+	tsf_u64 oggOpened, oggLimit;          // D15: suma de los bytes de los rangos Ogg abiertos <= 4 x bytes del chunk `smpl`
+	tsf_u64 visits, visitLimit;           // visitas de la pasada de conteo de regiones
+};
+
+static void tsf_budget_init(struct tsf_load_budget* b, tsf_u64 riffSize)
+{
+	int i;
+	TSF_MEMSET(b, 0, sizeof(*b));
+	b->ceiling = TSF_LOAD_CEILING();
+	for (i = 0; i != TSF_BUDGET_CATEGORIES; i++) b->limit[i] = b->ceiling;
+	b->limit[TSF_BUDGET_STB] = TSF_VORBIS_BUFFER_SIZE;
+	// D8: bytes de regiones <= max(16 MiB, el archivo). `riffSize` es el `chunkHead.size` de `tsf_load`: ya descuenta el tipo «sfbk» (4)
+	// y no cuenta «RIFF» ni el largo (8), asi que el archivo mide `riffSize + 12`.
+	b->limit[TSF_BUDGET_REGIONS] = (riffSize + 12 > TSF_LOAD_REGION_BYTES_FLOOR ? riffSize + 12 : TSF_LOAD_REGION_BYTES_FLOOR);
+	b->visitLimit = TSF_LOAD_VISITS_FLOOR;
+}
+
+// D2: los floats que la carga puede producir, segun los bytes del chunk de muestras. +1 de la muestra de guarda en el limite de bytes.
+// D15: y los bytes de Ogg que puede abrir, segun los mismos bytes.
+static void tsf_budget_set_float_limit(struct tsf_load_budget* b, tsf_u64 smplBytes)
+{
+	b->floatLimit = smplBytes * TSF_LOAD_FLOATS_PER_SMPL_BYTE;
+	if (b->floatLimit > 0x7FFFFFFFULL) b->floatLimit = 0x7FFFFFFFULL; // `resNum` es de 32 bits
+	b->limit[TSF_BUDGET_FLOATS] = (b->floatLimit + 1) * sizeof(float);
+	b->oggLimit = smplBytes * TSF_LOAD_OGG_OPEN_FACTOR(); // en 64 bits: smplBytes < 2^32
+}
+
+// D15: cobra los `bytes` de un rango Ogg ANTES de abrirlo. Un Ogg de solo encabezados (sin audio) bajo N `shdr` abre N decoders completos
+// sin producir un float, asi que ni el limite de floats ni el de memoria lo ven: lo acota lo que se abre. 0 (sin cobrar) si no cabe.
+static int tsf_budget_charge_ogg_open(struct tsf_load_budget* b, tsf_u64 bytes)
+{
+	if (b->oggOpened > b->oggLimit || bytes > b->oggLimit - b->oggOpened) return 0;
+	b->oggOpened += bytes;
+	return 1;
+}
+
+// 1 si una reserva de `newBytes` que reemplaza a `oldBytes` (0 si no hay) cabe en el limite de su categoria y en T.
+static int tsf_budget_admit(const struct tsf_load_budget* b, int cat, tsf_u64 oldBytes, tsf_u64 newBytes)
+{
+	tsf_u64 catLive, totalLive;
+	if (newBytes <= oldBytes) return 1; // no crece
+	if (newBytes > (tsf_u64)(size_t)~(size_t)0) return 0; // no cabe en un size_t (32 bits)
+	catLive = b->live[cat] - oldBytes; totalLive = b->total - oldBytes;
+	if (catLive > b->limit[cat] || newBytes > b->limit[cat] - catLive) return 0;
+	if (totalLive > b->ceiling || newBytes > b->ceiling - totalLive) return 0;
+	return 1;
+}
+
+static void tsf_budget_account(struct tsf_load_budget* b, int cat, tsf_u64 oldBytes, tsf_u64 newBytes)
+{
+	b->live[cat] = b->live[cat] - oldBytes + newBytes;
+	b->total = b->total - oldBytes + newBytes;
+	if (b->total > b->peak) b->peak = b->total;
+}
+
+// El envoltorio: devuelve NULL (sin pedir nada) si no cabe, y NULL si TSF_MALLOC falla.
+static void* tsf_budget_malloc(struct tsf_load_budget* b, int cat, tsf_u64 bytes)
+{
+	void* p;
+	if (!tsf_budget_admit(b, cat, 0, bytes)) return TSF_NULL;
+	p = TSF_MALLOC((size_t)bytes);
+	if (p) tsf_budget_account(b, cat, 0, bytes);
+	return p;
+}
+
+// Como realloc: NULL si no cabe o falla, y `ptr` sigue siendo del llamador. Un realloc cuenta como reemplazo.
+static void* tsf_budget_realloc(struct tsf_load_budget* b, int cat, void* ptr, tsf_u64 oldBytes, tsf_u64 newBytes)
+{
+	void* p;
+	if (ptr && newBytes == oldBytes) return ptr;
+	if (!tsf_budget_admit(b, cat, oldBytes, newBytes)) return TSF_NULL;
+	p = TSF_REALLOC(ptr, (size_t)newBytes);
+	if (p) tsf_budget_account(b, cat, oldBytes, newBytes);
+	return p;
+}
+
+// D3: hace crecer el buffer de floats hasta cubrir `need`. Crece como siempre (se duplica hasta 1 Mi floats por paso), pero ACOTADO
+// al presupuesto: si el paso pasaria el limite crece solo hasta el limite, y rechaza recien si `need` lo pasa. `*pRes` sigue
+// siendo del llamador si falla.
+static int tsf_budget_grow_floats(struct tsf_load_budget* b, float** pRes, tsf_u32* pResMax, tsf_u64 need, tsf_u32 initial)
+{
+	tsf_u64 newMax = *pResMax; float* grown;
+	if (need > b->floatLimit) return 0;
+	do { newMax += (newMax ? (newMax < 1048576 ? newMax : 1048576) : initial); } while (need > newMax);
+	if (newMax > b->floatLimit) newMax = b->floatLimit;
+	// Y a lo que queda de T para esta categoria: un `need` que cabe no se rechaza porque el paso doblado no cabe. Si ni `need` cabe
+	// el realloc de abajo lo rechaza (admite contra T y contra el limite de la categoria).
+	{
+		const tsf_u64 others = b->total - b->live[TSF_BUDGET_FLOATS];
+		const tsf_u64 room = (others < b->ceiling ? (b->ceiling - others) / sizeof(float) : 0);
+		if (newMax > room) newMax = (room > need ? room : need);
+	}
+	grown = (float*)tsf_budget_realloc(b, TSF_BUDGET_FLOATS, *pRes, b->live[TSF_BUDGET_FLOATS], newMax * sizeof(float));
+	if (!grown) return 0;
+	*pRes = grown; *pResMax = (tsf_u32)newMax;
+	return 1;
+}
+
+// Deja el buffer en `count` floats mas la muestra de guarda (D5): si el realloc falla sigue el buffer grande.
+static void tsf_budget_trim_floats(struct tsf_load_budget* b, float** pBuf, tsf_u64 count)
+{
+	const tsf_u64 want = (count + 1) * sizeof(float);
+	float* t;
+	if (b->live[TSF_BUDGET_FLOATS] == want) return;
+	t = (float*)tsf_budget_realloc(b, TSF_BUDGET_FLOATS, *pBuf, b->live[TSF_BUDGET_FLOATS], want);
+	if (t) *pBuf = t;
+}
+
+
 // watermelon-audio (REQ-048 S2, AC-048.3; F9/F10 de S0, TinySoundFont #123). `tsf_load_presets`
 // recorre phdr -> pbag -> pgen -> inst -> ibag -> igen -> shdr con indices del archivo: cierra
 // cada rango con el registro i+1 (de phdr, pbag, inst e ibag), itera con `!=` (un rango que
@@ -848,11 +995,14 @@ static int tsf_hydra_valid(const struct tsf_hydra* hydra)
 // inicializar que el render tomaba por regiones validas). Con `out` NULL solo cuenta; con `out` escribe
 // las mismas regiones, en el mismo orden, y devuelve cuantas. `regionNum` es lo que se escribio, y el
 // indice de region es el que reproduce el lector de moduladores (SoundFontModulatorReader.h).
-static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hydra_phdr* pphdr, unsigned int fontSampleCount, struct tsf_region* out)
+// watermelon-audio (REQ-048 S5, D8): con `budget` (la pasada de CONTEO; la de llenado lo pasa NULL y no suma) cuenta cada iteracion de
+// los cuatro bucles (pbag, pgen, ibag, igen) y devuelve -1 apenas pasa el limite de visitas, o si las regiones no caben en un int.
+static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hydra_phdr* pphdr, unsigned int fontSampleCount, struct tsf_load_budget* budget, struct tsf_region* out)
 {
 	enum { GenInstrument = 41, GenSampleID = 53 };
 	int regionCount = 0;
 	struct tsf_hydra_pbag *ppbag, *ppbagEnd;
+	#define TSF_VISIT() do { if (budget && ++budget->visits > budget->visitLimit) return -1; } while (0)
 	struct tsf_region globalRegion;
 	tsf_region_clear(&globalRegion, TSF_TRUE);
 
@@ -862,10 +1012,12 @@ static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hy
 		struct tsf_hydra_pgen *ppgen, *ppgenEnd; struct tsf_hydra_inst *pinst; struct tsf_hydra_ibag *pibag, *pibagEnd; struct tsf_hydra_igen *pigen, *pigenEnd;
 		struct tsf_region presetRegion = globalRegion;
 		int hadGenInstrument = 0;
+		TSF_VISIT();
 
 		// Generators.
 		for (ppgen = hydra->pgens + ppbag->genNdx, ppgenEnd = hydra->pgens + ppbag[1].genNdx; ppgen != ppgenEnd; ppgen++)
 		{
+			TSF_VISIT();
 			// Instrument.
 			if (ppgen->genOper == GenInstrument)
 			{
@@ -883,8 +1035,10 @@ static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hy
 					// Generators.
 					struct tsf_region zoneRegion = instRegion;
 					int hadSampleID = 0;
+					TSF_VISIT();
 					for (pigen = hydra->igens + pibag->instGenNdx, pigenEnd = hydra->igens + pibag[1].instGenNdx; pigen != pigenEnd; pigen++)
 					{
+						TSF_VISIT();
 						if (pigen->genOper == GenSampleID)
 						{
 							struct tsf_hydra_shdr* pshdr;
@@ -923,6 +1077,7 @@ static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hy
 							else zoneRegion.end = fontSampleCount;
 
 							if (out) out[regionCount] = zoneRegion;
+							if (regionCount == 0x7FFFFFFF) return -1;
 							regionCount++;
 							hadSampleID = 1;
 						}
@@ -948,30 +1103,75 @@ static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hy
 		if (ppbag == hydra->pbags + pphdr->presetBagNdx && !hadGenInstrument)
 			globalRegion = presetRegion;
 	}
+	#undef TSF_VISIT
 	return regionCount;
 }
 
-static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int fontSampleCount)
+// watermelon-audio (REQ-048 S5, D14): el lugar de cada preset es su posicion en el orden por (bank, preset, posicion en el archivo),
+// un orden total estricto: el mismo que daba contar, para cada `phdr`, cuantos otros lo preceden (O(P^2): 120 000 `phdr` vacios
+// con el mismo `presetBagNdx` tardaban 8,6 s), ahora con un mergesort propio (O(P log P) en el peor caso). Las tres tablas (claves, copia de trabajo y lugar: 8 B + 8 B + 4 B = 20 B por preset) pasan por el
+// presupuesto (categoria SCRATCH) y se liberan al terminar, pero el presupuesto no descuenta TSF_FREE: siguen contadas en `budget.total` hasta el final de la carga.
+struct tsf_preset_key { tsf_u16 bank, preset; tsf_u32 index; };
+
+static int tsf_preset_key_compare(const void* a, const void* b)
+{
+	const struct tsf_preset_key *x = (const struct tsf_preset_key*)a, *y = (const struct tsf_preset_key*)b;
+	TSF_ORDER_STEP();
+	if (x->bank != y->bank) return (x->bank < y->bank ? -1 : 1);
+	if (x->preset != y->preset) return (x->preset < y->preset ? -1 : 1);
+	return (x->index < y->index ? -1 : (x->index > y->index ? 1 : 0));
+}
+
+// Mergesort de abajo hacia arriba: peor caso O(P log P) sea cual sea la entrada (un qsort de libc es un quicksort, y una entrada armada
+// lo vuelve cuadratico). `tmp` tiene el tamaño de `keys`. Sin empates (el desempate es el indice), asi que la mezcla no necesita ser estable.
+static void tsf_preset_keys_sort(struct tsf_preset_key* keys, struct tsf_preset_key* tmp, size_t n)
+{
+	size_t width, lo;
+	for (width = 1; width < n; width *= 2)
+	{
+		for (lo = 0; lo < n; lo += 2 * width)
+		{
+			size_t mid = (n - lo > width ? lo + width : n), hi = (n - lo > 2 * width ? lo + 2 * width : n);
+			size_t a = lo, b = mid, o = lo;
+			while (a < mid && b < hi) tmp[o++] = (tsf_preset_key_compare(&keys[b], &keys[a]) < 0 ? keys[b++] : keys[a++]);
+			while (a < mid) tmp[o++] = keys[a++];
+			while (b < hi) tmp[o++] = keys[b++];
+		}
+		TSF_MEMCPY(keys, tmp, n * sizeof(*keys));
+	}
+}
+
+static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int fontSampleCount, struct tsf_load_budget* budget)
 {
 	// Read each preset.
 	struct tsf_hydra_phdr *pphdr, *pphdrMax;
+	struct tsf_preset_key *keys, *keysTmp; tsf_u32* sortedIndexOf;
+	// watermelon-audio (REQ-048 S5, D8): visitas <= max(1 M, 64 x los registros del hydra), contados en la pasada de conteo.
+	tsf_u64 records = (tsf_u64)hydra->phdrNum + hydra->pbagNum + hydra->pmodNum + hydra->pgenNum + hydra->instNum + hydra->ibagNum + hydra->imodNum + hydra->igenNum + hydra->shdrNum;
+	if (records * TSF_LOAD_VISITS_PER_RECORD > budget->visitLimit) budget->visitLimit = records * TSF_LOAD_VISITS_PER_RECORD;
 	res->presetNum = hydra->phdrNum - 1;
-	res->presets = (struct tsf_preset*)TSF_MALLOC(res->presetNum * sizeof(struct tsf_preset));
+	res->presets = (struct tsf_preset*)tsf_budget_malloc(budget, TSF_BUDGET_PRESETS, (tsf_u64)res->presetNum * sizeof(struct tsf_preset));
 	if (!res->presets) return 0;
 	else { int i; for (i = 0; i != res->presetNum; i++) res->presets[i].regions = TSF_NULL; }
+	keys = (struct tsf_preset_key*)tsf_budget_malloc(budget, TSF_BUDGET_SCRATCH, (tsf_u64)res->presetNum * sizeof(struct tsf_preset_key));
+	keysTmp = (struct tsf_preset_key*)tsf_budget_malloc(budget, TSF_BUDGET_SCRATCH, (tsf_u64)res->presetNum * sizeof(struct tsf_preset_key));
+	sortedIndexOf = (tsf_u32*)tsf_budget_malloc(budget, TSF_BUDGET_SCRATCH, (tsf_u64)res->presetNum * sizeof(tsf_u32));
+	if (!keys || !keysTmp || !sortedIndexOf)
+	{
+		TSF_FREE(keys); TSF_FREE(keysTmp); TSF_FREE(sortedIndexOf); TSF_FREE(res->presets);
+		return 0;
+	}
+	{
+		int i;
+		for (i = 0; i != res->presetNum; i++) { keys[i].bank = hydra->phdrs[i].bank; keys[i].preset = hydra->phdrs[i].preset; keys[i].index = (tsf_u32)i; }
+		tsf_preset_keys_sort(keys, keysTmp, (size_t)res->presetNum);
+		for (i = 0; i != res->presetNum; i++) sortedIndexOf[keys[i].index] = (tsf_u32)i;
+	}
+	TSF_FREE(keys); TSF_FREE(keysTmp);
 	for (pphdr = hydra->phdrs, pphdrMax = pphdr + hydra->phdrNum - 1; pphdr != pphdrMax; pphdr++)
 	{
-		int sortedIndex = 0;
-		struct tsf_hydra_phdr *otherphdr;
+		int sortedIndex = (int)sortedIndexOf[pphdr - hydra->phdrs];
 		struct tsf_preset* preset;
-		for (otherphdr = hydra->phdrs; otherphdr != pphdrMax; otherphdr++)
-		{
-			if (otherphdr == pphdr || otherphdr->bank > pphdr->bank) continue;
-			else if (otherphdr->bank < pphdr->bank) sortedIndex++;
-			else if (otherphdr->preset > pphdr->preset) continue;
-			else if (otherphdr->preset < pphdr->preset) sortedIndex++;
-			else if (otherphdr < pphdr) sortedIndex++;
-		}
 
 		preset = &res->presets[sortedIndex];
 		TSF_MEMCPY(preset->presetName, pphdr->presetName, sizeof(preset->presetName));
@@ -979,16 +1179,18 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 		preset->bank = pphdr->bank;
 		preset->preset = pphdr->preset;
 		// watermelon-audio (REQ-048 S4, D4): se cuenta y se llena con el mismo recorrido.
-		preset->regionNum = tsf_preset_regions(hydra, pphdr, fontSampleCount, TSF_NULL);
-		preset->regions = (struct tsf_region*)TSF_MALLOC(preset->regionNum * sizeof(struct tsf_region));
+		preset->regionNum = tsf_preset_regions(hydra, pphdr, fontSampleCount, budget, TSF_NULL);
+		preset->regions = (preset->regionNum < 0 ? TSF_NULL : (struct tsf_region*)tsf_budget_malloc(budget, TSF_BUDGET_REGIONS, (tsf_u64)preset->regionNum * sizeof(struct tsf_region)));
 		if (!preset->regions)
 		{
 			int i; for (i = 0; i != res->presetNum; i++) TSF_FREE(res->presets[i].regions);
 			TSF_FREE(res->presets);
+			TSF_FREE(sortedIndexOf);
 			return 0;
 		}
-		tsf_preset_regions(hydra, pphdr, fontSampleCount, preset->regions);
+		tsf_preset_regions(hydra, pphdr, fontSampleCount, TSF_NULL, preset->regions);
 	}
+	TSF_FREE(sortedIndexOf);
 	return 1;
 }
 
@@ -998,16 +1200,17 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 // fallar. Con un `stb_vorbis_alloc` todo sale de un buffer de este tamaño, y un Ogg que necesita mas es
 // un error de decodificacion, o sea un font rechazado. El catalogo de NoisyPad usa a lo sumo 207 KB
 // por muestra (medido el 30/11). Un buffer por carga: lo pide el primer Ogg, lo reusan los siguientes
-// (cada decoder se cierra antes de abrir el que sigue) y lo libera `tsf_load`.
-#define TSF_VORBIS_BUFFER_SIZE (1024 * 1024)
+// (cada decoder se cierra antes de abrir el que sigue) y lo libera `tsf_load`. REQ-048 S5: lo cuenta el presupuesto (categoria STB).
 
-static int tsf_decode_ogg(const tsf_u8 *pSmpl, const tsf_u8 *pSmplEnd, float** pRes, tsf_u32* pResNum, tsf_u32* pResMax, tsf_u32 resInitial, char** pVorbisBuffer)
+static int tsf_decode_ogg(const tsf_u8 *pSmpl, const tsf_u8 *pSmplEnd, float** pRes, tsf_u32* pResNum, tsf_u32* pResMax, tsf_u32 resInitial, char** pVorbisBuffer, struct tsf_load_budget* budget)
 {
-	float *res = *pRes; tsf_u32 resNum = *pResNum; tsf_u32 resMax = *pResMax; stb_vorbis *v;
+	float *res = *pRes; tsf_u32 resNum = *pResNum; stb_vorbis *v;
 	stb_vorbis_alloc vorbisMem;
 
+	// watermelon-audio (REQ-048 S5, D15): el rango se cobra ANTES de abrirlo (un `smpo` abre el chunk entero, una sola vez: 1 x smpl).
+	if (!tsf_budget_charge_ogg_open(budget, (tsf_u64)(pSmplEnd - pSmpl))) return 0;
 	// El unico punto donde se reserva la memoria del decoder.
-	if (!*pVorbisBuffer && !(*pVorbisBuffer = (char*)TSF_MALLOC(TSF_VORBIS_BUFFER_SIZE))) return 0;
+	if (!*pVorbisBuffer && !(*pVorbisBuffer = (char*)tsf_budget_malloc(budget, TSF_BUDGET_STB, TSF_VORBIS_BUFFER_SIZE))) return 0;
 	vorbisMem.alloc_buffer = *pVorbisBuffer;
 	vorbisMem.alloc_buffer_length_in_bytes = TSF_VORBIS_BUFFER_SIZE;
 
@@ -1034,18 +1237,18 @@ static int tsf_decode_ogg(const tsf_u8 *pSmpl, const tsf_u8 *pSmplEnd, float** p
 		#endif
 
 		// Expand our output buffer if necessary then copy over the decoded frame samples
-		resNum += n_samples;
-		if (resNum > resMax)
+		// watermelon-audio (REQ-048 S5, D2/D3): los floats producidos se chequean contra el presupuesto ANTES de cada crecimiento
+		// (`need` en 64 bits: `resNum += n_samples` daba la vuelta) y el crecimiento esta acotado a el.
+		// watermelon-audio (REQ-048 S4, 4.9): `*pRes` es el unico dueno del buffer y siempre apunta a uno valido; si el crecimiento
+		// falla el buffer anterior sigue siendo valido y lo libera el llamador, una vez.
 		{
-			do { resMax += (resMax ? (resMax < 1048576 ? resMax : 1048576) : resInitial); } while (resNum > resMax);
-			// watermelon-audio (REQ-048 S4, 4.9): `*pRes` es el unico dueno del buffer y siempre apunta a
-			// uno valido. Antes el puntero nuevo se publicaba al final: un realloc que fallaba liberaba el
-			// viejo y el llamador (que libera lo que tiene en `*pRes`) lo liberaba otra vez, y uno que
-			// crecia y despues fallaba el decoder dejaba al llamador con el puntero ya liberado. Si el
-			// realloc falla el buffer anterior sigue siendo valido y lo libera el llamador, una vez.
-			float* grown = (float*)TSF_REALLOC(res, resMax * sizeof(float));
-			if (!grown) { stb_vorbis_close(v); return 0; }
-			res = *pRes = grown; *pResMax = resMax;
+			const tsf_u64 need = (tsf_u64)resNum + (tsf_u32)n_samples;
+			if (need > *pResMax)
+			{
+				if (!tsf_budget_grow_floats(budget, pRes, pResMax, need, resInitial)) { stb_vorbis_close(v); return 0; }
+				res = *pRes;
+			}
+			resNum = (tsf_u32)need;
 		}
 		TSF_MEMCPY(res + resNum - n_samples, outputs[0], n_samples * sizeof(float));
 		*pResNum = resNum;
@@ -1054,12 +1257,22 @@ static int tsf_decode_ogg(const tsf_u8 *pSmpl, const tsf_u8 *pSmplEnd, float** p
 	return 1;
 }
 
-static int tsf_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, unsigned int* pSmplCount, struct tsf_hydra *hydra, char** pVorbisBuffer)
+static int tsf_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, unsigned int* pSmplCount, struct tsf_hydra *hydra, char** pVorbisBuffer, struct tsf_load_budget* budget)
 {
 	const tsf_u8* smplBuffer = (const tsf_u8*)rawBuffer;
 	tsf_u32 smplLength = *pSmplCount, resNum = 0, resMax = 0, resInitial = (smplLength > 0x100000 ? (smplLength & ~0xFFFFF) : 65536);
-	float *res = TSF_NULL, *oldres;
-	int i, shdrLast = hydra->shdrNum - 1, is_sf3 = 0;
+	float *res = TSF_NULL;
+	int i, shdrLast = hydra->shdrNum - 1, is_sf3 = 0, anyCompressed = 0;
+	// watermelon-audio (REQ-048 S5, D3): un SF2 (ninguna muestra comprimida) convierte el chunk entero y nada mas: UNA reserva exacta
+	// de smpl/2 floats mas la guarda, en vez de la inicial de ~4x que se recortaba despues (el pico de FluidR3 bajaba 740 -> 447 MB).
+	// SF3 y `smpo` crecen con el presupuesto (no con el largo declarado: GeneralUser y MuseScore decodifican mas que su granule).
+	for (i = 0; i <= shdrLast; i++) if (hydra->shdrs[i].sampleType & 0x30) anyCompressed = 1;
+	if (!anyCompressed)
+	{
+		res = (float*)tsf_budget_malloc(budget, TSF_BUDGET_FLOATS, ((tsf_u64)(smplLength / 2) + 1) * sizeof(float));
+		if (!res) return 0;
+		resMax = smplLength / 2;
+	}
 	for (i = 0; i <= shdrLast; i++)
 	{
 		struct tsf_hydra_shdr *shdr = &hydra->shdrs[i];
@@ -1084,7 +1297,7 @@ static int tsf_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, u
 			shdr->start = resNum;
 			shdr->startLoop += resNum;
 			shdr->endLoop += resNum;
-			if (!tsf_decode_ogg(pSmpl, pSmplEnd, &res, &resNum, &resMax, resInitial, pVorbisBuffer)) { TSF_FREE(res); return 0; }
+			if (!tsf_decode_ogg(pSmpl, pSmplEnd, &res, &resNum, &resMax, resInitial, pVorbisBuffer, budget)) { TSF_FREE(res); return 0; }
 			shdr->end = resNum;
 			is_sf3 = 1;
 		}
@@ -1095,7 +1308,7 @@ static int tsf_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, u
 			// `start` mayor que lo ya decodificado la resta da la vuelta y `in` caia 4 GB antes del
 			// buffer (BUS/HBO/OOM). Ademas el tramo cerraba en `smplBuffer + smplLength` como `short*`:
 			// con `smpl` impar, que 2.2c vuelve cargable, el ultimo short leia un byte de mas.
-			float *out; const short *in; tsf_u32 smplShorts = smplLength / 2, inPos = resNum, inEnd, oldResNum = resNum, len;
+			float *out; const short *in; tsf_u32 smplShorts = smplLength / 2, inPos = resNum, inEnd, oldResNum = resNum, len; tsf_u64 need;
 			if (is_sf3) // Fix up sample indices in shdr
 			{
 				tsf_u32 fix_offset;
@@ -1122,14 +1335,10 @@ static int tsf_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, u
 			if (inEnd <= inPos) continue;
 
 			// expand our output buffer if necessary then convert the PCM data from short to float
-			resNum += inEnd - inPos;
-			if (resNum > resMax)
-			{
-				do { resMax += (resMax ? (resMax < 1048576 ? resMax : 1048576) : resInitial); } while (resNum > resMax);
-				oldres = res;
-				res = (float*)TSF_REALLOC(res, resMax * sizeof(float));
-				if (!res) { TSF_FREE(oldres); return 0; }
-			}
+			// watermelon-audio (REQ-048 S5, D2/D3): el PCM reconvertido tambien cuenta en los floats producidos.
+			need = (tsf_u64)resNum + (inEnd - inPos);
+			if (need > resMax && !tsf_budget_grow_floats(budget, &res, &resMax, need, resInitial)) { TSF_FREE(res); return 0; }
+			resNum = (tsf_u32)need;
 
 			// Convert the samples from short to float
 			for (out = res + oldResNum, in = (const short*)smplBuffer + inPos; inPos < inEnd; inPos++)
@@ -1138,37 +1347,41 @@ static int tsf_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, u
 	}
 
 	// Trim the sample buffer down then return success (unless out of memory)
-	if (!(*pFloatBuffer = (float*)TSF_REALLOC(res, resNum * sizeof(float)))) *pFloatBuffer = res;
+	// La guarda de D5 queda en el buffer (`resNum + 1` floats): el cierre de `tsf_load` ya no tiene que crecerlo.
+	if (!res || !resNum) { TSF_FREE(res); return 0; }
+	*pFloatBuffer = res;
+	tsf_budget_trim_floats(budget, pFloatBuffer, resNum);
 	*pSmplCount = resNum;
-	return (res ? 1 : 0);
+	return 1;
 }
 #endif
 
-static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned int* pSmplCount, struct tsf_riffchunk *chunkSmpl, struct tsf_stream* stream, char** pVorbisBuffer)
+static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned int* pSmplCount, struct tsf_riffchunk *chunkSmpl, struct tsf_stream* stream, char** pVorbisBuffer, struct tsf_load_budget* budget)
 {
 	#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
 	// With OGG Vorbis support we cannot pre-allocate the memory for tsf_decode_sf3_samples
-	tsf_u32 resNum, resMax; float* oldres;
+	tsf_u32 resNum, resMax;
 	*pSmplCount = chunkSmpl->size;
-	*pRawBuffer = (void*)TSF_MALLOC(*pSmplCount);
+	tsf_budget_set_float_limit(budget, chunkSmpl->size); // watermelon-audio (REQ-048 S5, D2)
+	*pRawBuffer = (void*)tsf_budget_malloc(budget, TSF_BUDGET_RAW, *pSmplCount);
 	// watermelon-audio (REQ-048 S4, D7): la lectura corta rechaza (antes se tomaba como buena).
 	if (!*pRawBuffer || !tsf_stream_read_exact(stream, *pRawBuffer, chunkSmpl->size)) return 0;
 	if (chunkSmpl->id[3] != 'o') return 1;
 
 	// Decode custom .sfo 'smpo' format where all samples are in a single ogg stream
 	resNum = resMax = 0;
-	if (!tsf_decode_ogg((tsf_u8*)*pRawBuffer, (tsf_u8*)*pRawBuffer + chunkSmpl->size, pFloatBuffer, &resNum, &resMax, 65536, pVorbisBuffer)) return 0;
-	oldres = *pFloatBuffer;
-	if (!(*pFloatBuffer = (float*)TSF_REALLOC(*pFloatBuffer, resNum * sizeof(float)))) *pFloatBuffer = oldres;
+	if (!tsf_decode_ogg((tsf_u8*)*pRawBuffer, (tsf_u8*)*pRawBuffer + chunkSmpl->size, pFloatBuffer, &resNum, &resMax, 65536, pVorbisBuffer, budget)) return 0;
+	if (!*pFloatBuffer || !resNum) return 0;
+	tsf_budget_trim_floats(budget, pFloatBuffer, resNum); // con la guarda de D5
 	*pSmplCount = resNum;
-	return (*pFloatBuffer ? 1 : 0);
+	return 1;
 	#else
 	// watermelon-audio (REQ-048 S4, D7): rama sin SF3 (lectura exacta, buffer propio; nunca se compila en los targets que shippeamos).
 	// Inline convert the samples from short to float
 	float *res, *out; const short *in;
 	(void)pRawBuffer; (void)pVorbisBuffer;
 	*pSmplCount = chunkSmpl->size / (unsigned int)sizeof(short);
-	*pFloatBuffer = (float*)TSF_MALLOC(*pSmplCount * sizeof(float));
+	*pFloatBuffer = (float*)tsf_budget_malloc(budget, TSF_BUDGET_FLOATS, (tsf_u64)*pSmplCount * sizeof(float));
 	if (!*pFloatBuffer || !tsf_stream_read_exact(stream, *pFloatBuffer, chunkSmpl->size)) return 0;
 	for (res = *pFloatBuffer, out = res + *pSmplCount, in = (short*)res + *pSmplCount; out != res;)
 		*(--out) = (float)(*(--in) / 32767.0);
@@ -1625,6 +1838,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	float* floatBuffer = TSF_NULL;
 	char* vorbisBuffer = TSF_NULL; // watermelon-audio (REQ-048 S3, D1): ver tsf_decode_ogg
 	tsf_u32 smplCount = 0;
+	struct tsf_load_budget budget; // watermelon-audio (REQ-048 S5, D12)
 	int pdtaSeen = 0; // watermelon-audio (REQ-048 S4, D6)
 
 	if (!tsf_riffchunk_read(TSF_NULL, &chunkHead, stream) || !TSF_FourCCEquals(chunkHead.id, "sfbk"))
@@ -1632,6 +1846,8 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 		//if (e) *e = TSF_INVALID_NOSF2HEADER;
 		return res;
 	}
+
+	tsf_budget_init(&budget, chunkHead.size);
 
 	// Read hydra and locate sample data.
 	TSF_MEMSET(&hydra, 0, sizeof(hydra));
@@ -1652,7 +1868,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 						/* watermelon-audio (REQ-048 S4, D6): un chunk repetido pisaba el puntero del primero (fuga). */ \
 						if (hydra.chunkName##s) goto out_of_memory; \
 						hydra.chunkName##Num = num; \
-						hydra.chunkName##s = (struct tsf_hydra_##chunkName*)TSF_MALLOC(num * sizeof(struct tsf_hydra_##chunkName)); \
+						hydra.chunkName##s = (struct tsf_hydra_##chunkName*)tsf_budget_malloc(&budget, TSF_BUDGET_HYDRA, (tsf_u64)num * sizeof(struct tsf_hydra_##chunkName)); \
 						if (!hydra.chunkName##s) goto out_of_memory; \
 						for (i = 0; i < num; ++i) if (!tsf_hydra_read_##chunkName(&hydra.chunkName##s[i], stream)) goto out_of_memory; \
 					}
@@ -1679,7 +1895,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 						#endif
 					) && !rawBuffer && !floatBuffer && chunk.size >= sizeof(short))
 				{
-					if (!tsf_load_samples(&rawBuffer, &floatBuffer, &smplCount, &chunk, stream, &vorbisBuffer)) goto out_of_memory;
+					if (!tsf_load_samples(&rawBuffer, &floatBuffer, &smplCount, &chunk, stream, &vorbisBuffer, &budget)) goto out_of_memory;
 				}
 				else if (!stream->skip(stream->data, chunk.size)) goto out_of_memory; // watermelon-audio (REQ-048 S4, D7)
 			}
@@ -1701,7 +1917,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	else
 	{
 		#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
-		if (!floatBuffer && !tsf_decode_sf3_samples(rawBuffer, &floatBuffer, &smplCount, &hydra, &vorbisBuffer)) goto out_of_memory;
+		if (!floatBuffer && !tsf_decode_sf3_samples(rawBuffer, &floatBuffer, &smplCount, &hydra, &vorbisBuffer, &budget)) goto out_of_memory;
 		#endif
 		// watermelon-audio (REQ-048 S4, D5): UN solo paso de cierre para SF2, SF3 y smpo. El render lee
 		// `input[pos + 1]` al interpolar la ultima muestra (`input[fontSampleCount]`): `fontSamples` mide
@@ -1710,14 +1926,15 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 		// posicion en `end - 1 = -1`.
 		if (smplCount == 0) goto out_of_memory;
 		{
-			float* guarded = (float*)TSF_REALLOC(floatBuffer, ((size_t)smplCount + 1) * sizeof(float));
+			float* guarded = (float*)tsf_budget_realloc(&budget, TSF_BUDGET_FLOATS, floatBuffer, budget.live[TSF_BUDGET_FLOATS], ((tsf_u64)smplCount + 1) * sizeof(float));
 			if (!guarded) goto out_of_memory;
 			floatBuffer = guarded;
 			floatBuffer[smplCount] = 0.0f;
 		}
-		res = (tsf*)TSF_MALLOC(sizeof(tsf));
+		res = (tsf*)tsf_budget_malloc(&budget, TSF_BUDGET_STRUCT, sizeof(tsf));
 		if (res) TSF_MEMSET(res, 0, sizeof(tsf));
-		if (!res || !tsf_load_presets(res, &hydra, smplCount)) goto out_of_memory;
+		if (!res || !tsf_load_presets(res, &hydra, smplCount, &budget)) goto out_of_memory;
+		res->residentBytes = budget.live[TSF_BUDGET_FLOATS] + budget.live[TSF_BUDGET_PRESETS] + budget.live[TSF_BUDGET_REGIONS] + budget.live[TSF_BUDGET_STRUCT];
 		res->outSampleRate = 44100.0f;
 		res->fontSamples = floatBuffer;
 		floatBuffer = TSF_NULL; // don't free below

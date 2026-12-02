@@ -154,6 +154,7 @@ camino critico de un PR atestado (`local_first.md` §2).
   🔴 NO es detector de codigo muerto (si no la llama NADIE, no se reporta) y NO ve el hueco del
   JNI. Falso negativo MEDIDO: nombres simples con homonimos en produccion quedan tapados (`reset`
   tiene ~96 definiciones; 117 nombres tapados al medirlo). La salida es RENOMBRAR.
+- `check-tsf-load-alloc.py` (REQ-048 S5, D12): todo `TSF_MALLOC`/`TSF_REALLOC` de `tsf.h` vive en `tsf_budget_malloc`/`tsf_budget_realloc` o en una funcion de `OUTSIDE_LOAD` (copia, voces, canales; por NOMBRE, no por linea); una reserva de la carga fuera del envoltorio no la ve ningun limite. Trinquete en las dos direcciones.
 - `check-doc-counts.py` (REQ-021): la tabla «Conteos medidos» del `CLAUDE.md` raiz. Lee el bloque
   entre sus marcas `BEGIN/END conteos-medidos`: no lo muevas de archivo.
 - `check-no-ui-in-library.sh` (WA-5.5): ver `harness/CLAUDE.md`.

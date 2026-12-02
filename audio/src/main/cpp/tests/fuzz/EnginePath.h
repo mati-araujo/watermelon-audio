@@ -124,8 +124,9 @@ inline EnginePathStats runEnginePath(const void* data, std::size_t size,
     stats.loaded = true;
     {
         sfmod::ModulatorTable table;
-        table.buildFromFontBytes(data, size);
-        detail::play(f, table, options, stats);
+        // Como `SoundFontManager::parseFont` (REQ-048 S5): con lo que queda de T, y un font que se pasa de presupuesto no se toca.
+        table.buildFromFontBytes(data, size, tsf_ext_load_headroom(f));
+        if (!table.rejectedForBudget()) detail::play(f, table, options, stats);
     }
     tsf_close(f);
     return stats;

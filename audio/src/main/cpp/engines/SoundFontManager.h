@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 #include "../platform/Logger.h"
@@ -463,8 +464,22 @@ private:
             sf = tsf_load_memory(data, static_cast<int>(size));
         }
         if (!sf) return nullptr;
-        ActiveFont* font = new ActiveFont{sf, {}};
-        font->modulators.buildFromFontBytes(data, size);
+        // REQ-048 S5, D13: el lector y la tabla de moduladores tienen presupuesto (copiados, trabajo de `resolve` y lo que
+        // queda de T). Si se pasa, la carga se rechaza y el font anterior sigue activo; ningún `bad_alloc` sale de acá.
+        ActiveFont* font = nullptr;
+        try {
+            font = new ActiveFont{sf, {}};
+            if (!font->modulators.buildFromFontBytes(data, size, tsf_ext_load_headroom(sf)) &&
+                font->modulators.rejectedForBudget()) {
+                delete font;
+                tsf_close(sf);
+                return nullptr;
+            }
+        } catch (const std::bad_alloc&) {
+            delete font;
+            tsf_close(sf);
+            return nullptr;
+        }
         return font;
     }
 

@@ -227,7 +227,12 @@ jobs:
       # (armeabi-v7a y x86 shippean): en 64 bits su test pasa con y sin el parche. Una TU suelta,
       # sin gtest; detalle en el encabezado del .cpp. Como el paso de herramientas de arriba, toca
       # apt (la linea mas fragil del CI) SOLO si g++-multilib no viene en la imagen.
-      - name: stb_vorbis con buffer acotado en 32 bits — REQ-048
+      # Y el lector de moduladores (S5, D12): `findHydra` sumaba offsets con un size_t que en 32 bits da la vuelta (un chunk de
+      # largo 0xFFFFFFF0 lo dejaba sin terminar o con un `pgen` fuera del buffer); `modulator_reader_32.cpp` arma los dos escenarios.
+      # Y la cuarta revision: `tsf_riffchunk_read` (y su espejo en el lector) sumaba `8 + size` en un size_t que en 32 bits da la
+      # vuelta con un largo >= 0xFFFFFFF8; el mismo TU incluye tsf (con stb_vorbis, de ahi el -I y el -lm) y compara los escenarios con
+      # lo que da el host.
+      - name: stb_vorbis con buffer acotado y lector de moduladores en 32 bits — REQ-048
         timeout-minutes: 10
         run: |
           if dpkg -s g++-multilib >/dev/null 2>&1; then
@@ -240,6 +245,9 @@ jobs:
           g++ -m32 -std=c++20 -O1 -w -I"$cpp/thirdparty/tinysoundfont" -I"$cpp/core/tests" \
             "$cpp/core/tests/tools/stb_alloc_buffer_32.cpp" -o "$RUNNER_TEMP/stb_alloc_buffer_32"
           "$RUNNER_TEMP/stb_alloc_buffer_32"
+          g++ -m32 -std=c++20 -O1 -w -I"$cpp/engines" -I"$cpp/thirdparty/tinysoundfont" -I"$cpp/core/tests" \
+            "$cpp/core/tests/tools/modulator_reader_32.cpp" -o "$RUNNER_TEMP/modulator_reader_32" -lm
+          "$RUNNER_TEMP/modulator_reader_32"
 
       # ---------------------------------------------------------------------
       # REQ-002 · S4 — la clase se ejercita ANTES del merge, y aca.
@@ -293,6 +301,14 @@ jobs:
 
       - name: Ningun mecanismo de produccion lo llaman solo los tests — REQ-013
         run: python3 scripts/check-mechanism-callers.py
+
+      # REQ-048 S5 (D12) — toda reserva de la carga de un SoundFont pasa por el presupuesto de tsf.h.
+      # Source-only (python3); el --self-test primero, misma razon que los de arriba.
+      - name: Toda reserva de la carga de un SoundFont pasa por el presupuesto — self-test
+        run: python3 scripts/check-tsf-load-alloc.py --self-test
+
+      - name: Toda reserva de la carga de un SoundFont pasa por el presupuesto — REQ-048 S5
+        run: python3 scripts/check-tsf-load-alloc.py
 
       # REQ-025 — la FIRMA de cada cruce JNI, de los dos lados. check-jni-symbols
       # compara solo NOMBRES: un `Int` declarado donde el C++ espera `jlong`
