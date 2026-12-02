@@ -1633,6 +1633,10 @@ constexpr int kOrderPresets = 4096;
 // y el introsort, entre 0,9 y 1,3); 3 deja margen para la libc de cada plataforma y queda 113 veces por debajo de los P^2 = 16,7 M del
 // recorrido cuadratico (49 152 x 3 = 147 456).
 constexpr uint64_t kOrderStepsBound = 3ull * kOrderPresets * 12;
+// Cota de tsf, que ordena con su propio mergesort de abajo hacia arriba: hace a lo sumo n x ceil(log2 n) comparaciones (cada una de las
+// ceil(log2 n) pasadas hace a lo sumo n - 1). La cota de 3 x P x log2 P dejaba pasar un qsort de libc (el de macOS hace 144 065 con el
+// adversario de McIlroy y P = 4096); esta lo atrapa.
+constexpr uint64_t kTsfOrderStepsBound = 1ull * kOrderPresets * 12;
 
 // Bug que atrapa: el orden de los presets por conteo de cada uno contra todos (P^2 pasos): 120 000 `phdr` vacios con el mismo
 // `presetBagNdx` (4,6 MB) tardaban 8,6 s en tsf y 24,1 s en el lector. Un contador determinista de pasos, no un tiempo.
@@ -1644,7 +1648,7 @@ TEST_P(OrderSteps, AC_048_8_TsfOrdersPresetsInNLogNSteps) {
     tsf* f = font.load();
     ASSERT_NE(f, nullptr);
     EXPECT_EQ(tsf_get_presetcount(f), kOrderPresets);
-    EXPECT_LE(tsf_ext_probe_order_steps(), kOrderStepsBound) << "el orden de " << kOrderPresets << " presets (" << GetParam() << ") no es O(P log P)";
+    EXPECT_LE(tsf_ext_probe_order_steps(), kTsfOrderStepsBound) << "el orden de " << kOrderPresets << " presets (" << GetParam() << ") no es O(P log P)";
     EXPECT_GT(tsf_ext_probe_order_steps(), 0u) << "premisa: la sonda cuenta";
     tsf_close(f);
 }
