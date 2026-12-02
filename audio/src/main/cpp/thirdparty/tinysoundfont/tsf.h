@@ -826,6 +826,9 @@ static void tsf_region_envtosecs(struct tsf_envelope* p, TSF_BOOL sustainIsGain)
 #ifndef TSF_ORDER_STEP
 #  define TSF_ORDER_STEP() ((void)0) // sonda de los tests: un paso del orden de los presets (REQ-048 S5, D14)
 #endif
+#ifndef TSF_NOTE_ON_STEP
+#  define TSF_NOTE_ON_STEP(kind) ((void)0) // sonda de los tests (MINI-063, D4): kind 0 = una region cuyo `tsf_region` se toca, 1 = una voz recorrida
+#endif
 
 enum { TSF_BUDGET_HYDRA, TSF_BUDGET_RAW, TSF_BUDGET_FLOATS, TSF_BUDGET_STB, TSF_BUDGET_PRESETS, TSF_BUDGET_REGIONS, TSF_BUDGET_STRUCT, TSF_BUDGET_SCRATCH, TSF_BUDGET_CATEGORIES };
 
@@ -2063,16 +2066,20 @@ TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 	for (region = f->presets[preset_index].regions, regionEnd = region + f->presets[preset_index].regionNum; region != regionEnd; region++)
 	{
 		struct tsf_voice *voice, *v, *vEnd; TSF_BOOL doLoop;
+		TSF_NOTE_ON_STEP(0);
 		if (key < region->lokey || key > region->hikey || midiVelocity < region->lovel || midiVelocity > region->hivel) continue;
 
 		voice = TSF_NULL, v = f->voices, vEnd = v + f->voiceNum;
 		if (region->group)
 		{
 			for (; v != vEnd; v++)
+			{
+				TSF_NOTE_ON_STEP(1);
 				if (v->playingPreset == preset_index && v->region->group == region->group) tsf_voice_endquick(f, v);
 				else if (v->playingPreset == -1 && !voice) voice = v;
+			}
 		}
-		else for (; v != vEnd; v++) if (v->playingPreset == -1) { voice = v; break; }
+		else for (; v != vEnd; v++) { TSF_NOTE_ON_STEP(1); if (v->playingPreset == -1) { voice = v; break; } }
 
 		if (!voice)
 		{
@@ -2082,6 +2089,7 @@ TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 				int bestKillReleaseSamplePos = -999999999;
 				for (v = f->voices; v != vEnd; v++)
 				{
+					TSF_NOTE_ON_STEP(1);
 					if (v->ampenv.segment == TSF_SEGMENT_RELEASE)
 					{
 						// We're looking for the voice furthest into its release

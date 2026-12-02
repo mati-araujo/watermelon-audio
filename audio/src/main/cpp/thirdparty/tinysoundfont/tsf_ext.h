@@ -192,6 +192,11 @@ size_t tsf_ext_probe_ogg_open_bytes(void);
 // Los pasos del orden de los presets de `tsf_load_presets` desde el ultimo reset (D14): las comparaciones
 // del sort. Para afirmar con un contador determinista que no es cuadratico.
 size_t tsf_ext_probe_order_steps(void);
+// MINI-063 (D4): el trabajo de `tsf_note_on` desde el ultimo reset. `regions` = cuantos `tsf_region` se tocaron;
+// `voices` = cuantas voces se recorrieron (la busqueda de una libre, el grupo exclusivo, el robo). Pasos contados,
+// nunca un tiempo (REQ-002).
+size_t tsf_ext_probe_note_on_regions(void);
+size_t tsf_ext_probe_note_on_voices(void);
 // La tecla y la velocity mas bajas que la region acepta, para disparar cada region una vez
 // (D10). Devuelve 1 y escribe las dos, o 0 sin tocar nada si el preset o la region no existen.
 int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
