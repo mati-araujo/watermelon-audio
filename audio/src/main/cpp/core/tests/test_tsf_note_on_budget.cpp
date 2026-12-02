@@ -131,6 +131,30 @@ TEST(TsfNoteOnBudget, AC_063_5_TheSeventeenthMatchingRegionDoesNotSound) {
     for (int i = 0; i < n; ++i) EXPECT_EQ(started[i].regionIndex, i) << "suenan las 16 primeras, en orden de region";
 }
 
+// Guarda del predicado y del llenado de `ranges` sin depender de GeneralUser: cada region que NO calza falla por UNA frontera
+// (lokey > key, hikey < key, lovel > vel, hivel < vel) y las dos que calzan estan al filo (key y vel exactas / rango ancho).
+TEST(TsfNoteOnBudget, AC_063_5_EachBoundOfTheRangeArrayDecidesIndependently) {
+    FontDef def = presetOf({});
+    const std::vector<std::vector<Gen>> zones = {
+        {keyRange(kKey + 1, 127), sampleId(0)},                  // 0: lokey > key
+        {keyRange(0, kKey - 1), sampleId(0)},                    // 1: hikey < key
+        {keyRange(0, 127), velRange(102, 127), sampleId(0)},     // 2: lovel > vel (101)
+        {keyRange(0, 127), velRange(0, 100), sampleId(0)},       // 3: hivel < vel
+        {keyRange(kKey, kKey), velRange(101, 101), sampleId(0)}, // 4: calza justo
+        {keyRange(0, 127), velRange(0, 127), sampleId(0)},       // 5: calza ancho
+    };
+    for (const auto& g : zones) def.instruments[0].zones.push_back(Zone{g});
+    Loaded l(def);
+    ASSERT_NE(l.sf, nullptr);
+    ASSERT_EQ(tsf_ext_preset_region_count(l.sf, 0), 6);
+    tsf_note_on(l.sf, 0, kKey, kVel);
+    tsf_ext_started_voice started[kVoices];
+    const int n = tsf_ext_voices_started_by_last_note_on(l.sf, started, kVoices);
+    ASSERT_EQ(n, 2);
+    EXPECT_EQ(started[0].regionIndex, 4);
+    EXPECT_EQ(started[1].regionIndex, 5);
+}
+
 // ---- AC-063.6: moduladores clasificados por region ------------------------------------------------------------------
 
 /// `n` moduladores de instrumento de identidad distinta, TODOS clasificables (fuente velocity o key, destino de los doce

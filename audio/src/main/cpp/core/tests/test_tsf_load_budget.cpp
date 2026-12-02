@@ -1313,7 +1313,7 @@ protected:
 
 // Bug que atrapa (revision de S5, menor): un termino de `copiedHere` que falta (los moduladores de la global o de la zona del preset):
 // el lector copia R x k y cobra menos. Cada par es JUSTO DEBAJO (carga) y JUSTO ENCIMA (rechaza) del limite de
-// COPIADOS: la global del preset con k = 11 copia 990 011 y con 12, 1 080 011; el trabajo de `resolve` (16 M) no corta en ninguno de los dos.
+// COPIADOS: la global del preset con k = 11 copia 990 066 (6 presets materializan su global) y con 12, 1 080 072; el trabajo de `resolve` (16 M) no corta en ninguno de los dos.
 TEST_P(PerRegionCopies, AC_048_12_JustUnderTheCopiedLimitLoads) {
     const int k = largestUnderTheLimit(GetParam());
     ASSERT_EQ(k, 11) << "premisa: 90 000 regiones x 11 = 990 000 <= 1 M < 90 000 x 12";

@@ -198,7 +198,7 @@ int measure(const char* path) {
     size_t regionBytes = 0, regionNum = 0;
     for (int p = 0; p < f->presetNum; ++p) {
         regionNum += f->presets[p].regionNum;
-        regionBytes += static_cast<size_t>(f->presets[p].regionNum) * sizeof(struct tsf_region);
+        regionBytes += static_cast<size_t>(f->presets[p].regionNum) * (sizeof(struct tsf_region) + 4);  // + 4 B de `ranges` (MINI-063)
     }
     const size_t visits = countVisits(c);
     const ModStats ms = modStats(file.data(), file.size());
