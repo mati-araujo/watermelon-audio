@@ -232,6 +232,17 @@ private:
 
 namespace detail {
 
+/// La clave de orden de un `phdr` (D14); `index` es su posición en el archivo, el desempate.
+struct PresetKey {
+    std::uint16_t bank, preset;
+    std::uint32_t index;
+};
+
+/// Los bytes de las dos tablas del orden de `presetCount` presets: las claves y el lugar de cada uno.
+inline std::uint64_t presetOrderBytes(std::uint64_t presetCount) {
+    return presetCount * (sizeof(PresetKey) + sizeof(std::uint32_t));
+}
+
 constexpr std::size_t kPhdrSize = 38, kBagSize = 4, kModSize = 10, kGenSize = 4,
                       kInstSize = 22, kShdrSize = 46;
 constexpr std::uint16_t kGenInstrument = 41, kGenKeyRange = 43, kGenVelRange = 44,
@@ -418,29 +429,32 @@ inline std::vector<RegionModulators> readRegionModulators(const void* data, std:
     if (!h.complete || h.phdr.count < 2 || !h.modNdxValid || (budget && budget->exceeded)) return out;
 
     const std::size_t presetCount = h.phdr.count - 1;  // el último phdr es el terminal
+    // REQ-048 S5, D14: el lugar de cada preset es su posición en el orden por (bank, program, posición en el archivo), el mismo
+    // orden total estricto que `tsf_load_presets`: las claves se ordenan una vez (O(P log P)) y de ahí sale el lugar de cada preset.
+    // La memoria de las dos tablas (reservas exactas) se cobra antes de pedirla.
+    if (budget && !budget->chargeMemory(presetOrderBytes(presetCount))) return out;
+    std::vector<PresetKey> order;
+    order.reserve(presetCount);
+    for (std::size_t q = 0; q < presetCount; ++q) {
+        const std::uint8_t* other = h.phdr.begin + q * kPhdrSize;
+        order.push_back({riff::rd16(other + 22), riff::rd16(other + 20), static_cast<std::uint32_t>(q)});
+    }
+    std::sort(order.begin(), order.end(), [budget](const PresetKey& a, const PresetKey& b) {
+        if (budget) ++budget->orderSteps;
+        if (a.bank != b.bank) return a.bank < b.bank;
+        if (a.preset != b.preset) return a.preset < b.preset;
+        return a.index < b.index;
+    });
+    std::vector<std::uint32_t> sortedIndexOf(presetCount);
+    for (std::size_t k = 0; k < presetCount; ++k) sortedIndexOf[order[k].index] = static_cast<std::uint32_t>(k);
     // REQ-048 S5, D12: una visita por iteración de los cuatro bucles, como `TSF_VISIT` en `tsf_preset_regions` (el mismo orden y la misma unidad).
     const auto visit = [budget] { return !budget || budget->chargeVisit(); };
     for (std::size_t p = 0; p < presetCount; ++p) {
         const std::uint8_t* phdr = h.phdr.begin + p * kPhdrSize;
-        const std::uint16_t preset = riff::rd16(phdr + 20);
-        const std::uint16_t bank = riff::rd16(phdr + 22);
         const std::uint16_t bagLo = riff::rd16(phdr + 24);
         const std::uint16_t bagHi = riff::rd16(h.phdr.begin + (p + 1) * kPhdrSize + 24);
 
-        // El mismo orden que `tsf`: por (bank, program), y a igualdad, por posición.
-        int sortedIndex = 0;
-        for (std::size_t q = 0; q < presetCount; ++q) {
-            if (budget) ++budget->orderSteps;
-            if (q == p) continue;
-            const std::uint8_t* other = h.phdr.begin + q * kPhdrSize;
-            const std::uint16_t oPreset = riff::rd16(other + 20);
-            const std::uint16_t oBank = riff::rd16(other + 22);
-            if (oBank > bank) continue;
-            if (oBank < bank) { ++sortedIndex; continue; }
-            if (oPreset > preset) continue;
-            if (oPreset < preset) { ++sortedIndex; continue; }
-            if (q < p) ++sortedIndex;
-        }
+        const int sortedIndex = static_cast<int>(sortedIndexOf[p]);
 
         int regionIndex = 0;
         Range presetGlobalRange;

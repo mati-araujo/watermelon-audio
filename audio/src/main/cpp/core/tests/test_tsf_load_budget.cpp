@@ -903,7 +903,7 @@ uint64_t minimalMemoryBudget(const std::vector<uint8_t>& font) {
     return hi;
 }
 
-// Lo que cobra la memoria de D13, desde la definicion: el lector, por cada materializacion de una zona global (sizeof(Modulator) por
+// Lo que cobra la memoria de D13 y D14, desde la definicion: el lector, el orden de los presets (claves y lugares), por cada materializacion de una zona global (sizeof(Modulator) por
 // modulador) y por cada region (3 entradas de `RegionModulators`, las del vector de salida mientras crece, y los copiados de sus
 // cuatro ambitos); la tabla, la lista de cada region (defaults + ambitos), el vector por preset, los moduladores del archivo y los
 // tres vectores del mayor `resolve`.
@@ -926,7 +926,8 @@ TEST(LoadBudgetModulators, AC_048_12_TheMemoryTheReaderAndTheTableChargeIsTheMod
     for (int r = 0; r < kRegions; ++r) add(def.instrumentZoneMods[{0, 1 + r}], zoneMods[r]);
 
     const uint64_t d = defaultModulators().size(), sm = sizeof(Modulator);
-    uint64_t reader = (kPresetGlobal + kInstGlobal) * sm, table = 0, largest = 0, fileMods = kPresetGlobal + kPresetZone + kInstGlobal;
+    // D14: el orden de los presets, por preset: la clave (bank, program, posicion: 8 B) y su lugar ordenado (4 B).
+    uint64_t reader = (kPresetGlobal + kInstGlobal) * sm + def.presets.size() * (sizeof(detail::PresetKey) + sizeof(uint32_t)), table = 0, largest = 0, fileMods = kPresetGlobal + kPresetZone + kInstGlobal;
     for (int r = 0; r < kRegions; ++r) {
         const uint64_t scopes = kInstGlobal + kPresetGlobal + zoneMods[r] + kPresetZone;
         reader += 3 * sizeof(RegionModulators) + scopes * sm;
