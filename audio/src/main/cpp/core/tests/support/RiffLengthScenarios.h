@@ -73,6 +73,9 @@ inline std::vector<Scenario> scenarios() {
         // E: el `LIST pdta` mismo declara `len` en un archivo de ~1 kB.
         out.push_back({"E LIST pdta " + l + " en un archivo chico", sfbk({infoList(), smpl, liar("pdta", len, hydraChunks(h))}), -1});
     }
+    // G: el hijo que se pasa del padre por menos que la cabecera (1..8 bytes mas de los que quedan): el chequeo tiene que descontarla.
+    for (const uint32_t over : {1u, 8u})
+        out.push_back({"G junk de largo " + std::to_string(over) + " sin cuerpo al final del RIFF", sfbk({infoList(), smpl, pdtaList(h), head("junk", over)}), kRegions});
     return out;
 }
 
