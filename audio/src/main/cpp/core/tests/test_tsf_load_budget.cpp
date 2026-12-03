@@ -340,7 +340,8 @@ FontDef copiedModsDef(int regions, int globalMods) {
     return def;
 }
 
-constexpr int kModRegions = 5000;
+// MINI-063 (D2): 4 000 y no 5 000, para quedar bajo TSF_MAX_REGIONS_PER_PRESET (4 096): es UN preset, y tsf tiene que aceptarlo.
+constexpr int kModRegions = 4000;
 
 /// La unidad de trabajo de un merge (la de `WorkMeter::charge`): comparaciones de las que ya estaban en la base mas las
 /// de los entrantes entre si, porque cada entrante nuevo agranda la base que ven los siguientes.
@@ -359,8 +360,8 @@ bool copiedWithin(int globalMods) {
 }
 
 // Bug que atrapa: el lector copia los moduladores de las zonas globales a CADA region (R x G) sin tope: GB de RAM y un
-// `bad_alloc` sin atrapar desde un archivo chico. Con 5000 regiones bajo una global de G iguales, el primero que se pasa es el TRABAJO de
-// `resolve` (G = 51 / 52), no los copiados: este par fija ese corte. El limite de copiados POR REGION lo fija el par de abajo
+// `bad_alloc` sin atrapar desde un archivo chico. Con 4000 regiones bajo una global de G iguales, el primero que se pasa es el TRABAJO de
+// `resolve` (G = 58 / 59), no los copiados: este par fija ese corte. El limite de copiados POR REGION lo fija el par de abajo
 // (`PerRegionCopies…`), y el de la global por GenInstrument, `InstrumentGlobalCopiedPerGenInstrument…`.
 TEST(LoadBudgetModulators, AC_048_12_RegionCopiesWhoseResolveWorkIsJustUnderTheLimitLoad) {
     const int g = lastTrue(1, 1000, copiedWithin);

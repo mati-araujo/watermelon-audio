@@ -8,7 +8,7 @@
  * se generan con `TsfFontBuilder`: justo debajo y justo encima de cada cota, sin binarios hostiles versionados.
  *
  * N = TSF_MAX_REGIONS_PER_PRESET (4 096) y M = TSF_MAX_REGIONS_PER_NOTE_ON (16): se escriben aca como literales de
- * la spec; si cambian (D2 manda bajar N a 4 096 si el g42 lo pide) se cambian en UN lugar de este archivo.
+ * la spec; si cambian, se cambian en UN lugar de este archivo.
  */
 
 #include <gtest/gtest.h>
@@ -101,7 +101,7 @@ TEST(TsfNoteOnBudget, AC_063_3_OnlyTheMatchingRegionsAreTouched) {
 }
 
 // AC-063.4 — Rojo antes: con N + 1 carga.
-TEST(TsfNoteOnBudget, AC_063_4_APresetWithMoreRegionsThanTheKeyboardHasCellsIsRejectedAndThePreviousFontStays) {
+TEST(TsfNoteOnBudget, AC_063_4_APresetWithMoreRegionsThanTheCapIsRejectedAndThePreviousFontStays) {
     for (const int regions : {kMaxRegionsPerPreset, kMaxRegionsPerPreset + 1}) {
         SoundFontManager manager;
         const Exact base(build(singleSample([] { SampleDef s; s.end = 64; return s; }()), pcmRamp(64)));
@@ -112,7 +112,7 @@ TEST(TsfNoteOnBudget, AC_063_4_APresetWithMoreRegionsThanTheKeyboardHasCellsIsRe
         if (regions == kMaxRegionsPerPreset) {
             EXPECT_TRUE(accepted) << "justo en el tope carga";
         } else {
-            EXPECT_FALSE(accepted) << "un preset con mas regiones que celdas del teclado se rechazo";
+            EXPECT_FALSE(accepted) << "un preset con mas de N regiones se rechazo";
             EXPECT_EQ(manager.getActiveSF(), before) << "el font anterior sigue (R-API-71)";
         }
     }

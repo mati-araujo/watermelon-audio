@@ -187,7 +187,8 @@ TSFDEF void tsf_note_off_all(tsf* f);
 TSFDEF int tsf_active_voice_count(tsf* f);
 
 // watermelon-audio (MINI-063, D1/D2): lo que un note-on puede hacer sin importar el font. Sin #ifndef: no se tocan desde afuera
-// (SoundFontNoteOn.h ata `kMaxVoicesPerNoteOn` a la segunda con un static_assert). 4 096 por la regla de D2: en el g42 16 384 daba 926 us.
+// (SoundFontNoteOn.h ata `kMaxVoicesPerNoteOn` a la segunda con un static_assert). 4 096 por la regla de D2 (g42: 16 384 daba 926 us,
+// 4 096 da 504; el piso de arrancar voces con moduladores sigue sobre 267 us y es de MINI-065). El catalogo usa <= 720.
 #define TSF_MAX_REGIONS_PER_PRESET 4096
 #define TSF_MAX_REGIONS_PER_NOTE_ON 16
 
@@ -1087,7 +1088,7 @@ static int tsf_preset_regions(const struct tsf_hydra* hydra, const struct tsf_hy
 							if (zoneRegion.end && zoneRegion.end < fontSampleCount) zoneRegion.end++;
 							else zoneRegion.end = fontSampleCount;
 
-							// MINI-063 (D2, D6): un preset con mas regiones que celdas del teclado se rechaza al contar, antes de escribir.
+							// MINI-063 (D2, D6): un preset con mas de TSF_MAX_REGIONS_PER_PRESET regiones se rechaza al contar, antes de escribir.
 							if (regionCount == TSF_MAX_REGIONS_PER_PRESET) return -1;
 							if (out) out[regionCount] = zoneRegion;
 							regionCount++;
