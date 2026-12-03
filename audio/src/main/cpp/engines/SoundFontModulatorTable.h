@@ -268,6 +268,9 @@ inline bool classify(const Modulator& m, NoteOnModulator& out) {
  * (`SoundFontManager::ActiveFont`): dos atómicos separados dejarían una ventana en la que
  * el thread de audio evalúa los moduladores de OTRO font.
  */
+/** MINI-063 (D5): moduladores clasificados por region que una carga acepta; el note-on evalua a lo sumo 16 regiones x este tope. */
+inline constexpr std::size_t kMaxClassifiedModulatorsPerRegion = 64;
+
 class ModulatorTable {
 public:
     /**
@@ -368,6 +371,8 @@ private:
                 NoteOnModulator n;
                 if (detail::classify(m, n)) list.mods.push_back(n);
             }
+            // MINI-063 (D5): lo que el note-on evalua por voz queda acotado (el catalogo usa <= 11 por region).
+            if (list.mods.size() > kMaxClassifiedModulatorsPerRegion) return rejectForBudget();
         }
         return true;
     }

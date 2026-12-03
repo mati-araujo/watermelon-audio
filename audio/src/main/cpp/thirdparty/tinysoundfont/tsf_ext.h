@@ -192,6 +192,11 @@ size_t tsf_ext_probe_ogg_open_bytes(void);
 // Los pasos del orden de los presets de `tsf_load_presets` desde el ultimo reset (D14): las comparaciones
 // del sort. Para afirmar con un contador determinista que no es cuadratico.
 size_t tsf_ext_probe_order_steps(void);
+// MINI-063 (D4): el trabajo de `tsf_note_on` desde el ultimo reset. `regions` = cuantos `tsf_region` se tocaron;
+// `voices` = cuantas voces se recorrieron (la busqueda de una libre, el grupo exclusivo, el robo). Pasos contados,
+// nunca un tiempo (REQ-002).
+size_t tsf_ext_probe_note_on_regions(void);
+size_t tsf_ext_probe_note_on_voices(void);
 // La tecla y la velocity mas bajas que la region acepta, para disparar cada region una vez
 // (D10). Devuelve 1 y escribe las dos, o 0 sin tocar nada si el preset o la region no existen.
 int tsf_ext_region_lokey_lovel(const tsf* f, int presetIndex, int regionIndex, int* lokey,
@@ -242,7 +247,8 @@ void tsf_ext_probe_set_load_ceiling(size_t bytes);
 void tsf_ext_probe_set_ogg_open_factor(size_t factor);
 // El techo que la carga aplica ahora: el de la sonda si no es 0, y si no el de produccion (640 MiB).
 size_t tsf_ext_probe_load_ceiling(void);
-// sizeof(struct tsf_region): el tipo es opaco fuera de tsf_impl.cpp y el limite de bytes de regiones se cuenta con el.
+// Lo que la carga cobra al presupuesto de regiones por cada region: sizeof(struct tsf_region) + 4 B del arreglo compacto de rangos
+// (MINI-063, D2). El tipo es opaco fuera de tsf_impl.cpp y el limite de bytes de regiones se cuenta con esto.
 size_t tsf_ext_probe_region_bytes(void);
 #endif
 

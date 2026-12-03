@@ -236,7 +236,16 @@ TEST(LoadBudgetFloats, AC_048_8_PcmReconvertedInAnSf3JustOverTheLimitIsRejectedB
 /// produce una region.
 FontDef crossingRegionsDef(int presetZones, int instZones) {
     FontDef def = singleSample(pcmSample(64));
-    def.presets[0].zones.assign(presetZones, Zone{{instrument(0)}});
+    // MINI-063 (D2): un preset admite a lo sumo 16 384 regiones, asi que las zonas se reparten en presets de a `kZonesPerPreset`
+    // (50 x 300 = 15 000 regiones): el total de regiones, y con el el presupuesto de bytes, es el de siempre.
+    constexpr int kZonesPerPreset = 50;
+    def.presets[0].zones.assign(std::min(presetZones, kZonesPerPreset), Zone{{instrument(0)}});
+    for (int left = presetZones - kZonesPerPreset; left > 0; left -= kZonesPerPreset) {
+        PresetDef more = def.presets[0];
+        more.zones.assign(std::min(left, kZonesPerPreset), Zone{{instrument(0)}});
+        more.program = static_cast<uint16_t>(def.presets.size());
+        def.presets.push_back(more);
+    }
     def.instruments[0].zones.assign(instZones, Zone{{sampleId(0)}});
     return def;
 }
@@ -1256,28 +1265,40 @@ TEST(ReaderVisitLimit, AC_048_8_TheReaderLimitIsTheSameAsTsfs) {
 enum class CopyScope { PresetGlobal, PresetZone };
 
 constexpr int kCopyPresetZones = 100, kCopyInstZones = 900;
+// MINI-063 (D2): un preset admite a lo sumo 16 384 regiones; las 100 zonas se reparten en presets de a 17 (17 x 900 = 15 300), asi que
+// las 90 000 regiones de siempre salen de 6 presets. Con la global del preset, cada preset materializa la suya.
+constexpr int kCopyZonesPerPreset = 17;
+constexpr int kCopyPresets = (kCopyPresetZones + kCopyZonesPerPreset - 1) / kCopyZonesPerPreset;
 
-/// 100 zonas de preset con instrumento sobre un instrumento de 900 zonas con muestra: 90 000 regiones, y en cada una `k` moduladores
+/// 100 zonas de preset con instrumento sobre un instrumento de 900 zonas con muestra: 90 000 regiones (en 6 presets), y en cada una `k` moduladores
 /// IGUALES (se funden en `resolve`) en el ambito `scope` del PRESET. Los del instrumento no sirven para este par: con ellos corta antes
 /// el trabajo de `resolve` (cada region mezcla los `k` contra los defaults), no los copiados.
 FontDef perRegionCopiesDef(CopyScope scope, int k) {
     FontDef def = singleSample(pcmSample(64));
-    def.presets[0].zones.assign(kCopyPresetZones, Zone{{instrument(0)}});
     def.instruments[0].zones.assign(kCopyInstZones, Zone{{sampleId(0)}});
-    if (scope == CopyScope::PresetGlobal) {
-        def.presets[0].zones.insert(def.presets[0].zones.begin(), Zone{{}});
-        def.presetZoneMods[{0, 0}].assign(k, sameModulator());
-    } else {
-        for (int z = 0; z < kCopyPresetZones; ++z) def.presetZoneMods[{0, z}].assign(k, sameModulator());
+    def.presets.clear();
+    for (int p = 0, left = kCopyPresetZones; p < kCopyPresets; ++p) {
+        PresetDef preset;
+        preset.program = static_cast<uint16_t>(p);
+        const int zones = std::min(left, kCopyZonesPerPreset);
+        left -= zones;
+        preset.zones.assign(zones, Zone{{instrument(0)}});
+        if (scope == CopyScope::PresetGlobal) {
+            preset.zones.insert(preset.zones.begin(), Zone{{}});
+            def.presetZoneMods[{p, 0}].assign(k, sameModulator());
+        } else {
+            for (int z = 0; z < zones; ++z) def.presetZoneMods[{p, z}].assign(k, sameModulator());
+        }
+        def.presets.push_back(preset);
     }
     return def;
 }
 
-/// Lo que el lector copia (D13): `k` por region, mas la materializacion de la global del preset (una vez).
+/// Lo que el lector copia (D13): `k` por region, mas la materializacion de la global de cada preset (una vez por preset).
 uint64_t perRegionCopies(CopyScope scope, int k) {
     const uint64_t regions = static_cast<uint64_t>(kCopyPresetZones) * kCopyInstZones;
     uint64_t copied = regions * k;
-    if (scope == CopyScope::PresetGlobal) copied += k;
+    if (scope == CopyScope::PresetGlobal) copied += static_cast<uint64_t>(kCopyPresets) * k;
     return copied;
 }
 
@@ -1292,7 +1313,7 @@ protected:
 
 // Bug que atrapa (revision de S5, menor): un termino de `copiedHere` que falta (los moduladores de la global o de la zona del preset):
 // el lector copia R x k y cobra menos. Cada par es JUSTO DEBAJO (carga) y JUSTO ENCIMA (rechaza) del limite de
-// COPIADOS: la global del preset con k = 11 copia 990 011 y con 12, 1 080 011; el trabajo de `resolve` (16 M) no corta en ninguno de los dos.
+// COPIADOS: la global del preset con k = 11 copia 990 066 (6 presets materializan su global) y con 12, 1 080 072; el trabajo de `resolve` (16 M) no corta en ninguno de los dos.
 TEST_P(PerRegionCopies, AC_048_12_JustUnderTheCopiedLimitLoads) {
     const int k = largestUnderTheLimit(GetParam());
     ASSERT_EQ(k, 11) << "premisa: 90 000 regiones x 11 = 990 000 <= 1 M < 90 000 x 12";
