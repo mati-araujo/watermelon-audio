@@ -210,10 +210,16 @@ public:
         //     esto los canales nunca se configuran y NO SUENA NADA);
         //   · cambio la fuente — `mSFManager` puede swapear el `tsf*`, y la config de
         //     canales vive adentro de esa instancia, asi que se va con ella.
-        if (presetChanged || sf != mConfiguredFor) {
+        //
+        // MINI-066: «cambió la fuente» se decide por la GENERACIÓN que estampa el manager, no por el
+        // `tsf*`. Un `tsf` nuevo puede caer en la dirección de uno ya liberado (dos publicaciones sin
+        // render en el medio, o `unload` + bloques en silencio + carga) y, comparado por puntero, el
+        // engine lo tomaba por el mismo: los canales quedaban en el preset 0 de la reserva.
+        const bool fontChanged = font->generation != mConfiguredGeneration;
+        if (presetChanged || fontChanged) {
             // Otro font: la cola del anterior no le pertenece (decisión 4). El cambio de PRESET
             // solo, en cambio, la deja sonar: el cuarto es el mismo.
-            if (sf != mConfiguredFor && mSendBus.isActive()) mSendBus.clearSendEffects();
+            if (fontChanged && mSendBus.isActive()) mSendBus.clearSendEffects();
             if (presetChanged) {
                 tsf_note_off_all(sf);
                 for (auto& t : mTouches) t.active = false;
@@ -226,7 +232,7 @@ public:
                 mTouches[ch].expression = 1.0f;
                 mTouchExprSmoothers[ch].reset(1.0f);
             }
-            mConfiguredFor = sf;
+            mConfiguredGeneration = font->generation;
         }
 
         // 2. Drain event queue — all tsf calls happen HERE on audio thread
@@ -295,6 +301,8 @@ public:
 
     void setSoundFontManager(SoundFontManager* manager) {
         mSFManager = manager;
+        // MINI-066 (D7): la generación es por manager; la de otro puede coincidir con la configurada.
+        mConfiguredGeneration = 0;
     }
 
     /**
@@ -488,13 +496,15 @@ private:
     int mActivePreset = 0; // Audio-thread-only shadow
 
     /**
-     * REQ-008 — para que instancia de `tsf` se configuraron los canales.
+     * REQ-008 / MINI-066 — la [ActiveFont::generation] del font cuyos canales se configuraron
+     * (0 = ninguno: ningún font publicado tiene 0).
      *
-     * Audio-thread-only. Se compara por PUNTERO y no se desreferencia: sirve para detectar
-     * que `SoundFontManager` swapeo la fuente (cambio de font o de tasa de salida), porque
-     * la configuracion de canales vive dentro de la instancia y se va con ella.
+     * Audio-thread-only, salvo el reset de `setSoundFontManager` (setup). Detecta que
+     * `SoundFontManager` swapeó la fuente (cambio de font o de tasa de salida), porque la
+     * configuración de canales vive dentro de la instancia y se va con ella. No es el `tsf*`:
+     * ese puede repetirse en una fuente nueva (ABA).
      */
-    tsf* mConfiguredFor = nullptr;
+    uint64_t mConfiguredGeneration = 0;
 
     /**
      * REQ-008 — un suavizador por toque, el MISMO `ParameterSmoother` que usan los

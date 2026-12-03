@@ -33,6 +33,13 @@
 struct ActiveFont {
     tsf* sf = nullptr;
     wma::sfmod::ModulatorTable modulators;
+    /**
+     * MINI-066 — la identidad del font para quien lo consume, en lugar de su dirección. La estampa
+     * [SoundFontManager::publishAndRetire] (con `mLoadMutex`, antes del `exchange`) y no se escribe nunca después de
+     * publicado; ningún font publicado tiene 0. Monotónica por manager: un número que no se reusa no tiene ABA, y el
+     * `tsf*` sí — un `tsf` nuevo puede caer en la dirección de uno ya liberado. Se lee bajo el hazard, como `sf`.
+     */
+    uint64_t generation = 0;
 };
 
 /**
@@ -555,8 +562,12 @@ private:
      * `cleanupPending()` desde el hilo de control.
      *
      * Llamar SIEMPRE con [mLoadMutex] tomado.
+     *
+     * MINI-066: es el único lugar que estampa [ActiveFont::generation], antes del `exchange`, que la publica junto
+     * con el resto del font.
      */
     void publishAndRetire(ActiveFont* newFont) {
+        if (newFont) newFont->generation = ++mLastGeneration;
         // seq_cst y no release: es la mitad escritora del hazard pointer. Ver
         // [acquireActiveFont] para por qué acquire/release no alcanza.
         ActiveFont* old = mActiveSF.exchange(newFont, std::memory_order_seq_cst);
@@ -637,4 +648,6 @@ private:
     // to copy/inspect; the pointed-to vector is never mutated in place.
     std::shared_ptr<const std::vector<PresetInfo>> mPresetCache;
     int32_t mSampleRate = 48000;
+    // MINI-066: la última [ActiveFont::generation] estampada. Sólo bajo [mLoadMutex]; 64 bits no dan la vuelta.
+    uint64_t mLastGeneration = 0;
 };

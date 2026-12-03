@@ -390,7 +390,8 @@ TEST_F(SoundFontLoadTest, ReRatingWhileTheAudioThreadRendersIsSafe) {
             // retiro viejo, en el TSan de Linux.
             const ActiveFont* font = mManager.acquireActiveFont();
             tsf* sf = font ? font->sf : nullptr;
-            if (sf) {
+            // MINI-066 D9: el engine lee la generacion bajo el mismo hazard; asi el TSan ve esa lectura tambien.
+            if (sf && font->generation != 0) {
                 tsf_render_float(sf, buf.data(), 128, 0);
                 blocks.fetch_add(1, std::memory_order_relaxed);
             }
@@ -945,8 +946,10 @@ TEST(FontIdentity, AC_066_1_AFontPublishedAtTheSameTsfAddressIsReconfigured) {
     IdentityRig r;
     ASSERT_TRUE(r.configure()) << "premisa: el primer render configuro el preset elegido";
     tsf* const before = r.manager.getActiveSF();
+    const uint64_t generationBefore = SoundFontManagerTestAccess::activeGeneration(r.manager);
 
     ASSERT_TRUE(SoundFontManagerTestAccess::republishSameTsf(r.manager));
+    ASSERT_GT(SoundFontManagerTestAccess::activeGeneration(r.manager), generationBefore) << "premisa: es otro font";
     tsf* const after = r.manager.getActiveSF();
     ASSERT_EQ(after, before) << "premisa: el font nuevo esta en la misma direccion de tsf (el ABA, D3)";
     ASSERT_TRUE(allChannelsIn(after, 0)) << "premisa: un font recien publicado trae sus canales en el preset 0";
@@ -974,6 +977,21 @@ TEST(FontIdentity, AC_066_2_UnloadSilentBlocksAndALoadEndInTheChosenPreset) {
     ASSERT_TRUE(r.load());
     r.render();
     EXPECT_TRUE(allChannelsIn(r.manager.getActiveSF(), kChosenPreset));
+}
+
+TEST(FontIdentity, AC_066_3_EveryPublicationGetsANewNonZeroGenerationAndASameRatePrepareKeepsIt) {
+    IdentityRig r;
+    EXPECT_EQ(SoundFontManagerTestAccess::activeGeneration(r.manager), 0u) << "sin font no hay generacion";
+    ASSERT_TRUE(r.load());
+    const uint64_t loaded = SoundFontManagerTestAccess::activeGeneration(r.manager);
+    EXPECT_GT(loaded, 0u) << "carga";
+    ASSERT_TRUE(r.manager.setOutputSampleRate(kOldRate));
+    const uint64_t reRated = SoundFontManagerTestAccess::activeGeneration(r.manager);
+    EXPECT_GT(reRated, loaded) << "re-rate";
+    ASSERT_TRUE(r.manager.setOutputSampleRate(kOldRate));
+    EXPECT_EQ(SoundFontManagerTestAccess::activeGeneration(r.manager), reRated) << "la misma tasa no publica nada";
+    ASSERT_TRUE(r.load());
+    EXPECT_GT(SoundFontManagerTestAccess::activeGeneration(r.manager), reRated) << "otra carga";
 }
 
 // D7: la identidad es (manager, generacion). Sin el reset en `setSoundFontManager`, dos managers con la misma

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <mutex>
 
 #include "engines/SoundFontManager.h"
@@ -12,6 +13,13 @@
 struct SoundFontManagerTestAccess {
     // `parseFont` es privado y su unico llamador publico castea a int.
     static ActiveFont* parseFont(SoundFontManager& m, const void* data, size_t size) { return m.parseFont(data, size); }
+
+    /** MINI-066 D8 — la generacion del font activo (0 sin font), sin un getter publico. */
+    static uint64_t activeGeneration(SoundFontManager& m) {
+        std::lock_guard<std::mutex> lock(m.mLoadMutex);
+        const ActiveFont* f = m.mActiveSF.load(std::memory_order_acquire);
+        return f ? f->generation : 0;
+    }
 
     /**
      * MINI-066 D3 — el ABA de la identidad del font, simulado de forma determinista. Publica un `ActiveFont` NUEVO
