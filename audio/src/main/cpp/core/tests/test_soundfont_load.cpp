@@ -56,6 +56,8 @@
 
 #include "engines/SoundFontEngine.h"
 #include "engines/SoundFontManager.h"
+#include "tsf.h"
+#include "tsf_ext.h"
 
 #include <gtest/gtest.h>
 
@@ -668,6 +670,185 @@ TEST(SoundFontRiffPadding, AnOddChunkFromAWriterThatDoesNotPadStillLoadsTheSameF
     ASSERT_FALSE(reference.empty()) << "el font de base no carga: el fixture está mal";
 
     EXPECT_EQ(loadAndRender(odd), reference);
+}
+
+// ===========================================================================
+// MINI-064 — un font no se publica sin sus voces y sus canales reservados
+// ===========================================================================
+//
+// Por PASOS CONTADOS con la sonda de reservas de tsf (REQ-048 S4), nunca por tiempo (REQ-002). D3: la reserva a
+// fallar se numera desde P = las reservas de `tsf_load_memory` sobre los mismos bytes; en la carga por el manager,
+// despues del parseo tsf solo reserva las voces (P + 1) y los canales (P + 2).
+
+namespace {
+
+constexpr int kReserveKey = 60;
+constexpr int kOldRate = 44100;
+constexpr int kNewRate = 48000;
+constexpr int kVoicesReservedByTheManager = 64;  // el 64 de configurAndSwap
+
+enum class Via { Data, Path, Fd };
+
+/// Desarma la sonda al salir: si la reserva k no se pidio, queda armada para el test siguiente.
+struct ProbeDisarm {
+    ~ProbeDisarm() { tsf_ext_probe_fail_at_reservation(0); }
+};
+
+size_t parseReservations(const std::vector<uint8_t>& bytes) {
+    tsf_ext_probe_fail_at_reservation(0);
+    tsf* parsed = tsf_load_memory(bytes.data(), static_cast<int>(bytes.size()));
+    const size_t p = tsf_ext_probe_reservations();
+    tsf_close(parsed);
+    return p;
+}
+
+bool loadVia(SoundFontManager& manager, Via via, const std::vector<uint8_t>& bytes, const TempSf2File& file, int rate) {
+    switch (via) {
+        case Via::Data: return manager.loadFromMemory(bytes.data(), static_cast<int>(bytes.size()), rate);
+        case Via::Path: return manager.loadFromPath(file.path(), rate);
+        case Via::Fd: return manager.loadFromFd(file.fd(), file.offset(), static_cast<int64_t>(bytes.size()), rate);
+    }
+    return false;
+}
+
+/// AC-064.1 / .3 / .5 (carga): falla la reserva P + `afterParse` del font nuevo y la carga no publica nada.
+void expectFailedReserveKeepsThePreviousFont(Via via, size_t afterParse, const char* what) {
+    wma::setLogCallback([](wma::LogLevel, const char*, const char*) {});
+    const std::vector<uint8_t> bytes = makeMinimalSoundFont(kSampleRateInFile);
+    const TempSf2File file(bytes);
+    SoundFontManager manager;
+    ASSERT_TRUE(manager.loadFromMemory(bytes.data(), static_cast<int>(bytes.size()), kOldRate));
+    tsf* const before = manager.getActiveSF();
+    const int presets = manager.getPresetCount();
+    const size_t p = parseReservations(bytes);
+    ASSERT_GT(p, 0u);
+
+    const long liveBefore = tsf_ext_probe_live_allocations();
+    bool loaded = false;
+    bool fired = false;
+    {
+        const ProbeDisarm disarm;
+        tsf_ext_probe_fail_at_reservation(p + afterParse);
+        loaded = loadVia(manager, via, bytes, file, kNewRate);
+        fired = tsf_ext_probe_failure_fired() != 0;
+    }
+    EXPECT_TRUE(fired) << what << ": la carga pidio la reserva P + " << afterParse;
+    EXPECT_FALSE(loaded) << what << ": una carga cuya reserva fallo devuelve error";
+    EXPECT_EQ(manager.getActiveSF(), before) << what << ": el font anterior sigue activo (R-API-71)";
+    EXPECT_EQ(manager.getSampleRate(), kOldRate) << what << ": la tasa sigue siendo la del font anterior";
+    EXPECT_EQ(manager.getPresetCount(), presets) << what;
+    EXPECT_EQ(tsf_ext_probe_live_allocations(), liveBefore) << what << ": el font rechazado no queda vivo (AC-064.3)";
+    wma::setLogCallback(nullptr);
+}
+
+/// AC-064.2: con un font publicado, mas note-ons que voces no reservan nada.
+void expectNoteOnsDoNotReserve(Via via) {
+    wma::setLogCallback([](wma::LogLevel, const char*, const char*) {});
+    const std::vector<uint8_t> bytes = makeMinimalSoundFont(kSampleRateInFile);
+    const TempSf2File file(bytes);
+    SoundFontManager manager;
+    ASSERT_TRUE(loadVia(manager, via, bytes, file, kNewRate));
+    tsf* sf = manager.getActiveSF();
+    tsf_ext_probe_fail_at_reservation(0);
+    for (int i = 0; i < kVoicesReservedByTheManager + 16; ++i) tsf_note_on(sf, 0, 20 + i, 0.8f);
+    EXPECT_EQ(tsf_active_voice_count(sf), kVoicesReservedByTheManager) << "premisa: el pool se lleno";
+    EXPECT_EQ(tsf_ext_probe_reservations(), 0u) << "un note-on sobre un font publicado no reserva voces";
+    wma::setLogCallback(nullptr);
+}
+
+}  // namespace
+
+TEST(AudioStateReserve, AC_064_1_AFailedVoiceReserveIsALoadFailureFromData) {
+    expectFailedReserveKeepsThePreviousFont(Via::Data, 1, "data, voces");
+}
+TEST(AudioStateReserve, AC_064_1_AFailedVoiceReserveIsALoadFailureFromPath) {
+    expectFailedReserveKeepsThePreviousFont(Via::Path, 1, "path, voces");
+}
+TEST(AudioStateReserve, AC_064_1_AFailedVoiceReserveIsALoadFailureFromFd) {
+    WMA_WINDOWS_NOT_RUN("loadFromFd (fd + mmap de una sub-region) no existe en Windows: devuelve false por diseno");
+    expectFailedReserveKeepsThePreviousFont(Via::Fd, 1, "fd, voces");
+}
+
+TEST(AudioStateReserve, AC_064_2_NoteOnsOnAPublishedFontNeverReserve) {
+    expectNoteOnsDoNotReserve(Via::Data);
+    expectNoteOnsDoNotReserve(Via::Path);
+}
+
+TEST(AudioStateReserve, AC_064_4_TheFirstRenderAfterLoadSwapAndReRateReservesNothing) {
+    wma::setLogCallback([](wma::LogLevel, const char*, const char*) {});
+    const std::vector<uint8_t> bytes = makeMinimalSoundFont(kSampleRateInFile);
+    SoundFontManager manager;
+    ASSERT_TRUE(manager.loadFromMemory(bytes.data(), static_cast<int>(bytes.size()), kNewRate));
+    SoundFontEngine engine;
+    engine.setSoundFontManager(&manager);
+    engine.prepare(kNewRate, 256);
+    std::vector<float> stereo(512, 0.0f);
+
+    const auto firstRenderReservations = [&](int touch) {
+        engine.noteOn(touch, kReserveKey, 0.9f);
+        tsf_ext_probe_fail_at_reservation(0);
+        engine.render(stereo.data(), 256);
+        return tsf_ext_probe_reservations();
+    };
+    EXPECT_EQ(firstRenderReservations(0), 0u) << "carga: el primer render no reserva canales ni voces";
+    ASSERT_TRUE(manager.loadFromMemory(bytes.data(), static_cast<int>(bytes.size()), kNewRate));
+    EXPECT_EQ(firstRenderReservations(1), 0u) << "swap";
+    ASSERT_TRUE(manager.setOutputSampleRate(kOldRate));
+    EXPECT_EQ(firstRenderReservations(2), 0u) << "re-rate";
+    wma::setLogCallback(nullptr);
+}
+
+TEST(AudioStateReserve, AC_064_5_AFailedChannelReserveIsALoadFailureFromData) {
+    expectFailedReserveKeepsThePreviousFont(Via::Data, 2, "data, canales");
+}
+TEST(AudioStateReserve, AC_064_5_AFailedChannelReserveIsALoadFailureFromPath) {
+    expectFailedReserveKeepsThePreviousFont(Via::Path, 2, "path, canales");
+}
+TEST(AudioStateReserve, AC_064_5_AFailedChannelReserveIsALoadFailureFromFd) {
+    WMA_WINDOWS_NOT_RUN("loadFromFd (fd + mmap de una sub-region) no existe en Windows: devuelve false por diseno");
+    expectFailedReserveKeepsThePreviousFont(Via::Fd, 2, "fd, canales");
+}
+
+// El activo ya es una copia (un re-rate previo), asi que `tsf_copy` no reserva su `refCount`: cada re-rate pide la
+// struct, las voces y los canales. Cualquiera que falle deja el activo como estaba.
+TEST(AudioStateReserve, AC_064_5_AnyFailedReserveOfAReRateKeepsTheActiveFont) {
+    wma::setLogCallback([](wma::LogLevel, const char*, const char*) {});
+    const long liveStart = tsf_ext_probe_live_allocations();
+    {
+        const std::vector<uint8_t> bytes = makeMinimalSoundFont(kSampleRateInFile);
+        SoundFontManager manager;
+        ASSERT_TRUE(manager.loadFromMemory(bytes.data(), static_cast<int>(bytes.size()), kNewRate));
+        ASSERT_TRUE(manager.setOutputSampleRate(kOldRate)) << "premisa: el activo pasa a ser una copia";
+        tsf* const before = manager.getActiveSF();
+        const int presets = manager.getPresetCount();
+        int rejected = 0;
+        bool completed = false;
+        for (size_t k = 1; k <= 16 && !completed; ++k) {
+            bool ok = false;
+            bool fired = false;
+            {
+                const ProbeDisarm disarm;
+                tsf_ext_probe_fail_at_reservation(k);
+                ok = manager.setOutputSampleRate(kNewRate);
+                fired = tsf_ext_probe_failure_fired() != 0;
+            }
+            if (!fired) {
+                EXPECT_TRUE(ok) << "sin fallo inyectado el re-rate pasa";
+                completed = true;
+                break;
+            }
+            EXPECT_FALSE(ok) << "re-rate con la reserva " << k << " fallida";
+            EXPECT_EQ(manager.getActiveSF(), before) << "reserva " << k;
+            EXPECT_EQ(manager.getSampleRate(), kOldRate) << "reserva " << k;
+            EXPECT_EQ(manager.getPresetCount(), presets) << "reserva " << k;
+            ++rejected;
+        }
+        ASSERT_TRUE(completed);
+        EXPECT_EQ(rejected, 3) << "struct, voces y canales: el re-rate reserva los canales antes de publicar";
+        manager.unload();
+    }
+    EXPECT_EQ(tsf_ext_probe_live_allocations(), liveStart) << "ningun re-rate fallido deja memoria de tsf perdida";
+    wma::setLogCallback(nullptr);
 }
 
 }  // namespace wma_test
