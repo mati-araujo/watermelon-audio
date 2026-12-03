@@ -51,6 +51,8 @@
  */
 
 #include "support/MinimalSoundFont.h"
+#include "support/SoundFontManagerTestAccess.h"
+#include "support/TsfFontBuilder.h"
 #include "tests/support/PathUtf8.h"
 #include "tests/support/WindowsNotRun.h"
 
@@ -864,6 +866,126 @@ TEST(AudioStateReserve, AC_064_5_AnyFailedReserveOfAReRateOfACopyKeepsTheActiveF
 
 TEST(AudioStateReserve, AC_064_5_AnyFailedReserveOfAFirstReRateKeepsTheActiveFont) {
     expectReRateSweep(/*activeIsACopy=*/false, 3);
+}
+
+// ===========================================================================
+// MINI-066 — el engine reconoce un font nuevo aunque reuse la direccion
+// ===========================================================================
+//
+// `SoundFontEngine::render` reconfigura los 16 canales (preset, volumen) cuando cambia el font. Si la identidad del
+// font es su `tsf*`, un `tsf` nuevo que cae en la direccion de uno ya liberado (dos publicaciones sin render en el
+// medio, o `unload` + renders en silencio + carga) pasa por el MISMO font: los canales quedan en el preset 0 de la
+// reserva (R-MOT-56) en vez del elegido. Se afirma por el preset de cada canal despues de un render: por pasos, nunca
+// por tiempo (REQ-002).
+
+namespace {
+
+constexpr int kChosenPreset = 1;  // != 0: el preset de la reserva de un font recien publicado
+constexpr int kIdentityBlock = 256;
+
+/** Dos presets sobre un mismo instrumento: asi el preset elegido existe de verdad. */
+std::vector<uint8_t> makeTwoPresetFont() {
+    namespace b = tsfb;
+    b::FontDef def;
+    def.presets.push_back({"A", 0, 0, {b::Zone{{b::instrument(0)}}}});
+    def.presets.push_back({"B", 1, 0, {b::Zone{{b::instrument(0)}}}});
+    def.instruments.push_back({"I", {b::Zone{{b::sampleId(0)}}}});
+    b::SampleDef sample;
+    sample.end = 64;
+    def.samples.push_back(sample);
+    return b::build(def, b::pcmRamp(64));
+}
+
+::testing::AssertionResult allChannelsIn(tsf* sf, int preset) {
+    if (!sf) return ::testing::AssertionFailure() << "no hay font activo";
+    for (int ch = 0; ch < SoundFontManager::kReservedChannels; ++ch) {
+        const int got = tsf_channel_get_preset_index(sf, ch);
+        if (got != preset) {
+            return ::testing::AssertionFailure() << "el canal " << ch << " esta en el preset " << got
+                                                 << ", no en el " << preset;
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+struct QuietLog {
+    QuietLog() { wma::setLogCallback([](wma::LogLevel, const char*, const char*) {}); }
+    ~QuietLog() { wma::setLogCallback(nullptr); }
+};
+
+/** Un manager con el font de dos presets y un engine enganchado a el con el preset elegido. */
+struct IdentityRig {
+    QuietLog quiet;
+    std::vector<uint8_t> bytes = makeTwoPresetFont();
+    SoundFontManager manager;
+    SoundFontEngine engine;
+    std::vector<float> stereo = std::vector<float>(kIdentityBlock * 2, 0.0f);
+
+    bool load(SoundFontManager& m) { return m.loadFromMemory(bytes.data(), static_cast<int>(bytes.size()), kNewRate); }
+    bool load() { return load(manager); }
+    void render() { engine.render(stereo.data(), kIdentityBlock); }
+
+    /** Carga, engancha, elige el preset y renderiza un bloque: los canales quedan configurados. */
+    ::testing::AssertionResult configure() {
+        if (!load()) return ::testing::AssertionFailure() << "la carga fallo";
+        if (tsf_get_presetcount(manager.getActiveSF()) != 2) {
+            return ::testing::AssertionFailure() << "premisa: el font trae dos presets";
+        }
+        engine.setSoundFontManager(&manager);
+        engine.prepare(kNewRate, kIdentityBlock);
+        engine.setPreset(kChosenPreset);
+        render();
+        return allChannelsIn(manager.getActiveSF(), kChosenPreset);
+    }
+};
+
+}  // namespace
+
+TEST(FontIdentity, AC_066_1_AFontPublishedAtTheSameTsfAddressIsReconfigured) {
+    IdentityRig r;
+    ASSERT_TRUE(r.configure()) << "premisa: el primer render configuro el preset elegido";
+    tsf* const before = r.manager.getActiveSF();
+
+    ASSERT_TRUE(SoundFontManagerTestAccess::republishSameTsf(r.manager));
+    tsf* const after = r.manager.getActiveSF();
+    ASSERT_EQ(after, before) << "premisa: el font nuevo esta en la misma direccion de tsf (el ABA, D3)";
+    ASSERT_TRUE(allChannelsIn(after, 0)) << "premisa: un font recien publicado trae sus canales en el preset 0";
+
+    r.render();
+    EXPECT_TRUE(allChannelsIn(after, kChosenPreset)) << "el primer render despues del swap configura el preset elegido";
+}
+
+// Guardas de contrato (D5): los caminos reales. Pueden estar verdes sin el arreglo, porque que el `tsf` nuevo caiga en
+// una direccion liberada depende del allocator; el rojo-antes lo da AC-066.1.
+TEST(FontIdentity, AC_066_2_ALoadAndAReRateWithoutARenderInBetweenEndInTheChosenPreset) {
+    IdentityRig r;
+    ASSERT_TRUE(r.configure());
+    ASSERT_TRUE(r.load()) << "segunda carga, sin render: libera la primera";
+    ASSERT_TRUE(r.manager.setOutputSampleRate(kOldRate)) << "re-rate, sin render: reserva despues de la liberacion";
+    r.render();
+    EXPECT_TRUE(allChannelsIn(r.manager.getActiveSF(), kChosenPreset));
+}
+
+TEST(FontIdentity, AC_066_2_UnloadSilentBlocksAndALoadEndInTheChosenPreset) {
+    IdentityRig r;
+    ASSERT_TRUE(r.configure());
+    r.manager.unload();
+    r.render();  // sin font: silencio
+    ASSERT_TRUE(r.load());
+    r.render();
+    EXPECT_TRUE(allChannelsIn(r.manager.getActiveSF(), kChosenPreset));
+}
+
+// D7: la identidad es (manager, generacion). Sin el reset en `setSoundFontManager`, dos managers con la misma
+// generacion pasarian por el mismo font.
+TEST(FontIdentity, AC_066_4_AnEngineMovedToAnotherManagerReconfigures) {
+    IdentityRig r;
+    ASSERT_TRUE(r.configure());
+    SoundFontManager other;
+    ASSERT_TRUE(r.load(other));
+    r.engine.setSoundFontManager(&other);
+    r.render();
+    EXPECT_TRUE(allChannelsIn(other.getActiveSF(), kChosenPreset));
 }
 
 }  // namespace wma_test
