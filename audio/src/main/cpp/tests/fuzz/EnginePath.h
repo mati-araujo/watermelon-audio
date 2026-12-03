@@ -41,7 +41,7 @@ struct EnginePathStats {
 namespace detail {
 
 constexpr int kSampleRate = 44100;
-constexpr int kMaxVoices = 64;  // como SoundFontManager::configurAndSwap
+constexpr int kMaxVoices = 64;  // = SoundFontManager::kReservedVoices (MINI-064); el fuzzer no incluye el manager
 constexpr int kBlock = 256;
 constexpr int kMaxNoteOns = 128;
 constexpr float kPastTheEnd = 1e9f;  // add_start_offset lo acota a `end - 1`
