@@ -67,6 +67,15 @@ public:
         int program = -1;  // GM program number (0-127)
     };
 
+    /**
+     * MINI-064 (D6): lo que todo `tsf` que este manager publica trae YA reservado, en el hilo de control. Con las dos
+     * cosas reservadas, el render no reserva memoria de tsf, tampoco en el primer bloque despues de un swap:
+     * `tsf_note_on` no crece las voces (`maxVoiceNum` != 0) y `tsf_channel_*` sobre un canal < `kReservedChannels`
+     * no pasa por el malloc/realloc de `tsf_channel_init`. `SoundFontEngine` ata sus `MAX_TOUCHES` a la segunda.
+     */
+    static constexpr int kReservedVoices = 64;
+    static constexpr int kReservedChannels = 16;
+
     SoundFontManager() = default;
 
     /**
@@ -367,8 +376,8 @@ public:
             return false;
         }
         tsf_set_output(reRated, TSF_STEREO_INTERLEAVED, sampleRate, 0.0f);
-        if (!tsf_set_max_voices(reRated, 64)) {
-            SFM_LOGE("[SF8] setOutputSampleRate: tsf_set_max_voices fallo");
+        if (!reserveAudioState(reRated)) {
+            SFM_LOGE("[SF8] setOutputSampleRate: no se pudieron reservar voces o canales");
             tsf_close(reRated);
             return false;
         }
@@ -483,10 +492,28 @@ private:
         return font;
     }
 
+    /**
+     * MINI-064 (D6): reserva las voces y DESPUES los canales (el orden es contrato: los tests numeran las reservas de
+     * tsf de la carga en ese orden). Los canales salen en una sola reserva: `tsf_channel_init` inicializa todos hasta el
+     * pedido. El preset 0 no importa: `SoundFontEngine` reconfigura los canales en el primer render, ahora sin reservar.
+     * Hilo de control, antes de publicar.
+     */
+    static bool reserveAudioState(tsf* sf) {
+        if (!tsf_set_max_voices(sf, kReservedVoices)) return false;
+        return tsf_channel_set_presetindex(sf, kReservedChannels - 1, 0) != 0;
+    }
+
     bool configurAndSwap(ActiveFont* font, int32_t sampleRate, size_t fileSize) {
         tsf* newSF = font->sf;
         tsf_set_output(newSF, TSF_STEREO_INTERLEAVED, sampleRate, 0.0f);
-        tsf_set_max_voices(newSF, 64);
+        // MINI-064 (D1): un font sin sus voces y sus canales no se publica. Se libera aca, antes de tocar el cache, la
+        // tasa o el activo: el font anterior sigue sonando, como en cualquier otro fallo de carga (R-API-71).
+        if (!reserveAudioState(newSF)) {
+            SFM_LOGE("[SF8] Load: no se pudieron reservar voces o canales; el font anterior sigue");
+            delete font;
+            tsf_close(newSF);
+            return false;
+        }
 
         int presetCount = tsf_get_presetcount(newSF);
         SFM_LOGI("[SF8] Loaded SF2 (%zu bytes, %d presets, sr=%d)",

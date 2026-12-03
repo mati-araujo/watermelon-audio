@@ -685,7 +685,6 @@ namespace {
 constexpr int kReserveKey = 60;
 constexpr int kOldRate = 44100;
 constexpr int kNewRate = 48000;
-constexpr int kVoicesReservedByTheManager = 64;  // el 64 de configurAndSwap
 
 enum class Via { Data, Path, Fd };
 
@@ -750,8 +749,8 @@ void expectNoteOnsDoNotReserve(Via via) {
     ASSERT_TRUE(loadVia(manager, via, bytes, file, kNewRate));
     tsf* sf = manager.getActiveSF();
     tsf_ext_probe_fail_at_reservation(0);
-    for (int i = 0; i < kVoicesReservedByTheManager + 16; ++i) tsf_note_on(sf, 0, 20 + i, 0.8f);
-    EXPECT_EQ(tsf_active_voice_count(sf), kVoicesReservedByTheManager) << "premisa: el pool se lleno";
+    for (int i = 0; i < SoundFontManager::kReservedVoices + 16; ++i) tsf_note_on(sf, 0, 20 + i, 0.8f);
+    EXPECT_EQ(tsf_active_voice_count(sf), SoundFontManager::kReservedVoices) << "premisa: el pool se lleno";
     EXPECT_EQ(tsf_ext_probe_reservations(), 0u) << "un note-on sobre un font publicado no reserva voces";
     wma::setLogCallback(nullptr);
 }

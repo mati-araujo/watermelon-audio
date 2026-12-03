@@ -30,6 +30,9 @@ class SoundFontEngine : public SynthEngine {
 public:
     static constexpr int PARAM_EXPRESSION = 0;
     static constexpr int MAX_TOUCHES = 16; // 0-3 touch, 4-9 reserved, 10-15 chord
+    // MINI-064 (D6): el render configura MAX_TOUCHES canales; el manager los publica reservados.
+    static_assert(MAX_TOUCHES <= SoundFontManager::kReservedChannels,
+                  "un canal sin reservar haria que tsf_channel_init reserve en el thread de audio");
 
     // Event queue capacity — power of 2 for fast modulo
     static constexpr int EVENT_QUEUE_CAPACITY = 64;
