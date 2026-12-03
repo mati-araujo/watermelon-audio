@@ -175,3 +175,78 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_ACTOR: ${{ github.actor }}
+
+      # Registro del deploy en el receptor de ops (POST /deploy, contrato en
+      # mati-araujo/ops docs/spec-deploys.md). ULTIMO paso y nunca bloquea: corre
+      # siempre, no puede hacer fallar el job y sale 0 ante cualquier problema.
+      #
+      # Misma semantica que el backfill de ops (scripts/backfill-deploys.mjs, que
+      # lee los runs de ESTE workflow), para que un deploy no quede en dos filas:
+      # sha = head_sha del run, rama = head_branch (en un run sobre un tag es el
+      # nombre del tag: github.ref_name), cuando = run_started_at del run,
+      # resultado = success|failure. Un job cancelado no se registra. repo,
+      # destino y entorno tienen que coincidir con INVENTARIO del backfill.
+      #
+      # Secretos del repo OPS_DEPLOY_URL y OPS_DEPLOY_SECRETO: si falta alguno,
+      # un aviso y nada mas. El secreto viaja por stdin de curl, nunca por argv.
+      - name: Registrar el deploy en ops
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPS_DEPLOY_URL: ${{ secrets.OPS_DEPLOY_URL }}
+          OPS_DEPLOY_SECRETO: ${{ secrets.OPS_DEPLOY_SECRETO }}
+          ESTADO_JOB: ${{ job.status }}
+          DEPLOY_SHA: ${{ github.sha }}
+          DEPLOY_RAMA: ${{ github.ref_name }}
+        shell: bash --noprofile --norc {0}
+        run: |
+          { set +x; } 2>/dev/null
+          set -u
+          aviso() { echo "::warning::registrar deploy: $*"; exit 0; }
+
+          case "$ESTADO_JOB" in
+            success | failure) ;;
+            *) echo "job $ESTADO_JOB: no se registra"; exit 0 ;;
+          esac
+          [ -n "$OPS_DEPLOY_URL" ] || aviso "falta el secreto OPS_DEPLOY_URL, no se registra"
+          # CR/LF finales se recortan (un pegado en la UI), igual que registrar-deploy.sh.
+          while [[ $OPS_DEPLOY_SECRETO == *$'\n' || $OPS_DEPLOY_SECRETO == *$'\r' ]]; do
+            OPS_DEPLOY_SECRETO=${OPS_DEPLOY_SECRETO%?}
+          done
+          [ -n "$OPS_DEPLOY_SECRETO" ] || aviso "falta el secreto OPS_DEPLOY_SECRETO, no se registra"
+          # Igual a RE_URL de ops (registrar-deploy.sh y backfill-deploys.mjs).
+          RE_URL='^https://[A-Za-z0-9._~:/%@+-]+$'
+          [[ $OPS_DEPLOY_URL =~ $RE_URL ]] || aviso "OPS_DEPLOY_URL invalida (https, sin query), no se registra"
+          # Va entre comillas en la config de curl: estos caracteres la romperian.
+          case "$OPS_DEPLOY_SECRETO" in
+            *'"'* | *\\* |*$'\n'* | *$'\r'*) aviso "OPS_DEPLOY_SECRETO tiene caracteres invalidos, no se registra" ;;
+          esac
+          command -v jq >/dev/null 2>&1 || aviso "no hay jq en el runner, no se registra"
+
+          cuando="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at 2>/dev/null)" \
+            || aviso "no se pudo leer run_started_at del run, no se registra"
+          [ -n "$cuando" ] || aviso "run_started_at vacio, no se registra"
+
+          cuerpo="$(jq -cn \
+            --arg sha "$DEPLOY_SHA" --arg rama "$DEPLOY_RAMA" \
+            --arg cuando "$cuando" --arg resultado "$ESTADO_JOB" \
+            '{repo: "watermelon-audio", destino: "watermelon-audio", sha: $sha, rama: $rama,
+              entorno: "produccion", cuando: $cuando, resultado: $resultado, origen: "ci"}')" \
+            || aviso "no se pudo armar el JSON, no se registra"
+
+          # Un reintento con red caida, timeout o 5xx; ninguno con 4xx.
+          for _ in 1 2; do
+            rc=0
+            codigo="$(printf 'header = "X-Incidentes-Secreto: %s"\nurl = "%s"\n' "$OPS_DEPLOY_SECRETO" "$OPS_DEPLOY_URL" \
+              | curl -q --config - -sS --proto '=https' -o /dev/null -w '%{http_code}' --max-time 10 \
+                  -H 'Content-Type: application/json' --data-binary "$cuerpo" 2>/dev/null)" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              case "$codigo" in
+                2??) echo "deploy registrado (http $codigo)"; exit 0 ;;
+                4??) aviso "el receptor rechazo el registro (http $codigo), no se reintenta" ;;
+              esac
+            fi
+          done
+          aviso "no se pudo registrar el deploy (red o servidor), sin mas reintentos"
