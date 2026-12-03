@@ -7,7 +7,7 @@
  * `tsf_region` tocados, `tsf_ext_probe_note_on_voices` = voces recorridas), nunca por tiempo (REQ-002). Los fonts
  * se generan con `TsfFontBuilder`: justo debajo y justo encima de cada cota, sin binarios hostiles versionados.
  *
- * N = TSF_MAX_REGIONS_PER_PRESET (16 384) y M = TSF_MAX_REGIONS_PER_NOTE_ON (16): se escriben aca como literales de
+ * N = TSF_MAX_REGIONS_PER_PRESET (4 096) y M = TSF_MAX_REGIONS_PER_NOTE_ON (16): se escriben aca como literales de
  * la spec; si cambian (D2 manda bajar N a 4 096 si el g42 lo pide) se cambian en UN lugar de este archivo.
  */
 
@@ -29,7 +29,7 @@ namespace {
 using namespace wma_test::tsfb;
 namespace sf2 = wma_test::sf2;
 
-constexpr int kMaxRegionsPerPreset = 16384;  // N
+constexpr int kMaxRegionsPerPreset = 4096;  // N
 constexpr int kMaxRegionsPerNoteOn = 16;     // M
 constexpr int kVoices = 64;
 constexpr int kKey = 60;
@@ -64,7 +64,7 @@ struct Loaded {
     ~Loaded() { tsf_close(sf); }
 };
 
-// AC-063.1 — Rojo antes: se tocan 16 384.
+// AC-063.1 — Rojo antes: se tocan N.
 TEST(TsfNoteOnBudget, AC_063_1_ANoteOnTouchesAtMostSixteenMatchingRegionsAndStartsSixteenVoices) {
     Loaded l(presetOf(allOnKey(kMaxRegionsPerPreset)));
     ASSERT_NE(l.sf, nullptr);
@@ -75,7 +75,7 @@ TEST(TsfNoteOnBudget, AC_063_1_ANoteOnTouchesAtMostSixteenMatchingRegionsAndStar
     EXPECT_EQ(tsf_active_voice_count(l.sf), kMaxRegionsPerNoteOn);
 }
 
-// AC-063.2 — Rojo antes: 16 384 x 2 x 64 recorridos.
+// AC-063.2 — Rojo antes: N x 2 x 64 recorridos.
 TEST(TsfNoteOnBudget, AC_063_2_WithEveryVoiceBusyTheVoiceWalkIsSixteenTimesTwoTimesSixtyFour) {
     Loaded l(presetOf(allOnKey(kMaxRegionsPerPreset)));
     ASSERT_NE(l.sf, nullptr);
@@ -88,7 +88,7 @@ TEST(TsfNoteOnBudget, AC_063_2_WithEveryVoiceBusyTheVoiceWalkIsSixteenTimesTwoTi
     EXPECT_EQ(tsf_active_voice_count(l.sf), kVoices) << "no se arranca ninguna voz mas";
 }
 
-// AC-063.3 — Rojo antes: se tocan 16 384 (el recorrido pasa por el tsf_region de cada una).
+// AC-063.3 — Rojo antes: se tocan N (el recorrido pasa por el tsf_region de cada una).
 TEST(TsfNoteOnBudget, AC_063_3_OnlyTheMatchingRegionsAreTouched) {
     std::vector<std::pair<int, int>> ranges(kMaxRegionsPerPreset - kMaxRegionsPerNoteOn, {0, kKey - 1});
     ranges.insert(ranges.end(), kMaxRegionsPerNoteOn, {kKey, kKey});
@@ -100,7 +100,7 @@ TEST(TsfNoteOnBudget, AC_063_3_OnlyTheMatchingRegionsAreTouched) {
     EXPECT_EQ(tsf_active_voice_count(l.sf), kMaxRegionsPerNoteOn);
 }
 
-// AC-063.4 — Rojo antes: con 16 385 carga.
+// AC-063.4 — Rojo antes: con N + 1 carga.
 TEST(TsfNoteOnBudget, AC_063_4_APresetWithMoreRegionsThanTheKeyboardHasCellsIsRejectedAndThePreviousFontStays) {
     for (const int regions : {kMaxRegionsPerPreset, kMaxRegionsPerPreset + 1}) {
         SoundFontManager manager;

@@ -187,8 +187,8 @@ TSFDEF void tsf_note_off_all(tsf* f);
 TSFDEF int tsf_active_voice_count(tsf* f);
 
 // watermelon-audio (MINI-063, D1/D2): lo que un note-on puede hacer sin importar el font. Sin #ifndef: no se tocan desde afuera
-// (SoundFontNoteOn.h ata `kMaxVoicesPerNoteOn` a la segunda con un static_assert). 16 384 = 128 teclas x 128 velocities.
-#define TSF_MAX_REGIONS_PER_PRESET 16384
+// (SoundFontNoteOn.h ata `kMaxVoicesPerNoteOn` a la segunda con un static_assert). 4 096 por la regla de D2: en el g42 16 384 daba 926 us.
+#define TSF_MAX_REGIONS_PER_PRESET 4096
 #define TSF_MAX_REGIONS_PER_NOTE_ON 16
 
 // Render output samples into a buffer
