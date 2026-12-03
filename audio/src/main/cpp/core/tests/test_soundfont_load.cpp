@@ -821,7 +821,9 @@ void expectReRateSweep(bool activeIsACopy, int expectedRejections) {
         const std::vector<uint8_t> bytes = makeMinimalSoundFont(kSampleRateInFile);
         SoundFontManager manager;
         ASSERT_TRUE(manager.loadFromMemory(bytes.data(), static_cast<int>(bytes.size()), kNewRate));
-        if (activeIsACopy) ASSERT_TRUE(manager.setOutputSampleRate(kOldRate)) << "premisa: el activo pasa a ser una copia";
+        if (activeIsACopy) {
+            ASSERT_TRUE(manager.setOutputSampleRate(kOldRate)) << "premisa: el activo pasa a ser una copia";
+        }
         const int32_t rateBefore = manager.getSampleRate();
         const int32_t target = rateBefore == kNewRate ? kOldRate : kNewRate;
         tsf* const before = manager.getActiveSF();
