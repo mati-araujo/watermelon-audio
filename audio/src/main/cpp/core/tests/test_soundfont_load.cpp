@@ -1001,6 +1001,8 @@ TEST(FontIdentity, AC_066_4_AnEngineMovedToAnotherManagerReconfigures) {
     ASSERT_TRUE(r.configure());
     SoundFontManager other;
     ASSERT_TRUE(r.load(other));
+    ASSERT_EQ(SoundFontManagerTestAccess::activeGeneration(other), SoundFontManagerTestAccess::activeGeneration(r.manager))
+        << "premisa: los dos fonts tienen la misma generacion, asi la comparacion sola no distingue los managers";
     r.engine.setSoundFontManager(&other);
     r.render();
     EXPECT_TRUE(allChannelsIn(other.getActiveSF(), kChosenPreset));

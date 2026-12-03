@@ -57,7 +57,9 @@ struct ActiveFont {
  *   - cleanupPending(): JNI thread after audio is paused
  */
 class SoundFontManager {
-    friend struct SoundFontManagerTestAccess;  // el test de parseFont (privado), sin API publica nueva
+    // Sin API publica nueva: el test de parseFont (privado) y, en MINI-066, la lectura de la generacion (D8) y el ABA
+    // simulado (D3), que publica por publishAndRetire. Vive en core/tests/support/SoundFontManagerTestAccess.h.
+    friend struct SoundFontManagerTestAccess;
 
 public:
     /**
