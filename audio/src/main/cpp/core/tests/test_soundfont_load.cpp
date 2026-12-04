@@ -760,22 +760,27 @@ void expectNoteOnsDoNotReserve(Via via) {
 
 }  // namespace
 
+// AC-064.1
 TEST(AudioStateReserve, AC_064_1_AFailedVoiceReserveIsALoadFailureFromData) {
     expectFailedReserveKeepsThePreviousFont(Via::Data, 1, "data, voces");
 }
+// AC-064.1
 TEST(AudioStateReserve, AC_064_1_AFailedVoiceReserveIsALoadFailureFromPath) {
     expectFailedReserveKeepsThePreviousFont(Via::Path, 1, "path, voces");
 }
+// AC-064.1
 TEST(AudioStateReserve, AC_064_1_AFailedVoiceReserveIsALoadFailureFromFd) {
     WMA_WINDOWS_NOT_RUN("loadFromFd (fd + mmap de una sub-region) no existe en Windows: devuelve false por diseno");
     expectFailedReserveKeepsThePreviousFont(Via::Fd, 1, "fd, voces");
 }
 
+// AC-064.2
 TEST(AudioStateReserve, AC_064_2_NoteOnsOnAPublishedFontNeverReserve) {
     expectNoteOnsDoNotReserve(Via::Data);
     expectNoteOnsDoNotReserve(Via::Path);
 }
 
+// AC-064.4
 TEST(AudioStateReserve, AC_064_4_TheFirstRenderAfterLoadSwapAndReRateReservesNothing) {
     wma::setLogCallback([](wma::LogLevel, const char*, const char*) {});
     const std::vector<uint8_t> bytes = makeMinimalSoundFont(kSampleRateInFile, /*looping=*/true);  // la voz sigue viva al final del bloque
@@ -802,12 +807,15 @@ TEST(AudioStateReserve, AC_064_4_TheFirstRenderAfterLoadSwapAndReRateReservesNot
     wma::setLogCallback(nullptr);
 }
 
+// AC-064.5
 TEST(AudioStateReserve, AC_064_5_AFailedChannelReserveIsALoadFailureFromData) {
     expectFailedReserveKeepsThePreviousFont(Via::Data, 2, "data, canales");
 }
+// AC-064.5
 TEST(AudioStateReserve, AC_064_5_AFailedChannelReserveIsALoadFailureFromPath) {
     expectFailedReserveKeepsThePreviousFont(Via::Path, 2, "path, canales");
 }
+// AC-064.5
 TEST(AudioStateReserve, AC_064_5_AFailedChannelReserveIsALoadFailureFromFd) {
     WMA_WINDOWS_NOT_RUN("loadFromFd (fd + mmap de una sub-region) no existe en Windows: devuelve false por diseno");
     expectFailedReserveKeepsThePreviousFont(Via::Fd, 2, "fd, canales");
@@ -861,10 +869,12 @@ void expectReRateSweep(bool activeIsACopy, int expectedRejections) {
     wma::setLogCallback(nullptr);
 }
 
+// AC-064.5
 TEST(AudioStateReserve, AC_064_5_AnyFailedReserveOfAReRateOfACopyKeepsTheActiveFont) {
     expectReRateSweep(/*activeIsACopy=*/true, 3);
 }
 
+// AC-064.5
 TEST(AudioStateReserve, AC_064_5_AnyFailedReserveOfAFirstReRateKeepsTheActiveFont) {
     expectReRateSweep(/*activeIsACopy=*/false, 3);
 }
@@ -942,6 +952,7 @@ struct IdentityRig {
 
 }  // namespace
 
+// AC-066.1
 TEST(FontIdentity, AC_066_1_AFontPublishedAtTheSameTsfAddressIsReconfigured) {
     IdentityRig r;
     ASSERT_TRUE(r.configure()) << "premisa: el primer render configuro el preset elegido";
@@ -960,6 +971,7 @@ TEST(FontIdentity, AC_066_1_AFontPublishedAtTheSameTsfAddressIsReconfigured) {
 
 // Guardas de contrato (D5): los caminos reales. Pueden estar verdes sin el arreglo, porque que el `tsf` nuevo caiga en
 // una direccion liberada depende del allocator; el rojo-antes lo da AC-066.1.
+// AC-066.2
 TEST(FontIdentity, AC_066_2_ALoadAndAReRateWithoutARenderInBetweenEndInTheChosenPreset) {
     IdentityRig r;
     ASSERT_TRUE(r.configure());
@@ -969,6 +981,7 @@ TEST(FontIdentity, AC_066_2_ALoadAndAReRateWithoutARenderInBetweenEndInTheChosen
     EXPECT_TRUE(allChannelsIn(r.manager.getActiveSF(), kChosenPreset));
 }
 
+// AC-066.2
 TEST(FontIdentity, AC_066_2_UnloadSilentBlocksAndALoadEndInTheChosenPreset) {
     IdentityRig r;
     ASSERT_TRUE(r.configure());
@@ -979,6 +992,7 @@ TEST(FontIdentity, AC_066_2_UnloadSilentBlocksAndALoadEndInTheChosenPreset) {
     EXPECT_TRUE(allChannelsIn(r.manager.getActiveSF(), kChosenPreset));
 }
 
+// AC-066.3
 TEST(FontIdentity, AC_066_3_EveryPublicationGetsANewNonZeroGenerationAndASameRatePrepareKeepsIt) {
     IdentityRig r;
     EXPECT_EQ(SoundFontManagerTestAccess::activeGeneration(r.manager), 0u) << "sin font no hay generacion";
@@ -996,6 +1010,7 @@ TEST(FontIdentity, AC_066_3_EveryPublicationGetsANewNonZeroGenerationAndASameRat
 
 // D7: la identidad es (manager, generacion). Sin el reset en `setSoundFontManager`, dos managers con la misma
 // generacion pasarian por el mismo font.
+// AC-066.4
 TEST(FontIdentity, AC_066_4_AnEngineMovedToAnotherManagerReconfigures) {
     IdentityRig r;
     ASSERT_TRUE(r.configure());
