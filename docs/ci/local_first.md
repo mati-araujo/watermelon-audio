@@ -604,8 +604,9 @@ corriendo el gate con una mutación en el medio, que es como se verificó a mano
 ## Apéndice — el gate local, cronometrado
 
 Medido el 2026-07-29 en el M2 Pro, **pasada incremental** (árbol ya construido, que es el caso
-real al preparar un PR). Los dos runs de sanitizer siempre reconstruyen desde cero porque
-`run-cpp-tests.sh` hace `rm -rf` de `build-san`.
+real al preparar un PR). Los dos runs de sanitizer reconstruían desde cero porque
+`run-cpp-tests.sh` hacía `rm -rf` de `build-san`; desde MINI-056 cada configuración tiene su
+`build-san/<config>` y es incremental (ver la nota al pie).
 
 | comando | local | job de CI equivalente | CI (mediana) |
 |---|---:|---|---:|
@@ -656,8 +657,13 @@ después: local 379 s (6,3 min, antes de pushear)  +  CI = los 3 de ubuntu en pa
 
 **Condiciones de la medición:** Apple M2 Pro (10 núcleos: 6P + 4E), 16 GB, Xcode 26.6,
 simulador iPhone 17 / iOS 26.4 ya booteado, árbol ya construido (pasada incremental, que es el
-caso real al preparar un PR). Los dos runs de sanitizer son la excepción: `run-cpp-tests.sh`
-hace `rm -rf` de `build-san`, así que **siempre** reconstruyen desde cero.
+caso real al preparar un PR). Los dos runs de sanitizer eran la excepción: `run-cpp-tests.sh`
+hacía `rm -rf` de `build-san`, así que reconstruían desde cero. **Desde MINI-056 ya no**:
+`build-san/address-undefined` y `build-san/thread` se reusan y CMake recompila sólo lo cambiado
+(`CLEAN=1` fuerza el desde-cero). Que el build reusado siga instrumentado y detectando lo prueba
+`scripts/test-sanitizer-builds.sh` (pesado, a mano) con un canario que siembra una carrera y un
+desborde de heap. Los tiempos por paso de cada gate quedan en `$GATE_TIMINGS_FILE` si se la define
+(cabecera de `gate.sh`).
 
 > Las filas de ASan+UBSan y TSan son anteriores a MINI-057: se midieron a `-O0`. ASan+UBSan va a
 > `-O1` en Linux (GCC); en macOS toda la suite, sanitizers incluidos, va a `-O0` (D23), así que las corridas locales de macOS de esta tabla son `-O0`. TSan sigue a `-O0` (D6), y Windows (D29) también (§7.14).

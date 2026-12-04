@@ -1,23 +1,23 @@
 {
   "_comment": "Prueba de que el gate local corrio sobre ESTE contenido. La escribe scripts/gate.sh y nadie mas; el CI la verifica con scripts/verify-attestation.sh. Editarla a mano fabrica una prueba falsa.",
   "schema": 1,
-  "digest": "54aedfb758485f567f28a4771ba8b8c3e5f5318499ad3c8fbb2ad97641829e20",
+  "digest": "17c00fc6832af59161164f9bb18f715f5b8ea41027ea42e5f5a3722ae9daaef5",
   "gates": {
     "cpp-tests-macos": {
       "status": "pass",
-      "seconds": 202
+      "seconds": 335
     },
     "ios": {
       "status": "pass",
-      "seconds": 144
+      "seconds": 304
     },
     "build": {
       "status": "pass",
-      "seconds": 372
+      "seconds": 425
     },
     "windows-cross": {
       "status": "pass",
-      "seconds": 137
+      "seconds": 300
     }
   },
   "versions": {
@@ -30,7 +30,7 @@
     "launcher_jvm": "17.0.19",
     "mingw_w64_gcc": "16.2.0"
   },
-  "total_seconds": 1462,
-  "created_utc": "2026-12-03T23:50:46Z",
-  "head": "1d175ff025b66e6ca48b8e9654d29cf9d4eff175"
+  "total_seconds": 2150,
+  "created_utc": "2026-12-04T20:36:11Z",
+  "head": "d42b6bf3b9c866b93bbb56abcb67c55a1e056844"
 }

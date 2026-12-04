@@ -11,6 +11,14 @@
 #   bash scripts/gate.sh --with-sanitizers   # + ASan/UBSan local (opt-in)
 #   bash scripts/gate.sh --no-amend          # escribe la atestacion, no commitea
 #
+# GATE_TIMINGS_FILE=<archivo>: si esta definida, cada paso AGREGA una linea
+#   fecha<TAB>sha<TAB>gate:paso<TAB>segundos<TAB>rc
+# La fecha (ISO 8601) es la del arranque del gate, asi que agrupa una corrida; el
+# sha es el HEAD al arrancar, con `+sucio` si el arbol no estaba limpio. Se
+# escribe paso a paso: un gate que muere a la mitad deja lo que alcanzo a medir.
+# El archivo es de quien corre el gate; el repo no lo lee (MINI-056 D3).
+# GATE_TIMINGS_DATE / GATE_TIMINGS_SHA, opcionales, fijan esas dos columnas.
+#
 # LO QUE NO CORRE, y por que: los tres jobs de ubuntu (`cpp-tests`,
 # `cpp-tests-asan`, `cpp-tests-tsan`) NUNCA se atestan y siempre corren en el
 # CI. Suman 695 s de runner, corren en paralelo y jamas estan en el camino
@@ -87,6 +95,18 @@ FAILED_STEP=""
 
 # Un archivo por gate con "label<TAB>segundos<TAB>rc".
 RESULTS="$(mktemp "${TMPDIR:-/tmp}/wma-gate-results.XXXXXX")"
+
+# La historia por paso (GATE_TIMINGS_FILE, ver la cabecera). Fecha y sha se fijan
+# UNA vez, al arrancar: el amend de la atestacion cambia HEAD al final.
+# Quien envuelve el gate y agrega lineas propias (un TSan aparte) puede fijarlas con
+# GATE_TIMINGS_DATE y GATE_TIMINGS_SHA para que su corrida agrupe con la de aca.
+TIMINGS_DATE="${GATE_TIMINGS_DATE:-$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})([0-9]{2})$/\1:\2/')}"
+if [ -n "${GATE_TIMINGS_SHA:-}" ]; then
+    TIMINGS_SHA="$GATE_TIMINGS_SHA"
+else
+    TIMINGS_SHA="$(git rev-parse --short=12 HEAD 2>/dev/null || echo desconocido)"
+    [ -n "$(git status --porcelain --untracked-files=normal 2>/dev/null)" ] && TIMINGS_SHA="$TIMINGS_SHA+sucio"
+fi
 
 cleanup() {
     [ -n "$HEARTBEAT_PID" ] && kill "$HEARTBEAT_PID" 2>/dev/null
@@ -172,6 +192,10 @@ step() {
     fi
     t1="$(date +%s)"
     printf '%s\t%s\t%s\n' "$gate:$label" "$(( t1 - t0 ))" "$rc" >> "$RESULTS"
+    if [ -n "${GATE_TIMINGS_FILE:-}" ]; then
+        printf '%s\t%s\t%s\t%s\t%s\n' "$TIMINGS_DATE" "$TIMINGS_SHA" "$gate:$label" "$(( t1 - t0 ))" "$rc" \
+            >> "$GATE_TIMINGS_FILE" || printf '     (no se pudo escribir GATE_TIMINGS_FILE=%s)\n' "$GATE_TIMINGS_FILE" >&2
+    fi
     if [ "$rc" -eq 0 ]; then
         printf 'ok  %ss\n' "$(( t1 - t0 ))"
     else
@@ -303,6 +327,9 @@ gate_guardrails() {
     # registro (nm) vive en windows-cross; los resultados, en run-cpp-tests.ps1.
     step guardrails not-run-self  python3 scripts/check-windows-not-run.py --self-test || return 1
     step guardrails not-run       python3 scripts/check-windows-not-run.py || return 1
+    # MINI-056 D1: el clasificador con el que el gate local decide si paga sanitizers. Un
+    # "no toca" equivocado los saltea en silencio, asi que su test va en cada gate.
+    step guardrails touches-native bash scripts/test-touches-native.sh || return 1
     step guardrails no-ui         bash scripts/check-no-ui-in-library.sh || return 1
     # WD-1.1 — el --self-test va PRIMERO y no es ceremonia: si el parser se
     # rompe, el lint queda en verde permanente, que es el peor estado posible
@@ -661,7 +688,8 @@ doc = {
         # Los tres gates que el CI puede saltear, mas `windows-cross` (REQ-061), que el CI
         # todavia no consulta: figura para que el dia que lo haga la prueba ya exista. Los
         # guardrails y los sanitizers NO figuran: los primeros los reproduce el job
-        # `cpp-tests` de ubuntu y los segundos jamas se atestan.
+        # `cpp-tests` de ubuntu (salvo touches-native, que solo sirve al gate local: MINI-056)
+        # y los segundos jamas se atestan.
         name: {"status": "pass", "seconds": durations.get(name, 0)}
         for name in ("cpp-tests-macos", "ios", "build", "windows-cross")
     },

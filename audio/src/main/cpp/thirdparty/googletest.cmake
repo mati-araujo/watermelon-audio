@@ -32,6 +32,11 @@ include(FetchContent)
 FetchContent_Declare(googletest
     GIT_REPOSITORY https://github.com/google/googletest.git
     GIT_TAG 063de7e9578f82b369302001269680b4b1553359  # v1.18.0
+    # El FUENTE se comparte en FETCHCONTENT_BASE_DIR (.deps), el BUILD no (MINI-056): cada build de
+    # la suite (build/, build-san/address-undefined, build-san/thread) compila gtest con SUS flags.
+    # Con el build compartido en .deps, alternar configuraciones recompilaba gtest-all y gmock-all y
+    # relinkeaba todo ejecutable con gtest en cada corrida, y "incremental" dejaba de serlo.
+    BINARY_DIR ${CMAKE_BINARY_DIR}/_deps/googletest-build
 )
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)

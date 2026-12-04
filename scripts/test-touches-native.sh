@@ -127,6 +127,22 @@ nuevo_repo
 git mv audio/src/main/cpp/dsp/a.cpp docs/a.cpp.txt && git commit -qm mv
 caso_toca "AC-056.2 rename que saca un .cpp del árbol nativo" "audio/src/main/cpp/dsp/a.cpp"
 
+# Entradas de la suite fuera de audio/src/main/cpp (revision de MINI-056).
+nuevo_repo
+echo x >scripts/gen-fuzz-seeds.py && git add -A && git commit -qm seeds
+caso_toca "AC-056.2 scripts/gen-fuzz-seeds.py (DEPENDS del corpus de core_tests)" "scripts/gen-fuzz-seeds.py"
+
+# Desde un subdirectorio: ls-files --others es relativo al cwd; el veredicto no puede cambiar.
+nuevo_repo
+echo nuevo >"audio/src/main/cpp/dsp/nuevo b.cpp"
+mkdir -p docs/sub && cd docs/sub || exit 1
+clasificar
+if [ "$RC" -eq 0 ] && grep -qF 'audio/src/main/cpp/dsp/nuevo b.cpp' <<<"$OUT"; then
+    ok "AC-056.2 .cpp nuevo (con espacio) visto aunque se corra desde un subdirectorio"
+else
+    ko "AC-056.2 desde un subdirectorio (rc=$RC)" "$OUT"
+fi
+
 # Si no se puede calcular el merge-base, el veredicto NO puede ser "no toca":
 # rc 2, y quien lo llama corre los sanitizers.
 nuevo_repo

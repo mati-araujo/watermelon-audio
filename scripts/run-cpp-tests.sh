@@ -12,6 +12,14 @@
 #   CLEAN=1 scripts/run-cpp-tests.sh         # wipe build dir first (keeps .deps cache)
 #   SANITIZE=address,undefined scripts/run-cpp-tests.sh   # ASan+UBSan build
 #   SANITIZE=thread scripts/run-cpp-tests.sh              # TSan build
+#
+# Los builds con sanitizer son INCREMENTALES (MINI-056 D2): uno por
+# configuracion, en build-san/<config> (`address,undefined` ->
+# build-san/address-undefined, `thread` -> build-san/thread). Los flags son fijos
+# por directorio, asi que CMake recompila solo lo que cambio. El directorio se
+# borra con CLEAN=1, o solo si su CMakeCache.txt pide otra configuracion. Que un
+# build reusado siga instrumentado y detectando lo prueba
+# scripts/test-sanitizer-builds.sh (pesado, a mano).
 # ============================================================================
 set -euo pipefail
 
@@ -31,15 +39,36 @@ if command -v ninja >/dev/null 2>&1; then
 fi
 
 # Optional sanitizers: SANITIZE=address,undefined | thread. Instruments the
-# whole host-test graph (see tests/CMakeLists.txt). Forces a clean build so the
-# flags apply to every object; use a separate BUILD_DIR to keep the normal
-# (non-sanitized) build cache intact.
+# whole host-test graph (see tests/CMakeLists.txt). Un directorio por
+# configuracion, DEBAJO de build-san/: asi .gitignore, las exclusiones de Gradle y
+# los lints que saltean `build-san` siguen valiendo sin tocarlos. Antes era un
+# solo build-san con `rm -rf` en cada corrida, y ASan y TSan se borraban el build
+# uno al otro.
 SAN_ARGS=()
 if [[ -n "${SANITIZE:-}" ]]; then
     echo "Sanitizers enabled: $SANITIZE"
     SAN_ARGS=(-DWMA_TESTS_SANITIZE="$SANITIZE")
-    BUILD_DIR="$SRC_DIR/build-san"
-    rm -rf "$BUILD_DIR"
+    SAN_ROOT="$SRC_DIR/build-san"
+    BUILD_DIR="$SAN_ROOT/$(printf '%s' "$SANITIZE" | tr ',' '-')"
+    # El layout viejo (un build plano en build-san/) se limpia una vez: lo que no
+    # es un build por configuracion son GB muertos.
+    if [[ -f "$SAN_ROOT/CMakeCache.txt" ]]; then
+        echo "build-san: se limpia el layout viejo (un build plano en $SAN_ROOT)"
+        for e in "$SAN_ROOT"/* "$SAN_ROOT"/.[!.]*; do
+            [[ -e "$e" ]] || continue
+            [[ -d "$e" && -f "$e/CMakeCache.txt" ]] || rm -rf "$e"
+        done
+    fi
+    # Un cache que pide OTRA configuracion no se reusa: sus objetos tienen otros
+    # flags. Este script no lo produce (el directorio sale de la configuracion),
+    # pero un configure a mano sobre el directorio si.
+    if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+        cached="$(sed -n 's/^WMA_TESTS_SANITIZE:[A-Z]*=//p' "$BUILD_DIR/CMakeCache.txt")"
+        if [[ "$cached" != "$SANITIZE" ]]; then
+            echo "build-san: $BUILD_DIR tenia WMA_TESTS_SANITIZE='$cached' y se pide '$SANITIZE': se reconstruye"
+            rm -rf "$BUILD_DIR"
+        fi
+    fi
 fi
 
 if [[ "${CLEAN:-0}" == "1" ]]; then

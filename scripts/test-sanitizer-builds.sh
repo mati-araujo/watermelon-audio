@@ -6,14 +6,15 @@
 # mano cuando se toca run-cpp-tests.sh, el CMakeLists de la suite o gate.sh.
 #
 #   bash scripts/test-sanitizer-builds.sh                  # todo
-#   bash scripts/test-sanitizer-builds.sh thread           # un tramo: thread | asan | tiempos
+#   bash scripts/test-sanitizer-builds.sh thread           # un tramo: thread | asan | alterna | tiempos
 #
 # Que afirma, y por que asi:
-#   - Dos corridas seguidas sin cambios: la segunda NO recompila (D2). Se lee la
-#     salida de `cmake --build`, no el reloj: un reloj bajo carga no prueba nada.
-#   - El build reusado CONSERVA la instrumentacion: `nm` del canario muestra
-#     `__tsan_`/`__asan_`. Un build reusado sin flags pasaria la suite en verde
-#     sin ver una sola carrera.
+#   - Tocar el canario recompila SOLO el canario (D2), y una corrida sin cambios
+#     no recompila nada; tampoco alternando configuraciones. Se lee la salida de
+#     `cmake --build`, no el reloj: un reloj bajo carga no prueba nada.
+#   - El canario RECOMPILADO en el build reusado conserva la instrumentacion
+#     (`nm`: `__tsan_`/`__asan_`). Un build reusado sin flags pasaria la suite en
+#     verde sin ver una sola carrera.
 #   - El build reusado DETECTA: el canario (tests/sanitizer_canary.cpp) siembra
 #     una carrera y un desborde de heap; el sanitizer los tiene que ver. Y su
 #     control (`ninguno`) sale en 0, para que el rojo no sea un crash cualquiera.
@@ -29,7 +30,7 @@ trap 'rm -rf "$WORK"' EXIT
 cd "$REPO_ROOT" || exit 1
 
 TRAMOS=("$@")
-[ ${#TRAMOS[@]} -eq 0 ] && TRAMOS=(thread asan tiempos)
+[ ${#TRAMOS[@]} -eq 0 ] && TRAMOS=(thread asan alterna tiempos)
 
 PASS=0
 FAIL=0
@@ -50,40 +51,50 @@ correr() {
 # Lineas de `cmake --build` que delatan trabajo (Ninja y Makefiles).
 recompilo() { grep -qE 'Building (CXX|C) object|Linking (CXX|C) (executable|static library)' "$1"; }
 
-# $1 config, $2 dir esperado, $3 simbolo del runtime, $4 mutacion, $5 lo que el sanitizer tiene que decir, $6 AC
+# Lo que recompilo una corrida: los objetos de `cmake --build`, uno por linea.
+objetos() { grep -oE 'Building (CXX|C) object [^ ]+' "$1" | sed 's/^Building [A-Z]* object //'; }
+
+CANARIO_SRC="$SRC_DIR/sanitizer_canary.cpp"
+
+# $1 config, $2 dir esperado, $3 simbolo del runtime, $4 mutacion, $5 lo que el sanitizer tiene que decir
 tramo() {
-    local cfg="$1" dir="$SRC_DIR/build-san/$2" sym="$3" mut="$4" msg="$5" ac="$6"
-    local l1="$WORK/$2-1.log" l2="$WORK/$2-2.log" lc="$WORK/$2-canario.log"
+    local cfg="$1" dir="$SRC_DIR/build-san/$2" sym="$3" mut="$4" msg="$5"
+    local l1="$WORK/$2-1.log" l2="$WORK/$2-2.log" l3="$WORK/$2-3.log" lc="$WORK/$2-canario.log"
     echo "== $cfg -> build-san/$2"
 
     correr "$cfg" "$l1"; local rc1=$?
     # Por separado: el directorio es D2; el rc de la corrida puede caer por otra cosa
     # (un discovery de gtest que vence bajo carga) y no tiene que tapar el resto.
     if [ ! -f "$dir/CMakeCache.txt" ]; then
-        ko "$ac la corrida no construyó en build-san/$2 (rc=$rc1)" "$l1"; return
+        ko "AC-056.4 la corrida no construyó en build-san/$2 (rc=$rc1)" "$l1"; return
     fi
-    if [ "$rc1" -eq 0 ]; then ok "$ac primera corrida verde, en build-san/$2"; else ko "$ac primera corrida roja (rc=$rc1)" "$l1"; fi
+    if [ "$rc1" -eq 0 ]; then ok "AC-056.4 primera corrida verde, en build-san/$2"; else ko "AC-056.4 primera corrida roja (rc=$rc1)" "$l1"; fi
 
+    # El camino que D2 abre: recompilar UNA unidad en un directorio que ya no se borra.
+    # `touch` cambia solo el mtime: el arbol sigue limpio. La corrida tiene que
+    # recompilar el canario y NADA mas, y el canario recompilado tiene que seguir
+    # instrumentado y detectando: eso es lo que un build reusado sin flags perderia.
+    touch "$CANARIO_SRC"
     correr "$cfg" "$l2"; local rc2=$?
-    # AC-056.4: la segunda corrida, sin cambios, no recompila nada.
-    if [ "$rc2" -eq 0 ] && ! recompilo "$l2"; then
-        ok "AC-056.4 segunda corrida ($cfg) sin recompilar"
+    local objs; objs="$(objetos "$l2")"
+    if [ "$rc2" -eq 0 ] && [ -n "$objs" ] && ! grep -qv 'sanitizer_canary.cpp' <<<"$objs"; then
+        ok "AC-056.4 tras tocar el canario ($cfg) recompila sólo el canario"
     else
-        ko "AC-056.4 segunda corrida ($cfg) recompiló o falló (rc=$rc2)" "$l2"
+        ko "AC-056.4 tras tocar el canario ($cfg): rc=$rc2, objetos recompilados: $(printf '%s' "$objs" | tr '\n' ' ')" "$l2"
     fi
 
-    # AC-056.4: el binario del build reusado conserva la instrumentacion.
+    # AC-056.4: el binario recompilado en el build reusado conserva la instrumentacion.
     if [ -x "$dir/sanitizer_canary" ] && nm "$dir/sanitizer_canary" 2>/dev/null | grep -q "$sym"; then
-        ok "AC-056.4 build-san/$2 reusado conserva $sym (nm del canario)"
+        ok "AC-056.4 build-san/$2 reusado conserva $sym (nm del canario recompilado)"
     else
         ko "AC-056.4 build-san/$2 sin canario o sin $sym"
     fi
 
     # El control: sin mutacion, el canario sale en 0.
     if [ -x "$dir/sanitizer_canary" ] && "$dir/sanitizer_canary" ninguno >"$lc" 2>&1; then
-        ok "$ac control: el canario sin mutación sale en 0"
+        ok "AC-056.3 control: el canario sin mutación sale en 0"
     else
-        ko "$ac control: el canario sin mutación no salió en 0" "$lc"
+        ko "AC-056.3 control: el canario sin mutación no salió en 0" "$lc"
     fi
 
     # AC-056.3: la mutacion sembrada es ROJA sobre el build reusado, y por el motivo correcto.
@@ -93,6 +104,31 @@ tramo() {
         ok "AC-056.3 $mut sembrado: rojo ($msg) sobre build-san/$2 reusado"
     else
         ko "AC-056.3 $mut sembrado: rc=$rcm, sin '$msg'" "$lc"
+    fi
+
+    # AC-056.4: dos corridas seguidas sin cambios: la segunda no recompila nada.
+    correr "$cfg" "$l3"; local rc3=$?
+    if [ "$rc3" -eq 0 ] && ! recompilo "$l3"; then
+        ok "AC-056.4 corrida siguiente sin cambios ($cfg): no recompila"
+    else
+        ko "AC-056.4 corrida siguiente sin cambios ($cfg) recompiló o falló (rc=$rc3)" "$l3"
+    fi
+}
+
+# Alternar configuraciones (la secuencia real del ci-l2: suite normal, ASan, TSan) no puede
+# recompilar nada que no cambio. Lo rompia el build de googletest compartido en .deps: cada
+# configuracion recompilaba gtest-all/gmock-all con sus flags y relinkeaba todo.
+tramo_alterna() {
+    echo "== alternar: normal -> thread -> address,undefined -> thread"
+    local la="$WORK/alt-normal.log" lt="$WORK/alt-thread.log" lu="$WORK/alt-asan.log" l="$WORK/alt-thread-2.log"
+    env CTEST_JOBS=4 bash scripts/run-cpp-tests.sh -R "$FILTRO" >"$la" 2>&1
+    correr thread "$lt"
+    correr address,undefined "$lu"
+    correr thread "$l"; local rc=$?
+    if [ "$rc" -eq 0 ] && ! recompilo "$l"; then
+        ok "AC-056.4 thread tras normal y asan: no recompila nada"
+    else
+        ko "AC-056.4 thread tras normal y asan recompiló (rc=$rc): $(objetos "$l" | head -5 | tr '\n' ' ')" "$l"
     fi
 }
 
@@ -120,10 +156,11 @@ tramo_tiempos() {
 
 for t in "${TRAMOS[@]}"; do
     case "$t" in
-        thread)  tramo thread thread __tsan_ race 'ThreadSanitizer: data race' "AC-056.3" ;;
-        asan)    tramo address,undefined address-undefined __asan_ heap-overflow 'AddressSanitizer: heap-buffer-overflow' "AC-056.3" ;;
+        thread)  tramo thread thread __tsan_ race 'ThreadSanitizer: data race' ;;
+        asan)    tramo address,undefined address-undefined __asan_ heap-overflow 'AddressSanitizer: heap-buffer-overflow' ;;
+        alterna) tramo_alterna ;;
         tiempos) tramo_tiempos ;;
-        *) echo "tramo desconocido: $t (thread | asan | tiempos)" >&2; exit 2 ;;
+        *) echo "tramo desconocido: $t (thread | asan | alterna | tiempos)" >&2; exit 2 ;;
     esac
 done
 

@@ -12,6 +12,16 @@ aparece deuda nueva Y si una entrada declarada ya no se reproduce. Se redeclara 
 `docs/ci/local_first.md`. Ojo: con `ios` atestandose en 9 s, los tres jobs de ubuntu **son** el
 camino critico de un PR atestado (`local_first.md` §2).
 
+## Sanitizers locales (MINI-056)
+
+- `run-cpp-tests.sh` con `SANITIZE` construye en `build-san/<config>` (`address-undefined`, `thread`)
+  y **reusa**; borra sólo con `CLEAN=1` o si el `CMakeCache.txt` pide otra configuración. Si tocás
+  eso, el CMakeLists de la suite o `gate.sh`, corré `bash scripts/test-sanitizer-builds.sh` (pesado:
+  segunda corrida sin recompilar, `nm` del canario y mutaciones rojas sobre el build reusado).
+- `touches-native.sh [base]` decide si una rama toca código nativo (rc 0 toca, 1 no, 2 indeterminado
+  = toca). Su test (`test-touches-native.sh`) va en los guardrails: un "no toca" falso saltea los
+  sanitizers locales en silencio. La red es el CI, que corre ASan y TSan en todo PR con código.
+
 ## Los lints
 
 - `check-rt-safety.py` (WD-1.1): camina el call-graph del callback y falla por logging,
