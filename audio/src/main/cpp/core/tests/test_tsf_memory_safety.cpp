@@ -34,6 +34,7 @@
 
 #include "engines/SoundFontManager.h"
 #include "engines/SoundFontModulatorReader.h"
+#include "support/SoundFontManagerTestAccess.h"
 #include "support/TsfFontBuilder.h"
 #include "tsf.h"
 #include "tsf_ext.h"
@@ -43,10 +44,6 @@
 #include "stb_vorbis.c"
 #undef STB_VORBIS_HEADER_ONLY
 
-// `parseFont` es privado y su unico llamador publico castea a int; el manager declara este tipo como friend.
-struct SoundFontManagerTestAccess {
-    static ActiveFont* parseFont(SoundFontManager& m, const void* data, size_t size) { return m.parseFont(data, size); }
-};
 
 namespace {
 
@@ -717,7 +714,7 @@ TEST(NegativeSize, AC_048_11_TsfLoadMemoryRejectsANullBuffer) {
 // Con 2^31 y 2^32 - 1 el cast da INT_MIN y -1, que `tsf_load_memory` rechaza por si solo: el test no distingue
 // si ataja el chequeo de `parseFont` o el de tsf (ver el «Ojo»). El bug que `parseFont` evita (castear `size_t` a
 // `int` sin mirar y que el lector de moduladores lea con el size_t crudo) solo es observable con 2^32 + N, abajo.
-// Se llama por `SoundFontManagerTestAccess` (friend, arriba): el unico llamador publico con un tamaño > INT_MAX
+// Se llama por `SoundFontManagerTestAccess` (friend, en support/SoundFontManagerTestAccess.h): el unico llamador publico con un tamaño > INT_MAX
 // es un archivo de mas de 2 GB, que un test no puede mapear.
 class ParseFontSize : public ::testing::TestWithParam<size_t> {};
 
