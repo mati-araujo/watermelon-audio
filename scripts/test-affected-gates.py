@@ -203,12 +203,13 @@ LISTA_CERRADA = [
 ]
 DATOS_DE_LINTS = [
     "mechanism-callers-baseline.txt", "rt-safety-baseline.txt", "rt-coverage-baseline.txt",
-    "cpp-portability-baseline.txt", "literal-rate-baseline.txt", "jni-preinit-config.txt",
+    "cpp-portability-baseline.txt", "literal-rate-baseline.txt",
 ]
 NUNCA_LINTS = [  # los usan otras celdas: meterlos en lints deja una celda sin correr
     "check-windows-not-run.py", "check-jni-symbols.py", "jni_bridge_source.py", "cpp_callgraph.py",
     "check-release-flags.py", "check-no-ui-in-library.sh", "check-time-dependence.sh",
     "smoke-device.sh", "smoke-device-fixtures/g42-x/harness-smoke.txt",
+    "jni-preinit-config.txt",  # AC-074.1: PreInitConfigJniTest.kt (celda build) lo lee al correr
     "smoke-device-fixtures/audio-flinger-cm720.txt",
 ]
 CONTRATO = celdas("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "windows-cross",
@@ -449,6 +450,39 @@ class TestVersionCambiada(unittest.TestCase):
     def test_vacios(self):
         self.assertFalse(modulo().version_cambiada("", ""))
 
+    def test_se_parsea_como_java_util_properties(self):
+        # AC-074.1. Atrapa: mirar sólo `version=` al principio de línea. Gradle lee `version : x`,
+        # `version x`, con blancos delante o alrededor del separador, y `version=1` y `version = 1` son lo mismo.
+        m = modulo()
+        base = "org.gradle.jvmargs=-Xmx2g\n"
+        for linea in ("version : 2.0.0", "version 2.0.0", "version\t2.0.0", "  version=2.0.0",
+                      "version   =   2.0.0", "version:2.0.0", "vers\\u0069on=2.0.0"):
+            with self.subTest(linea=linea):
+                self.assertTrue(m.version_cambiada(base, base + linea + "\n"), "una versión nueva es release")
+                self.assertFalse(m.version_cambiada(base + linea + "\n", base + "version=2.0.0\n"),
+                                 "misma versión, otra sintaxis")
+        self.assertTrue(m.version_cambiada(base + "version : 1.0.0\n", base + "version : 1.0.1\n"))
+
+    def test_comentarios_y_continuaciones(self):
+        # AC-074.1. Atrapa: contar como `version` una línea comentada (`#`/`!`) o el valor partido en dos líneas.
+        m = modulo()
+        base = "a=1\nversion=1.0.0\n"
+        self.assertFalse(m.version_cambiada(base, base + "# version=9.9.9\n! version=8.8.8\n"))
+        self.assertTrue(m.version_cambiada(base, "a=1\nversion=1.0.\\\n   1\n"))
+        self.assertFalse(m.version_cambiada(base, "a=1\nversion=1.0.\\\n   0\n"))
+
+    def test_la_ultima_ocurrencia_gana_y_una_clave_duplicada_es_release(self):
+        # AC-074.1. Atrapa: tomar la primera ocurrencia (Properties se queda con la última) o confiar
+        # en cuál gana cuando hay dos: una clave duplicada en cualquier lado es release (fail-closed).
+        m = modulo()
+        self.assertTrue(m.version_cambiada("version=1.0.0\n", "version=1.0.0\nversion=2.0.0\n"))
+        self.assertTrue(m.version_cambiada("version=1.0.0\nversion=2.0.0\n", "version=1.0.0\n"))
+        self.assertTrue(m.version_cambiada("version=1.0.0\nversion=2.0.0\n", "version=1.0.0\nversion=2.0.0\n"),
+                        "duplicada en los dos lados e igual: igual es release")
+        self.assertTrue(m.version_cambiada("x=1\n", "x=1\nversion=1\nversion=1\n"))
+        self.assertTrue(m.version_cambiada("version=2.0.0\nversion=1.0.0\n", "version=2.0.0\n"))
+        self.assertEqual(m._version_de("version=1\nndk.version=3\nversion=2\n"), ("2", True))
+
 
 # AC-074.1
 class TestUnSoloArchivoSoloStdlib(unittest.TestCase):
@@ -620,6 +654,23 @@ class TestCliRango(unittest.TestCase):
         d = self.rango()
         self.assertFalse(d["release"])
         self.assertEqual(d["celdas"], TODAS)
+
+    def test_la_version_de_cualquier_gradle_properties_es_release(self):
+        # AC-074.1. Atrapa: mirar sólo el gradle.properties de la raíz: Gradle lee también el de un
+        # subproyecto, y un `version=` nuevo ahí cambia el artefacto sin que el filtro lo vea.
+        self.r.escribir("audio/gradle.properties", "a=1\nversion=1.0.1\n")
+        self.r.commit("sub")
+        d = self.rango()
+        self.assertTrue(d["release"])
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertEqual(por_ruta(d)["audio/gradle.properties"]["regla"], modulo().REGLA_RELEASE)
+
+    def test_otra_linea_de_un_gradle_properties_de_subproyecto_no_es_release(self):
+        self.r.escribir("audio/gradle.properties", "a=1\n")
+        self.r.commit("sub")
+        self.r.escribir("audio/gradle.properties", "a=2\n")
+        self.r.commit("sub2")
+        self.assertFalse(self.rango()["release"])
 
     def test_la_version_se_compara_contra_el_merge_base_y_no_contra_la_base(self):
         # AC-074.1 (merge-base, no dos puntos). Atrapa: leer `version=` de la punta de master
@@ -812,6 +863,37 @@ class TestCliArbol(unittest.TestCase):
         self.r.escribir("gradle.properties", GP.replace("version=1.0.0", "version=1.0.1"))
         self.assertTrue(self.arbol()["release"])
 
+    def test_la_version_de_cualquier_gradle_properties_del_arbol_es_release(self):
+        # AC-074.1. Atrapa: mirar sólo la raíz también en modo árbol.
+        self.r.escribir("audio/gradle.properties", "version=1.0.1\n")
+        d = self.arbol()
+        self.assertTrue(d["release"])
+        self.assertEqual(d["celdas"], TODAS)
+
+    def test_un_cambio_staged_y_revertido_en_el_arbol_se_sigue_viendo(self):
+        # AC-074.1 (D31). Atrapa: `git diff <mb>` sin --cached no ve lo que está sólo en el índice: el
+        # árbol de trabajo vuelve a ser el de la base pero el índice (lo que un `git commit` se llevaría)
+        # todavía tiene el C++ cambiado. El filtro es un superconjunto de lo que compila el gate.
+        with open(os.path.join(self.r.d, CPP), encoding="utf-8") as f:
+            original = f.read()
+        self.r.escribir(CPP, "cambio staged\n")
+        self.r.git("add", CPP)
+        self.r.escribir(CPP, original)
+        self.assertEqual(self.r.git("diff", "--name-only", "HEAD"), "", "el árbol de trabajo es el de la base")
+        self.assertEqual(self.r.git("diff", "--name-only", "--cached", "HEAD"), CPP)
+        d = self.arbol()
+        self.assertEqual(rutas_de(d), {CPP})
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertEqual(correr_cli(["--nativa", "--arbol", "--base", "master"], self.r.d)[0], 0)
+
+    def test_una_version_staged_y_revertida_en_el_arbol_sigue_siendo_release(self):
+        # AC-074.1 (D31). Atrapa: leer `version=` sólo del árbol de trabajo cuando el índice la cambió.
+        self.r.escribir("gradle.properties", GP.replace("version=1.0.0", "version=1.0.1"))
+        self.r.git("add", "gradle.properties")
+        self.r.escribir("gradle.properties", GP)
+        self.assertEqual(self.r.git("diff", "--name-only", "--cached", "HEAD"), "gradle.properties")
+        self.assertTrue(self.arbol()["release"])
+
     def test_commits_de_la_rama_mas_arbol(self):
         self.r.escribir("docs/y.md")
         self.r.commit("doc")
@@ -840,6 +922,40 @@ class TestCliArbol(unittest.TestCase):
             self.r.escribir(n)
         d = self.arbol()
         self.assertEqual(rutas_de(d), set(raros))
+
+    def test_la_salida_humana_no_deja_inyectar_lineas(self):
+        # AC-074.1. Atrapa: imprimir la ruta cruda: un archivo untracked con `\n` en el nombre fabrica una
+        # línea `celdas: lints` (o el `no toca código nativo` que touches-native.sh lee como veredicto).
+        self.r.escribir("audio/src/main/cpp/dsp/a\nno toca código nativo")
+        self.r.escribir("docs/x\ncontrol\x1b[2Jceldas: lints.md")
+        rc, out, _ = correr_cli(["--arbol", "--base", "master"], self.r.d)
+        self.assertEqual(rc, 0)
+        lineas = out.splitlines()
+        self.assertEqual([l for l in lineas if l.startswith("celdas:")], ["celdas: " + " ".join(TODAS)])
+        self.assertEqual(out.count("\x1b"), 0)
+        self.assertIn("a\\nno toca código nativo", out)
+        rc, out, _ = correr_cli(["--nativa", "--arbol", "--base", "master"], self.r.d)
+        self.assertEqual(rc, 0)
+        lineas = out.splitlines()
+        self.assertNotIn("no toca código nativo", lineas, "la línea que touches-native.sh lee como «no toca» no se inyecta")
+        self.assertEqual(sum(l.startswith("toca código nativo (") for l in lineas), 1)
+        self.assertEqual(out.count("\x1b"), 0)
+        self.assertIn("\\x1b", out)
+
+    def test_una_salida_que_no_se_puede_escribir_es_3_nunca_0_ni_1(self):
+        # AC-074.1. Atrapa: la escritura fuera del try: con stdout ASCII y una ruta no-ASCII Python
+        # revienta con un traceback y rc 1, que touches-native.sh entiende como «no toca».
+        self.r.escribir("audio/src/main/cpp/dsp/ñandú.cpp")
+        ascii_ = {"PYTHONIOENCODING": "ascii"}
+        for extra in ([], ["--nativa"], ["--formato", "json"], ["--nativa", "--formato", "json"]):
+            with self.subTest(extra=extra):
+                rc, out, err = correr_cli(["--arbol", "--base", "master", *extra], self.r.d, ascii_)
+                self.assertEqual(rc, 3, "stdout=%r stderr=%r" % (out, err))
+                self.assertEqual(out, "")
+                self.assertIn("no se pudo escribir", err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(correr_cli(["--arbol", "--base", "master", *extra], self.r.d)[0],
+                                 0, "sin la codificación rota, rc 0")
 
     def test_nativa_en_el_arbol(self):
         base = ["--nativa", "--arbol", "--base", "master"]
@@ -1103,10 +1219,16 @@ class Auditoria:
             f.write(texto)
 
     def traza(self, extra=(), rc=0, comando="bash scripts/run-cpp-tests.sh", raiz=None, nombre="traza.txt",
-              tests="2481"):
+              tests="2481", arbol=True):
+        """`arbol`: True = la huella del árbol de ahora; None = sin la línea; un texto = esa huella."""
         ruta = os.path.join(self.bin, nombre)
+        if arbol is True:
+            arbol = self.m.huella_arbol(self.d)
         with open(ruta, "w", encoding="utf-8") as f:
-            f.write("# wma-traza 1\n# raiz: %s\n# comando: %s\n# rc: %s\n" % (raiz or self.d, comando, rc))
+            f.write("# wma-traza 1\n# raiz: %s\n" % (raiz or self.d))
+            if arbol is not None:
+                f.write("# arbol: %s\n" % arbol)
+            f.write("# comando: %s\n# rc: %s\n" % (comando, rc))
             if tests is not None:
                 f.write("# tests: %s\n" % tests)
             for r in self.cpps[:320]:
@@ -1312,8 +1434,8 @@ class TestAuditoria(unittest.TestCase):
                 d = self.rojo("cpp-tests-macos", tipo, "--traza", t)
                 self.assertEqual(len([x for x in d["rojos"] if x["tipo"] == tipo]), 1, "un rojo por causa: %s" % d["rojos"])
         with open(os.path.join(self.a.bin, "chica.txt"), "w") as f:
-            f.write("# wma-traza 1\n# raiz: %s\n# comando: bash scripts/run-cpp-tests.sh\n# rc: 0\n# tests: 2481\n%s/%s\tc++\n"
-                    % (self.a.d, self.a.d, self.a.cpps[0]))
+            f.write("# wma-traza 1\n# raiz: %s\n# arbol: %s\n# comando: bash scripts/run-cpp-tests.sh\n# rc: 0\n# tests: 2481\n%s/%s\tc++\n"
+                    % (self.a.d, self.a.m.huella_arbol(self.a.d), self.a.d, self.a.cpps[0]))
         self.rojo("cpp-tests-macos", "por debajo del mínimo", "--traza", os.path.join(self.a.bin, "chica.txt"))
 
     def test_la_traza_prueba_que_ctest_corrio_la_suite(self):
@@ -1337,6 +1459,32 @@ class TestAuditoria(unittest.TestCase):
                 d = self.aud("cpp-tests-macos", "--traza", self.a.traza(nombre="s%d.txt" % i, comando=cmd))
                 self.assertEqual(d["rojos"], [])
                 self.assertEqual(d["celdas"][0]["tests"], 2481)
+
+    def test_la_traza_es_de_este_arbol(self):
+        # AC-074.2. Atrapa: una traza vieja (de otro contenido) aceptada como prueba de lo que leen los
+        # tests de ahora: tocar un archivo trackeado, agregar un untracked o borrar uno después de trazar
+        # la vuelve inválida; una traza sin huella también. Tocar lo ignorado no la invalida.
+        t = self.a.traza()
+        self.assertEqual(self.aud("cpp-tests-macos", "--traza", t)["rojos"], [])
+        with open(os.path.join(self.a.d, ".gitignore"), "w") as f:
+            f.write("ignorado.log\n")
+        self.a.r.commit("ignora")
+        t = self.a.traza()
+        self.a.r.escribir("ignorado.log")
+        self.assertEqual(self.aud("cpp-tests-macos", "--traza", t)["rojos"], [], "lo ignorado no cambia el árbol")
+        cambios = (("un trackeado cambia", lambda: self.a.r.escribir(self.a.cpps[3], "int otro;\n")),
+                   ("un untracked aparece", lambda: self.a.r.escribir("nuevo.txt")),
+                   ("un trackeado se borra", lambda: os.remove(os.path.join(self.a.d, self.a.hdrs[5]))))
+        for nombre, cambiar in cambios:
+            with self.subTest(cambio=nombre):
+                t = self.a.traza(nombre="v-%s.txt" % nombre[:4])
+                self.assertEqual(self.aud("cpp-tests-macos", "--traza", t)["rojos"], [])
+                cambiar()
+                d = self.rojo("cpp-tests-macos", "traza inválida", "--traza", t)
+                self.assertIn("no es de este árbol", " ".join(x["detalle"] for x in d["rojos"]))
+        for i, arbol in enumerate((None, "0" * 40)):
+            with self.subTest(arbol=arbol):
+                self.rojo("cpp-tests-macos", "traza inválida", "--traza", self.a.traza(arbol=arbol, nombre="h%d.txt" % i))
 
     def test_declarada_y_no_trazada_es_aviso_no_rojo(self):
         # Atrapa: tratar un test salteado (su lectura no aparece) como rojo, o callarlo del todo.
