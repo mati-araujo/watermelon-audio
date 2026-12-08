@@ -23,10 +23,10 @@ sequenceDiagram
   participant GH as master / tags
   participant P as Publish
   participant R as GitHub Packages
-  M->>RP: dispatch #1
+  M->>RP: first dispatch
   RP->>GH: opens release PR (CHANGELOG, manifest, gradle.properties)
   M->>GH: merge release PR
-  M->>RP: dispatch #2 (easy to forget)
+  M->>RP: second dispatch (easy to forget)
   RP->>GH: GitHub release + tag vX.Y.Z
   M->>P: dispatch on the tag
   P->>P: wait for green CI of that commit (fail-closed)
