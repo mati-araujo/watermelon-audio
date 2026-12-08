@@ -19,8 +19,26 @@ camino critico de un PR atestado (`local_first.md` §2).
   eso, el CMakeLists de la suite o `gate.sh`, corré `bash scripts/test-sanitizer-builds.sh` (pesado:
   segunda corrida sin recompilar, `nm` del canario y mutaciones rojas sobre el build reusado).
 - `touches-native.sh [base]` decide si una rama toca código nativo (rc 0 toca, 1 no, 2 indeterminado
-  = toca). Su test (`test-touches-native.sh`) va en los guardrails: un "no toca" falso saltea los
-  sanitizers locales en silencio. La red es el CI, que corre ASan y TSan en todo PR con código.
+  = toca). Es una **vista** de `affected-gates.py` (columna «nativa»): no tiene reglas de paths
+  propias, y si el filtro falla, no hay `python3` o su salida no cierra, da 2, nunca 1. Su test
+  (`test-touches-native.sh`) va en los guardrails: un "no toca" falso saltea los sanitizers locales
+  en silencio. La red es el CI, que corre ASan y TSan en todo PR con código.
+
+## Qué celdas afecta un cambio (REQ-074)
+
+- `affected-gates.py` es **la única tabla ruta → celdas del repo** (las 8 celdas, la columna
+  «nativa», la lista cerrada de lints y la lista de lecturas en corrida): una sola tabla ordenada por
+  precedencia, un solo archivo, sólo stdlib. Una regla de rutas en otro lado es un bug: se consulta
+  el filtro. Ruta sin regla → las 8. Modos: `--base B [--head H]` (rango, desde el **merge-base**,
+  `--no-renames`, nunca dos puntos), `--arbol --base B` (el de `touches-native`: árbol, índice y
+  untracked, desde el toplevel) y `--rutas ...`; `--nativa`; `--formato humano|json`.
+  rc 0 decidido (rango vacío: `[lints]`, `rutas: []`), **3 indeterminado** (las 8 celdas; quien
+  consume lo trata como «todas»), 2 uso; con `--nativa`: 0 toca, 1 no, 3 indeterminado.
+- Tests: `python3 scripts/test-affected-gates.py [Clase.test]` (~30 s; el banco de 32 PR reales sale
+  de `affected-gates-banco.json`, sin red; `AFFECTED_GATES=<copia>` apunta el test a otro script).
+  `python3 scripts/mutate-affected-gates.py` corre cada mutante sobre una copia y exige rojo con el
+  test que lo caza; si el ancla no está, es error del corredor. Una regla nueva o un cambio en la
+  tabla se mide con el banco: su diff es la revisión, no se ajusta una expectativa a lo que da.
 
 ## Los lints
 
