@@ -15,6 +15,8 @@
 # subproceso usan siempre ESA misma ruta.
 #
 # Contenido:
+#   - AC-074.2  : la auditoría de la tabla contra los inputs reales, con build dirs,
+#                 ninja, Gradle y trazas FALSOS (fixtures en tmpdir).
 #   - AC-074.1  : la tabla ruta -> celdas (casos frontera), la detección de
 #                 release, el CLI (rango / árbol / rutas), el contrato de salida.
 #   - AC-074.13 : el banco de PR reales (scripts/affected-gates-banco.json).
@@ -974,6 +976,336 @@ class TestBanco(unittest.TestCase):
                         "dato: M^1 de 407 tiene otra version=, por eso el diff de dos puntos miente")
         self.assertNotEqual(p["version_mb"], p["version_primer_padre"])
         self.assertFalse(m.clasificar(p["archivos"], version_cambiada=False)["release"])
+
+
+# ----------------------------------------------------------------------------
+# La auditoría (--auditar). Todo es falso: un repo git descartable, build dirs con
+# `fake-deps.txt` / `fake-inputs.txt`, un `ninja` falso en el PATH y un `gradlew`
+# falso en la raíz. Los mínimos son los REALES del script: el fixture los cumple con
+# margen y cada test rompe UNA cosa.
+# ----------------------------------------------------------------------------
+N_AUD = 400
+CPP_DIR = "audio/src/main/cpp/dsp"
+NINJA_FALSO = """#!/bin/sh
+# ninja -C DIR -t deps | ninja -C DIR -t inputs all
+d="$2"; t="$4"
+if [ -f "$d/fake-rc" ]; then echo "boom de ninja" >&2; exit "$(cat "$d/fake-rc")"; fi
+cat "$d/fake-$t.txt"
+"""
+GRADLEW_FALSO = """#!/bin/sh
+d="$(dirname "$0")"
+if [ -f "$d/.fake-gradle-rc" ]; then echo "boom de gradle" >&2; exit "$(cat "$d/.fake-gradle-rc")"; fi
+cat "$d/.fake-gradle-$WMA_AUDITAR_TAREA.txt"
+"""
+
+
+class Auditoria:
+    """Un repo con N_AUD .cpp y N_AUD .h trackeados y los build dirs falsos de las 4 celdas."""
+
+    def __init__(self, test):
+        self.m = modulo()
+        self.r = Repo(test)
+        self.d = self.r.d
+        for i in range(N_AUD):
+            self.r.escribir("%s/f%03d.cpp" % (CPP_DIR, i), "int f%d;\n" % i)
+            self.r.escribir("%s/h%03d.h" % (CPP_DIR, i), "int h%d;\n" % i)
+        for extra in ("NOTAS.md", "OTRO.txt", "tests/t.cpp", "tests/testdata/x.bin"):
+            self.r.escribir("%s/%s" % (CPP_DIR, extra))
+        self.r.commit("fixture")
+        self.cpps = ["%s/f%03d.cpp" % (CPP_DIR, i) for i in range(N_AUD)]
+        self.hdrs = ["%s/h%03d.h" % (CPP_DIR, i) for i in range(N_AUD)]
+        self.bin = tempfile.mkdtemp(prefix="wma-ag-bin.")
+        test.addCleanup(shutil.rmtree, self.bin, True)
+        self.fake("ninja", NINJA_FALSO, self.bin)
+        self.fake("gradlew", GRADLEW_FALSO, self.d)
+        for tarea in ("buildHostJniLib", "buildIosNativeLib"):
+            self.escribir_gradle(tarea, self.cpps + self.hdrs)
+        self.dirs = {c: self.construir(c) for c in modulo().CELDAS_AUDITADAS}
+
+    @staticmethod
+    def fake(nombre, texto, donde):
+        ruta = os.path.join(donde, nombre)
+        with open(ruta, "w", encoding="utf-8") as f:
+            f.write(texto)
+        os.chmod(ruta, 0o755)
+
+    def escribir_gradle(self, tarea, rutas):
+        with open(os.path.join(self.d, ".fake-gradle-%s.txt" % tarea), "w", encoding="utf-8") as f:
+            f.write("".join("WMA-INPUT %s\n" % os.path.join(self.d, r) for r in rutas))
+
+    def construir(self, celda):
+        dirs = []
+        for _n, patron, min_dirs, _m in self.m.AUDITORIA[celda]["carpetas"]:
+            for i in range(max(min_dirs, 1)):
+                d = os.path.join(self.d, patron.replace("*", "x%d" % i))
+                os.makedirs(d)
+                for f, t in (("build.ninja", ""), (".ninja_deps", "x")):
+                    with open(os.path.join(d, f), "w") as h:
+                        h.write(t)
+                self.poner(d, "deps", self.hdrs)
+                self.poner(d, "inputs", self.cpps)
+                dirs.append(d)
+        return dirs
+
+    def poner(self, d, herramienta, rutas):
+        """Lo que `ninja -t deps|inputs` va a decir en la carpeta `d` (rutas desde la raíz)."""
+        rel = [os.path.relpath(os.path.join(self.d, r), d) for r in rutas]
+        if herramienta == "deps":
+            texto = "obj/a.o: #deps %d, deps mtime 1 (VALID)\n%s\n" % (len(rel), "".join("    %s\n" % r for r in rel))
+        else:
+            texto = "".join(r + "\n" for r in rel)
+        with open(os.path.join(d, "fake-%s.txt" % herramienta), "w", encoding="utf-8") as f:
+            f.write(texto)
+
+    def traza(self, extra=(), rc=0, comando="bash scripts/run-cpp-tests.sh", raiz=None, nombre="traza.txt"):
+        ruta = os.path.join(self.bin, nombre)
+        with open(ruta, "w", encoding="utf-8") as f:
+            f.write("# wma-traza 1\n# raiz: %s\n# comando: %s\n# rc: %s\n" % (raiz or self.d, comando, rc))
+            for r in self.cpps[:320]:
+                f.write("%s/%s\tc++\n" % (self.d, r))
+            for r, procs in extra:
+                f.write("%s/%s\t%s\n" % (self.d, r, procs))
+        return ruta
+
+    def auditar(self, celda, *extra, rc=0, test=None):
+        env = {"PATH": self.bin + os.pathsep + os.environ.get("PATH", "")}
+        d = json_de(test, rc, ["--auditar", celda, "--raiz", self.d, *extra], self.d, env)
+        return d
+
+    @staticmethod
+    def tipos(d):
+        return {x["tipo"] for x in d["rojos"]}
+
+
+# AC-074.2
+class TestAuditoria(unittest.TestCase):
+    """AC-074.2: «comprobar las exclusiones contra los inputs reales». Cada test rompe UNA cosa del
+    fixture sano y dice qué bug plausible atrapa."""
+
+    def setUp(self):
+        self.a = Auditoria(self)
+
+    def aud(self, celda, *extra, rc=0):
+        return self.a.auditar(celda, *extra, rc=rc, test=self)
+
+    def rojo(self, celda, tipo, *extra):
+        d = self.aud(celda, *extra, rc=1)
+        self.assertEqual(d["estado"], "rojo")
+        self.assertIn(tipo, self.a.tipos(d), d["rojos"])
+        return d
+
+    def test_el_caso_sano_es_verde_en_cada_celda_y_en_todas(self):
+        # Atrapa: un fixture o una auditoría que da rojo sin motivo (todos los demás tests lo suponen).
+        for c in self.a.m.CELDAS_AUDITADAS:
+            with self.subTest(celda=c):
+                d = self.aud(c, *(["--traza", self.a.traza()] if c == "cpp-tests-macos" else []))
+                self.assertEqual((d["estado"], d["rojos"]), ("verde", []))
+        d = self.aud("todas", "--traza", self.a.traza())
+        self.assertEqual((d["estado"], d["rojos"]), ("verde", []))
+        self.assertEqual([c["celda"] for c in d["celdas"]], list(self.a.m.CELDAS_AUDITADAS))
+
+    def test_una_ruta_excluida_que_es_input_es_rojo_y_se_nombra(self):
+        # Atrapa: la prosa (`.md`) o un test de C++ que ninja compila o Gradle declara y la tabla le
+        # saca a la celda (el D19 de verdad): el rojo tiene que nombrar ruta, fuente y carpeta.
+        casos = (("ios", "ninja-deps", "%s/NOTAS.md" % CPP_DIR),
+                 ("ios", "ninja-inputs", "%s/tests/t.cpp" % CPP_DIR),
+                 ("windows-cross", "ninja-inputs", "%s/NOTAS.md" % CPP_DIR),
+                 ("build", "ninja-deps", "%s/NOTAS.md" % CPP_DIR))
+        for celda, fuente, ruta in casos:
+            with self.subTest(celda=celda, fuente=fuente):
+                self.setUp()
+                d0 = self.a.dirs[celda][0]
+                herr = "deps" if fuente == "ninja-deps" else "inputs"
+                self.a.poner(d0, herr, (self.a.hdrs if herr == "deps" else self.a.cpps) + [ruta])
+                d = self.rojo(celda, "ruta excluida de la celda es input")
+                x = [x for x in d["rojos"] if x.get("ruta") == ruta]
+                self.assertEqual(len(x), 1, d["rojos"])
+                self.assertEqual(x[0]["fuente"], fuente)
+                self.assertEqual(x[0]["carpeta"], os.path.relpath(d0, self.a.d))
+                self.assertEqual(x[0]["celda"], celda)
+
+    def test_un_input_de_gradle_excluido_es_rojo(self):
+        # Atrapa: Gradle declara un `.md` como input de buildIosNativeLib (D19 sin angostar): la
+        # auditoría de Gradle no puede dar verde sólo porque ninja no lo ve.
+        self.a.escribir_gradle("buildIosNativeLib", self.a.cpps + self.a.hdrs + ["%s/NOTAS.md" % CPP_DIR])
+        d = self.rojo("ios", "ruta excluida de la celda es input")
+        x = [x for x in d["rojos"] if x.get("ruta") == "%s/NOTAS.md" % CPP_DIR]
+        self.assertEqual([y["fuente"] for y in x], ["gradle"])
+        self.assertEqual(x[0]["carpeta"], "buildIosNativeLib")
+
+    def test_inventario_vacio_es_rojo(self):
+        # Atrapa: «no hay inputs» leído como «no hay discrepancias» (una carpeta UP-TO-DATE).
+        for herr, fuente in (("inputs", "ninja-inputs"), ("deps", "ninja-deps")):
+            with self.subTest(herramienta=herr):
+                self.setUp()
+                self.a.poner(self.a.dirs["ios"][0], herr, [])
+                d = self.rojo("ios", "inventario vacío")
+                self.assertIn(fuente, {x.get("fuente") for x in d["rojos"]})
+        self.setUp()
+        self.a.escribir_gradle("buildIosNativeLib", [])
+        d = self.rojo("ios", "inventario vacío")
+        self.assertIn("gradle", {x.get("fuente") for x in d["rojos"]})
+
+    def test_ninja_deps_ausente_es_rojo(self):
+        # Atrapa: una carpeta que nunca compiló (o se limpió) y ninja -t deps da vacío con rc 0.
+        os.remove(os.path.join(self.a.dirs["ios"][0], ".ninja_deps"))
+        self.rojo("ios", "build dir ausente")
+
+    def test_un_build_dir_esperado_ausente_es_rojo(self):
+        # Atrapa: auditar menos carpetas de las esperadas (un slice de iOS, un ABI) y dar verde.
+        shutil.rmtree(self.a.dirs["ios"][1])
+        d = self.rojo("ios", "build dir ausente")
+        self.assertIn("iphone", json.dumps(d["rojos"]))
+        self.setUp()
+        for d_ in self.a.dirs["cpp-tests-macos"]:
+            shutil.rmtree(d_)
+        self.rojo("cpp-tests-macos", "build dir ausente", "--traza", self.a.traza())
+
+    def test_rc_de_ninja_distinto_de_cero_es_rojo(self):
+        # Atrapa: ignorar el rc de ninja y auditar su salida parcial (o vacía).
+        with open(os.path.join(self.a.dirs["windows-cross"][0], "fake-rc"), "w") as f:
+            f.write("7")
+        d = self.rojo("windows-cross", "herramienta falló")
+        self.assertIn("boom de ninja", json.dumps(d["rojos"]))
+
+    def test_rc_de_gradle_distinto_de_cero_es_rojo(self):
+        # Atrapa: un Gradle que no arrancó (o una tarea que ya no existe) leído como «sin inputs».
+        with open(os.path.join(self.a.d, ".fake-gradle-rc"), "w") as f:
+            f.write("1")
+        d = self.rojo("build", "herramienta falló")
+        self.assertIn("gradle", {x.get("fuente") for x in d["rojos"]})
+
+    def test_por_debajo_del_minimo_es_rojo(self):
+        # Atrapa: una carpeta o una herramienta con unas pocas rutas (UP-TO-DATE, build parcial)
+        # que da «cero discrepancias» porque casi no mira nada.
+        d0 = self.a.dirs["ios"][0]
+        self.a.poner(d0, "deps", self.a.hdrs[:3])
+        self.a.poner(d0, "inputs", self.a.cpps[:3])
+        d = self.rojo("ios", "por debajo del mínimo")
+        self.assertIn(os.path.relpath(d0, self.a.d), json.dumps(d["rojos"]), "nombra la carpeta chica")
+        self.setUp()
+        for d_ in self.a.dirs["ios"]:
+            self.a.poner(d_, "deps", self.a.hdrs[:3])
+        d = self.rojo("ios", "por debajo del mínimo")
+        self.assertIn("ninja-deps", {x.get("fuente") for x in d["rojos"]}, "por herramienta, no sólo por carpeta")
+        self.setUp()
+        self.a.escribir_gradle("buildIosNativeLib", self.a.cpps[:3])
+        d = self.rojo("ios", "por debajo del mínimo")
+        self.assertIn("gradle", {x.get("fuente") for x in d["rojos"]})
+
+    def test_los_generados_no_cuentan_ni_dan_falso_rojo(self):
+        # Atrapa: no cruzar con git ls-files. Un generado bajo tests/ (que la tabla le saca a ios)
+        # no es del repo: ni discrepancia, ni suma al mínimo.
+        d0 = self.a.dirs["ios"][0]
+        gen = "audio/src/main/cpp/ios/build/gen/tests/g.h"
+        os.makedirs(os.path.dirname(os.path.join(self.a.d, gen)))
+        with open(os.path.join(self.a.d, gen), "w") as f:
+            f.write("x")
+        self.a.poner(d0, "deps", self.a.hdrs + [gen])
+        d = self.aud("ios")
+        self.assertEqual((d["estado"], d["rojos"]), ("verde", []))
+        self.setUp()
+        d0 = self.a.dirs["ios"][0]
+        gens = []
+        for i in range(300):
+            g = "audio/src/main/cpp/ios/build/gen/g%03d.h" % i
+            os.makedirs(os.path.dirname(os.path.join(self.a.d, g)), exist_ok=True)
+            with open(os.path.join(self.a.d, g), "w") as f:
+                f.write("x")
+            gens.append(g)
+        self.a.poner(d0, "deps", self.a.hdrs[:3] + gens)
+        self.a.poner(d0, "inputs", self.a.cpps[:3] + gens)
+        self.rojo("ios", "por debajo del mínimo")
+
+    def test_fuera_del_repo_no_cuenta(self):
+        # Atrapa: una ruta fuera de la raíz (headers del SDK, el NDK) tratada como del repo.
+        self.a.poner(self.a.dirs["ios"][0], "deps", self.a.hdrs + ["/usr/include/stdio.h", "../../../../../../../../x.md"])
+        d = self.aud("ios")
+        self.assertEqual(d["rojos"], [])
+
+    def test_la_lectura_trazada_no_declarada_es_rojo(self):
+        # Atrapa: un test que lee un archivo del repo que ni ninja ni la lista declarada conocen: un
+        # cambio ahí no re-corre la celda y la lista miente.
+        t = self.a.traza([("%s/OTRO.txt" % CPP_DIR, "ctest")])
+        d = self.rojo("cpp-tests-macos", "lectura no declarada", "--traza", t)
+        x = [x for x in d["rojos"] if x["tipo"] == "lectura no declarada"]
+        self.assertEqual([y["ruta"] for y in x], ["%s/OTRO.txt" % CPP_DIR])
+        self.assertIn("ctest", x[0]["detalle"], "dice quién la lee")
+
+    def test_la_lectura_trazada_declarada_es_verde(self):
+        # Atrapa: la lista declarada que no se aplica (todo lo no-ninja daría rojo).
+        t = self.a.traza([("%s/tests/testdata/x.bin" % CPP_DIR, "test_foo")])
+        d = self.aud("cpp-tests-macos", "--traza", t)
+        self.assertEqual(d["rojos"], [])
+
+    def test_tree_stamp_queda_excluido_por_nombre(self):
+        # Atrapa: `git add -A` de tree_stamp lee todo el árbol; sin la exclusión nombrada cada archivo
+        # del repo sería «lectura no declarada».
+        t = self.a.traza([("%s/OTRO.txt" % CPP_DIR, "git")])
+        d = self.aud("cpp-tests-macos", "--traza", t)
+        self.assertEqual(d["rojos"], [])
+        c = d["celdas"][0]
+        self.assertEqual(c["traza_excluidas"], 1)
+        self.assertIn("tree_stamp", " ".join(c["excluidas_de_la_traza"]))
+        t = self.a.traza([("%s/OTRO.txt" % CPP_DIR, "git,ctest")])
+        self.rojo("cpp-tests-macos", "lectura no declarada", "--traza", t)
+
+    def test_la_traza_tiene_que_ser_valida(self):
+        # Atrapa: una traza de otro comando (ctest suelto), de una corrida roja, de otra raíz, ilegible
+        # o con pocas lecturas, aceptada como prueba.
+        for t, tipo in ((self.a.traza(comando="ctest -j4", nombre="a.txt"), "traza inválida"),
+                        (self.a.traza(rc=1, nombre="b.txt"), "traza inválida"),
+                        (self.a.traza(raiz="/otra", nombre="c.txt"), "traza inválida"),
+                        (os.path.join(self.a.bin, "no-existe.txt"), "inventario vacío")):
+            with self.subTest(tipo=tipo, t=os.path.basename(t)):
+                d = self.rojo("cpp-tests-macos", tipo, "--traza", t)
+                self.assertEqual(len([x for x in d["rojos"] if x["tipo"] == tipo]), 1, "un rojo por causa: %s" % d["rojos"])
+        with open(os.path.join(self.a.bin, "chica.txt"), "w") as f:
+            f.write("# wma-traza 1\n# raiz: %s\n# comando: bash scripts/run-cpp-tests.sh\n# rc: 0\n%s/%s\tc++\n"
+                    % (self.a.d, self.a.d, self.a.cpps[0]))
+        self.rojo("cpp-tests-macos", "por debajo del mínimo", "--traza", os.path.join(self.a.bin, "chica.txt"))
+
+    def test_declarada_y_no_trazada_es_aviso_no_rojo(self):
+        # Atrapa: tratar un test salteado (su lectura no aparece) como rojo, o callarlo del todo.
+        d = self.aud("cpp-tests-macos", "--traza", self.a.traza())
+        self.assertEqual(d["rojos"], [])
+        self.assertTrue(any("declarada y no trazada" in x for x in d["celdas"][0]["avisos"]), d["celdas"][0]["avisos"])
+
+    def test_sin_traza_o_sin_gradle_el_resumen_dice_que_no_cubre(self):
+        # Atrapa: un alcance reducido que se calla: el verde parece más fuerte de lo que es.
+        os.remove(os.path.join(self.a.d, "gradlew"))
+        d = self.aud("todas", "--sin-gradle")
+        self.assertEqual(d["rojos"], [])
+        por = {c["celda"]: " | ".join(c["no_cubre"]) for c in d["celdas"]}
+        self.assertIn("sin --traza", por["cpp-tests-macos"])
+        self.assertIn("--sin-gradle", por["ios"])
+        self.assertIn("--sin-gradle", por["build"])
+        self.assertIn("simulador", por["ios"])
+        rc, out, _ = correr_cli(["--auditar", "ios", "--raiz", self.a.d, "--sin-gradle"], self.a.d,
+                                {"PATH": self.a.bin + os.pathsep + os.environ["PATH"]})
+        self.assertEqual(rc, 0)
+        self.assertIn("NO CUBRE", out)
+        self.assertIn("VERDE", out)
+
+    def test_uso(self):
+        # Atrapa: una celda mal escrita que audita nada y sale 0.
+        cwd = self.a.d
+        for args in (["--auditar", "lints"], ["--auditar", "ios", "--rutas", "a"], ["--traza", "x"],
+                     ["--trazar", "--salida", "x"], ["--trazar", "--", "true"]):
+            with self.subTest(args=args):
+                rc, _, _ = correr_cli(args, cwd)
+                self.assertEqual(rc, 2)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_trazar_junta_las_lecturas_reales_bajo_la_raiz(self):
+        # Atrapa: un `--trazar` que corre pero no ve nada (perfil sin `report`, log mal filtrado).
+        archivo = os.path.join(self.a.d, CPP_DIR, "f007.cpp")
+        salida = os.path.join(self.a.bin, "real.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "/bin/cat", archivo], self.a.d)
+        self.assertEqual(rc, 0, out + err)
+        cab, lecturas = modulo().leer_traza(salida)
+        self.assertEqual(cab["rc"], "0")
+        self.assertIn("cat", lecturas.get(archivo, set()), sorted(lecturas)[:5])
 
 
 if __name__ == "__main__":

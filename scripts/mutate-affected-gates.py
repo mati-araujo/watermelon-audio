@@ -2,7 +2,7 @@
 # ============================================================================
 # Los mutantes de affected-gates.py y touches-native.sh (REQ-074 S1, AC-074.13).
 #
-#   python3 scripts/mutate-affected-gates.py
+#   python3 scripts/mutate-affected-gates.py [--con-gradle]
 #
 # Copia el filtro, la vista, sus tests y el banco a un tmpdir por mutante,
 # aplica UNA sustitución textual y corre sólo el test que debe cazarla: tiene
@@ -11,8 +11,14 @@
 #   - si el ancla no está en el archivo: ERROR del corredor (rc 2), no «sobrevivió»
 #   - si un mutante sobrevive: lo nombra y sale rc 1
 # Sólo stdlib; no toca el repo. Lo corre el job `lints` (AC-074.14).
+#
+# `--con-gradle` agrega el mutante de D19, que SÍ toca el repo (un archivo, restaurado
+# en un `finally` y verificado con `git diff --quiet`) y necesita Gradle y los build
+# dirs de iOS: saca `**/*.md` del `exclude` de buildIosNativeLib y exige que
+# `--auditar ios` dé rojo nombrando un `.md` de cpp/. Opt-in: no corre en el job `lints`.
 # ============================================================================
 import concurrent.futures
+import json
 import os
 import shutil
 import subprocess
@@ -37,6 +43,14 @@ def nunca(nombre):
     """Un script que usan otras celdas, metido en la lista cerrada de lints."""
     return ("lista cerrada de lints (D23)", "«%s» en la lista cerrada" % nombre, FILTRO,
             [("LISTA_CERRADA = (\n", 'LISTA_CERRADA = (\n    "%s",\n' % nombre)], [CADA_RUTA])
+
+
+AUDITA = "TestAuditoria."
+
+
+def audit(mutante, ancla, reemplazo, tests):
+    return ("auditoría contra inputs reales (AC-074.2)", mutante, FILTRO, [(ancla, reemplazo)],
+            [AUDITA + t for t in tests])
 
 
 # (guarda, mutante, archivo, [(ancla, reemplazo)], [tests que lo cazan])
@@ -134,11 +148,92 @@ MUTANTES = [
        "    while IFS= read -r p; do case \"$p\" in *.cmake) ;; *) RC=0 ;; esac; done"
        " < <(sed -n '/^toca código nativo/,$ s/^  //p' <<<\"$OUT\")\nfi\nexit \"$RC\"")],
      [SH]),
+    audit("la auditoría ignora el rc de ninja",
+          'if rc != 0:\n                    rojos.append(_rojo("herramienta falló", "ninja', 'if False:\n                    rojos.append(_rojo("herramienta falló", "ninja',
+          ["test_rc_de_ninja_distinto_de_cero_es_rojo"]),
+    audit("la auditoría ignora el rc de Gradle",
+          'if rc != 0:\n            rojos.append(_rojo("herramienta falló", "gradle', 'if False:\n            rojos.append(_rojo("herramienta falló", "gradle',
+          ["test_rc_de_gradle_distinto_de_cero_es_rojo"]),
+    audit("sin mínimo por herramienta",
+          '        if n < minimo:\n            rojos.append(', '        if False:\n            rojos.append(',
+          ["test_por_debajo_del_minimo_es_rojo"]),
+    audit("sin mínimo por carpeta de build",
+          '            if n < minimo:\n                rojos.append(', '            if False:\n                rojos.append(',
+          ["test_por_debajo_del_minimo_es_rojo"]),
+    audit("inventario vacío = verde",
+          'if not crudas:\n                    rojos.append(_rojo("inventario vacío", "ninja', 'if False:\n                    rojos.append(_rojo("inventario vacío", "ninja',
+          ["test_inventario_vacio_es_rojo"]),
+    audit(".ninja_deps ausente = verde",
+          "if not os.path.isfile(deps) or os.path.getsize(deps) == 0:", "if False:",
+          ["test_ninja_deps_ausente_es_rojo"]),
+    audit("build dir esperado ausente = verde",
+          "if len(dirs) < min_dirs:", "if False:",
+          ["test_un_build_dir_esperado_ausente_es_rojo"]),
+    audit("no cruza con git ls-files (un generado bajo tests/ da falso rojo y cuenta para el mínimo)",
+          "(a_ruta_del_repo(raiz, d, c) for c in crudas) if r in rastreados}", "(a_ruta_del_repo(raiz, d, c) for c in crudas) if r}",
+          ["test_los_generados_no_cuentan_ni_dan_falso_rojo", "test_fuera_del_repo_no_cuenta"]),
+    audit("la auditoría no consulta la tabla (ruta excluida = verde)",
+          'if celda not in celdas:\n                    rojos.append(_rojo("ruta excluida', 'if False:\n                    rojos.append(_rojo("ruta excluida',
+          ["test_una_ruta_excluida_que_es_input_es_rojo_y_se_nombra", "test_un_input_de_gradle_excluido_es_rojo"]),
+    audit("tree_stamp sin exclusión (git lee todo el árbol)",
+          "if procs <= excluidos:", "if False:",
+          ["test_tree_stamp_queda_excluido_por_nombre"]),
+    audit("una lectura no declarada se acepta",
+          "if not any(r.fullmatch(rel) for r, _q in declaradas):", "if False:",
+          ["test_la_lectura_trazada_no_declarada_es_rojo"]),
+    audit("una traza de una corrida roja se acepta",
+          'if cab.get("rc") != "0":', "if False:",
+          ["test_la_traza_tiene_que_ser_valida"]),
+    audit("una traza de ctest suelto se acepta (no es el punto de entrada real)",
+          'if ENTRADA_DE_LA_SUITE not in cab.get("comando", ""):', "if False:",
+          ["test_la_traza_tiene_que_ser_valida"]),
 ]
 
 
 class ErrorDelCorredor(Exception):
     pass
+
+KTS = "build-logic/convention/src/main/kotlin/KmpNativeConventionPlugin.kt"
+D19 = ('exclude("**/*.md", "**/tests/**")', 'exclude("**/tests/**")')
+GUARDA_D19 = "inputs declarados = inputs reales (D19)"
+NOMBRE_D19 = "`**/*.md` de vuelta como input de buildIosNativeLib"
+
+
+def _auditar_ios(repo):
+    p = subprocess.run([sys.executable, os.path.join(AQUI, FILTRO), "--formato", "json", "--auditar", "ios",
+                        "--raiz", repo], cwd=repo, capture_output=True, text=True, timeout=1800)
+    try:
+        return p.returncode, json.loads(p.stdout), p.stdout + p.stderr
+    except ValueError:
+        raise ErrorDelCorredor("`--auditar ios` no dio un JSON (rc %d): %s" % (p.returncode, (p.stdout + p.stderr)[-800:]))
+
+
+def mutante_d19():
+    """Una fila (guarda, mutante, cae) sobre el repo REAL; el archivo vuelve a su lugar pase lo que pase."""
+    repo = os.path.dirname(AQUI)
+    ruta = os.path.join(repo, KTS)
+    rc, _, salida = _auditar_ios(repo)
+    if rc != 0:
+        raise ErrorDelCorredor("`--auditar ios` tiene que dar verde sin mutar (rc %d):\n%s" % (rc, salida[-1500:]))
+    with open(ruta, "rb") as f:
+        original = f.read()
+    texto = original.decode("utf-8")
+    if D19[0] not in texto:
+        raise ErrorDelCorredor("mutante D19: el ancla %r no está en %s" % (D19[0], KTS))
+    try:
+        with open(ruta, "wb") as f:
+            f.write(texto.replace(*D19).encode("utf-8"))
+        rc, d, salida = _auditar_ios(repo)
+    finally:
+        with open(ruta, "wb") as f:
+            f.write(original)
+    if subprocess.run(["git", "diff", "--quiet", "--", KTS], cwd=repo).returncode != 0:
+        raise ErrorDelCorredor("%s quedó distinto después del mutante D19: restauralo a mano" % KTS)
+    mds = sorted(x["ruta"] for x in d["rojos"] if x.get("ruta", "").endswith(".md")
+                 and x["ruta"].startswith("audio/src/main/cpp/") and x.get("fuente") == "gradle")
+    print("mutante D19: rc %d, %d rutas .md nombradas, p. ej. %s" % (rc, len(mds), mds[:2]))
+    return rc == 1 and bool(mds)
+
 
 
 def preparar(destino):
@@ -180,7 +275,10 @@ def mutar(tmp, i, mutante):
     return caen
 
 
-def main():
+def main(argv):
+    if argv not in ([], ["--con-gradle"]):
+        print("uso: mutate-affected-gates.py [--con-gradle]", file=sys.stderr)
+        return 2
     tmp = tempfile.mkdtemp(prefix="wma-mutate-ag.")
     try:
         base = os.path.join(tmp, "base", "scripts")
@@ -212,8 +310,20 @@ def main():
             print("| %s | %s | %s |" % (guarda, nombre, ", ".join(caen) if caen else "NINGUNO (sobrevivió)"))
             if not caen:
                 sobrevivientes.append(nombre)
+        total = len(MUTANTES)
+        if argv:
+            try:
+                cae = mutante_d19()
+            except ErrorDelCorredor as e:
+                print("ERROR del corredor: %s" % e, file=sys.stderr)
+                return 2
+            total += 1
+            print("| %s | %s | --auditar ios (rojo nombrando el .md) |" % (GUARDA_D19, NOMBRE_D19) if cae else
+                  "| %s | %s | NINGUNO (sobrevivió) |" % (GUARDA_D19, NOMBRE_D19))
+            if not cae:
+                sobrevivientes.append(NOMBRE_D19)
         print("\n%d mutantes, %d rojos, %d sobrevivieron" % (
-            len(MUTANTES), len(MUTANTES) - len(sobrevivientes), len(sobrevivientes)))
+            total, total - len(sobrevivientes), len(sobrevivientes)))
         for nombre in sobrevivientes:
             print("SOBREVIVIÓ: %s" % nombre, file=sys.stderr)
         return 1 if sobrevivientes else 0
@@ -222,4 +332,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
