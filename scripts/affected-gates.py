@@ -24,6 +24,8 @@
 #   2  uso (argparse)
 # Con --nativa: 0 toca código nativo, 1 no toca, 3 indeterminado, 2 uso.
 # Con --auditar (AC-074.2): 0 verde, 1 rojo (con la lista), 2 uso.
+# En todos los modos, una salida que no se pudo escribir (stdout cerrado, una codificación que no
+# tiene la ruta) es 3: nunca 0 ni 1, que dirían «no toca» o «verde» sin haber dicho nada.
 # ============================================================================
 import argparse
 import fnmatch
@@ -31,6 +33,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,7 +60,7 @@ LISTA_CERRADA = (
     "check-test-waits.py",
     # sus datos propios
     "mechanism-callers-baseline.txt", "rt-safety-baseline.txt", "rt-coverage-baseline.txt",
-    "cpp-portability-baseline.txt", "literal-rate-baseline.txt", "jni-preinit-config.txt",
+    "cpp-portability-baseline.txt", "literal-rate-baseline.txt",
 )
 
 _CPP_LINUX_Y_MACOS = ("cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "cpp-tests-macos")
@@ -113,6 +116,8 @@ LECTURAS_EN_CORRIDA = (
      "check-windows-not-run.py recorre todo tests/ (fuzz, hostjni, windows-not-run.txt) antes de compilar"),
     ("scripts/check-windows-not-run.py", _CPP_LINUX_Y_MACOS, "run-cpp-tests.sh lo corre antes de compilar"),
     ("docs/tuner/accuracy_contract.md", _CPP_LINUX_Y_MACOS, "los tests de analysis"),
+    ("scripts/jni-preinit-config.txt", ("build",),
+     "PreInitConfigJniTest.kt (androidUnitTest) lo lee al correr; no es dato sólo de lints (D29)"),
     ("scripts/smoke-device-fixtures/**", ("build", "ios"), "build-harness.sh (smoke-device.sh)"),
     ("scripts/smoke-device-fixtures/*/harness-smoke.txt", _CPP_LINUX_Y_MACOS,
      "analysis/tests/test_noise_control.cpp"),
@@ -172,14 +177,65 @@ def en_orden(celdas):
     return [c for c in CELDAS if c in set(celdas)]
 
 
+_ESCAPES_PROPS = {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}
+
+
+def _desescapar(texto):
+    out, i = [], 0
+    while i < len(texto):
+        c = texto[i]
+        if c != "\\" or i + 1 >= len(texto):
+            out.append(c)
+            i += 1
+        elif texto[i + 1] == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", texto[i + 2:i + 6]):
+            out.append(chr(int(texto[i + 2:i + 6], 16)))
+            i += 6
+        else:
+            out.append(_ESCAPES_PROPS.get(texto[i + 1], texto[i + 1]))
+            i += 2
+    return "".join(out)
+
+
+def _propiedades(texto):
+    """Como java.util.Properties: [(clave, valor)] en orden. Comentarios `#`/`!`, continuación con
+    barra final impar, clave hasta el primer `=`, `:` o blanco sin escapar, un separador opcional."""
+    blancos, logicas, i = " \t\f", [], 0
+    lineas = texto.splitlines()
+    while i < len(lineas):
+        linea = lineas[i].lstrip(blancos)
+        i += 1
+        if not linea or linea[0] in "#!":
+            continue
+        while (len(linea) - len(linea.rstrip("\\"))) % 2 == 1 and i < len(lineas):
+            linea = linea[:-1] + lineas[i].lstrip(blancos)
+            i += 1
+        if (len(linea) - len(linea.rstrip("\\"))) % 2 == 1:
+            linea = linea[:-1]
+        j = 0
+        while j < len(linea) and linea[j] not in blancos + "=:":
+            j += 2 if linea[j] == "\\" else 1
+        resto = linea[j:].lstrip(blancos)
+        if resto[:1] in ("=", ":"):
+            resto = resto[1:].lstrip(blancos)
+        logicas.append((_desescapar(linea[:j]), _desescapar(resto)))
+    return logicas
+
+
+def _version_de(texto):
+    """(valor de la última `version`, ¿hay más de una?)."""
+    valores = [v for k, v in _propiedades(texto) if k == "version"]
+    return (valores[-1] if valores else None), len(valores) > 1
+
+
 def version_cambiada(viejo, nuevo):
-    """¿Cambió la línea `version=` entre dos textos de gradle.properties?"""
-    def version(texto):
-        for linea in texto.splitlines():
-            if linea.startswith("version="):
-                return linea.rstrip()
-        return None
-    return version(viejo) != version(nuevo)
+    """¿Cambió `version` entre dos textos de gradle.properties? Una clave duplicada en cualquier lado
+    es «sí» (fail-closed): cuál gana depende de quien lea."""
+    (v1, dup1), (v2, dup2) = _version_de(viejo), _version_de(nuevo)
+    return dup1 or dup2 or v1 != v2
+
+
+def es_gradle_properties(ruta):
+    return ruta == "gradle.properties" or ruta.endswith("/gradle.properties")
 
 
 def clasificar(rutas, version_cambiada=False, modo=None, merge_base=None):
@@ -187,7 +243,7 @@ def clasificar(rutas, version_cambiada=False, modo=None, merge_base=None):
     entradas, union = [], set()
     for ruta in sorted(set(rutas)):
         nombre, celdas, nativa = regla_de(ruta)
-        if version_cambiada and ruta == "gradle.properties":
+        if version_cambiada and es_gradle_properties(ruta):
             nombre = REGLA_RELEASE
         union.update(celdas)
         entradas.append({"ruta": ruta, "celdas": en_orden(celdas), "regla": nombre, "nativa": nativa})
@@ -216,10 +272,10 @@ class Indeterminado(Exception):
     pass
 
 
-def _git(cwd, *args):
+def _git(cwd, *args, env=None):
     cmd = "git " + " ".join(args)
     try:
-        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, env=env)
     except OSError as e:
         raise Indeterminado("no se pudo ejecutar `%s`: %s" % (cmd, e))
     if p.returncode != 0:
@@ -247,21 +303,40 @@ def _merge_base(cwd, base, head):
     return _git(cwd, "merge-base", base, head).strip()
 
 
-def _gradle_properties(cwd, rev):
-    """El texto de gradle.properties en `rev`, o "" si ahí no existe."""
-    if not _git(cwd, "ls-tree", "-z", rev, "--", "gradle.properties"):
+def _gradle_properties(cwd, rev, ruta="gradle.properties"):
+    """El texto de `ruta` en `rev`, o "" si ahí no existe."""
+    if not _git(cwd, "ls-tree", "-z", rev, "--", ruta):
         return ""
-    return _git(cwd, "show", rev + ":gradle.properties")
+    return _git(cwd, "show", rev + ":" + ruta)
 
 
-def _leer_arbol(top):
+def _gradle_properties_indice(cwd, ruta):
+    if not _git(cwd, "ls-files", "-z", "--stage", "--", ruta):
+        return ""
+    return _git(cwd, "show", ":0:" + ruta)
+
+
+def _leer_arbol(top, ruta="gradle.properties"):
     try:
-        with open(top + "/gradle.properties", encoding="utf-8") as f:
+        with open(os.path.join(top, ruta), encoding="utf-8") as f:
             return f.read()
     except FileNotFoundError:
         return ""
     except (OSError, UnicodeDecodeError) as e:
-        raise Indeterminado("no se pudo leer gradle.properties: %s" % e)
+        raise Indeterminado("no se pudo leer %s: %s" % (ruta, e))
+
+
+def huella_arbol(raiz):
+    """El tree-id de todo lo que el árbol de trabajo tiene (contenido y modo de lo trackeado y de los
+    untracked no ignorados), con un índice temporal VACÍO: `add -A` lee el disco, no un índice previo
+    (que podría traer skip-worktree o contenido viejo), y el índice real no se toca."""
+    tmp = tempfile.mkdtemp(prefix="wma-huella-")
+    try:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"))
+        _git(raiz, "add", "-A", env=env)
+        return _git(raiz, "write-tree", env=env).strip()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def calcular_rango(base, head, cwd="."):
@@ -269,8 +344,8 @@ def calcular_rango(base, head, cwd="."):
     base_sha, head_sha = _commit(cwd, base), _commit(cwd, head)
     mb = _merge_base(cwd, base_sha, head_sha)
     rutas = _nul(_git(cwd, *DIFF, mb, head_sha))
-    cambio = "gradle.properties" in rutas and version_cambiada(
-        _gradle_properties(cwd, mb), _gradle_properties(cwd, head_sha))
+    cambio = any(version_cambiada(_gradle_properties(cwd, mb, r), _gradle_properties(cwd, head_sha, r))
+                 for r in rutas if es_gradle_properties(r))
     return clasificar(rutas, cambio, "rango", mb[:12])
 
 
@@ -278,11 +353,14 @@ def calcular_arbol(base, cwd="."):
     top = _toplevel(cwd)
     base_sha, head_sha = _commit(top, base), _commit(top, "HEAD")
     mb = _merge_base(top, base_sha, head_sha)
+    # La unión del árbol, el índice y los untracked: superconjunto de lo que compila el gate (el árbol).
     rutas = _nul(_git(top, *DIFF, mb))
+    indice = _nul(_git(top, *DIFF, "--cached", mb))
     nuevos = _nul(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
-    rutas = sorted(set(rutas + nuevos))
-    cambio = "gradle.properties" in rutas and version_cambiada(
-        _gradle_properties(top, mb), _leer_arbol(top))
+    rutas = sorted(set(rutas + indice + nuevos))
+    cambio = any(version_cambiada(_gradle_properties(top, mb, r), _leer_arbol(top, r))
+                 or version_cambiada(_gradle_properties(top, mb, r), _gradle_properties_indice(top, r))
+                 for r in rutas if es_gradle_properties(r))
     return clasificar(rutas, cambio, "arbol", mb[:12])
 
 
@@ -514,6 +592,15 @@ def auditar_traza(celda, raiz, rastreados, carpetas, conocidas, archivo):
                            fuente="traza"))
     if cab.get("raiz") != raiz:
         rojos.append(_rojo("traza inválida", "la traza es de otra raíz: %r" % cab.get("raiz"), fuente="traza"))
+    try:
+        actual = huella_arbol(raiz)
+    except Indeterminado as e:
+        rojos.append(_rojo("traza inválida", "no se pudo fijar la huella del árbol actual: %s" % e, fuente="traza"))
+    else:
+        if cab.get("arbol") != actual:
+            rojos.append(_rojo("traza inválida", "la traza no es de este árbol: huella %r y el árbol actual da %r "
+                               "(se trazó otro contenido: volver a correr --trazar)" % (cab.get("arbol"), actual),
+                               fuente="traza"))
     excluidos = {p for _n, procs in EXCLUIDAS_DE_LA_TRAZA for p in procs}
     leidas, excluidas = {}, 0
     for abs_, procs in lecturas.items():
@@ -606,22 +693,22 @@ def auditar(celdas, raiz, traza=None, sin_gradle=False, sin_traza=False):
 
 
 def humano_auditoria(r):
-    lineas = ["auditoría AC-074.2: %s  (raíz %s)" % (r["estado"].upper(), r["raiz"])]
+    lineas = ["auditoría AC-074.2: %s  (raíz %s)" % (r["estado"].upper(), esc(r["raiz"]))]
     for c in r["celdas"]:
         lineas.append("celda %s: %s" % (c["celda"], c["estado"]))
         for rel, d in sorted(c["carpetas"].items()):
-            lineas.append("  carpeta %s: %d rutas (mínimo %d)" % (rel, d["rutas"], d["minimo"]))
+            lineas.append("  carpeta %s: %d rutas (mínimo %d)" % (esc(rel), d["rutas"], d["minimo"]))
         for f, d in sorted(c["herramientas"].items()):
             lineas.append("  %s: %d rutas (mínimo %d)" % (f, d["rutas"], d["minimo"]))
         if "traza" in c["herramientas"]:
             lineas.append("  tests corridos por la suite: %s (mínimo %d)" % (c["tests"], AUDITORIA[c["celda"]]["tests"]))
             lineas.append("  traza: %d lecturas excluidas por nombre: %s"
                           % (c["traza_excluidas"], "; ".join(c["excluidas_de_la_traza"])))
-        lineas += ["  aviso: " + a for a in c["avisos"]]
+        lineas += ["  aviso: " + esc(a) for a in c["avisos"]]
     if r["rojos"]:
         lineas.append("ROJOS (%d):" % len(r["rojos"]))
         for x in r["rojos"]:
-            lineas.append("  [%s] %s: %s" % (x.get("celda", "-"), x["tipo"], x["detalle"]))
+            lineas.append("  [%s] %s: %s" % (x.get("celda", "-"), x["tipo"], esc(x["detalle"])))
     lineas.append("NO CUBRE:")
     for c in r["celdas"]:
         lineas += ["  [%s] %s" % (c["celda"], n) for n in c["no_cubre"]]
@@ -630,6 +717,7 @@ def humano_auditoria(r):
 
 def trazar(raiz, comando, salida):
     """Corre `comando` bajo sandbox-exec con las lecturas de `raiz` reportadas y escribe la traza."""
+    antes = huella_arbol(raiz)
     perfil = ('(version 1)\n(allow default)\n(allow file-read* (with report) (subpath "%s"))\n'
               % raiz.replace("\\", "\\\\").replace('"', '\\"'))
     fd, ruta_perfil = tempfile.mkstemp(suffix=".sb", prefix="wma-traza-")
@@ -653,6 +741,9 @@ def trazar(raiz, comando, salida):
                        capture_output=True, text=True, errors="replace")
     if p.returncode != 0:
         raise Indeterminado("`log show` salió con %d: %s" % (p.returncode, p.stderr.strip()[:200]))
+    despues = huella_arbol(raiz)
+    if despues != antes:
+        raise Indeterminado("el árbol cambió durante la corrida trazada (%s -> %s): la traza no sería de un árbol" % (antes, despues))
     m = RX_TESTS.findall("".join(salida_del_comando))
     corridos = m[-1] if m else "?"
     rx = re.compile(r"Sandbox: (\S+)\(\d+\) allow file-read-data (/.*)$")
@@ -662,8 +753,8 @@ def trazar(raiz, comando, salida):
         if m:
             lecturas.setdefault(m.group(2), set()).add(m.group(1))
     with open(salida, "w", encoding="utf-8") as f:
-        f.write("%s\n# raiz: %s\n# comando: %s\n# rc: %d\n# tests: %s\n"
-                % (TRAZA_VERSION, raiz, " ".join(comando), rc, corridos))
+        f.write("%s\n# raiz: %s\n# arbol: %s\n# comando: %s\n# rc: %d\n# tests: %s\n"
+                % (TRAZA_VERSION, raiz, despues, " ".join(comando), rc, corridos))
         for r in sorted(lecturas):
             f.write("%s\t%s\n" % (r, ",".join(sorted(lecturas[r]))))
     print("traza: %d rutas leídas bajo %s, comando rc %d, tests corridos %s -> %s"
@@ -674,29 +765,40 @@ def trazar(raiz, comando, salida):
 # ---------------------------------------------------------------------------
 # Salida.
 # ---------------------------------------------------------------------------
+_ESCAPES_SALIDA = {"\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+
+
+def esc(texto):
+    """Una ruta (o lo que la nombra) para la salida humana: sin caracteres de control, que podrían
+    inyectar una línea falsa (`celdas: lints`) para quien la lee con grep o sed."""
+    return "".join(_ESCAPES_SALIDA.get(c) or ("\\x%02x" % ord(c) if ord(c) < 32 or 0x7f <= ord(c) < 0xa0
+                                              else "\\u%04x" % ord(c) if c in "\u2028\u2029" else c)
+                   for c in texto)
+
+
 def humano(r):
     lineas = ["estado: " + r["estado"]]
     if r["motivo"]:
-        lineas.append("motivo: " + r["motivo"])
+        lineas.append("motivo: " + esc(r["motivo"]))
     lineas += ["modo: %s" % r["modo"],
                "merge-base: %s" % (r["merge_base"] or "-"),
                "release: %s" % ("sí" if r["release"] else "no"),
                "celdas: " + " ".join(r["celdas"]),
                "rutas (%d):" % len(r["rutas"])]
     for e in r["rutas"]:
-        lineas.append("  %s -> %s [%s%s]" % (e["ruta"], " ".join(e["celdas"]), e["regla"],
+        lineas.append("  %s -> %s [%s%s]" % (esc(e["ruta"]), " ".join(e["celdas"]), e["regla"],
                                              ", nativa" if e["nativa"] else ""))
     return "\n".join(lineas) + "\n"
 
 
 def humano_nativa(r, base):
     """El formato de touches-native.sh (MINI-056), que su consumidor conserva."""
-    lineas = ["paths mirados (%d) contra el merge-base %s con %s:" % (len(r["rutas"]), r["merge_base"], base)]
-    lineas += ["  " + e["ruta"] for e in r["rutas"]]
+    lineas = ["paths mirados (%d) contra el merge-base %s con %s:" % (len(r["rutas"]), r["merge_base"], esc(base))]
+    lineas += ["  " + esc(e["ruta"]) for e in r["rutas"]]
     nativas = [e["ruta"] for e in r["rutas"] if e["nativa"]]
     if nativas:
         lineas.append("toca código nativo (%d):" % len(nativas))
-        lineas += ["  " + p for p in nativas]
+        lineas += ["  " + esc(p) for p in nativas]
     else:
         lineas.append("no toca código nativo")
     return "\n".join(lineas) + "\n"
@@ -771,6 +873,21 @@ def _validar(p, a, comando):
             p.error("--arbol mira HEAD: no admite --head")
 
 
+def _emitir(texto):
+    """Escribe la salida; False si no se pudo (stdout cerrado, codificación sin la ruta...)."""
+    try:
+        sys.stdout.write(texto)
+        sys.stdout.flush()
+    except (OSError, ValueError) as e:  # UnicodeEncodeError es ValueError
+        print("affected-gates: no se pudo escribir la salida: %s" % e, file=sys.stderr)
+        try:  # sin esto, Python vuelve a volcar el buffer al salir y cambia el rc
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+        return False
+    return True
+
+
 def _main_auditoria(a, comando):
     try:
         raiz = os.path.realpath(a.raiz) if a.raiz else os.path.realpath(_toplevel("."))
@@ -780,15 +897,15 @@ def _main_auditoria(a, comando):
     if a.trazar:
         try:
             return trazar(raiz, comando, a.salida)
-        except (Indeterminado, OSError) as e:
+        except (Indeterminado, OSError, ValueError) as e:
             print("affected-gates: la traza falló: %s" % e, file=sys.stderr)
             return RC_ROJO
     celdas = CELDAS_AUDITADAS if a.auditar == "todas" else (a.auditar,)
     r = auditar(celdas, raiz, a.traza, a.sin_gradle, a.sin_traza)
-    if a.formato == "json":
-        sys.stdout.write(json.dumps(r, ensure_ascii=False, indent=2, default=sorted) + "\n")
-    else:
-        sys.stdout.write(humano_auditoria(r))
+    texto = (json.dumps(r, ensure_ascii=False, indent=2, default=sorted) + "\n" if a.formato == "json"
+             else humano_auditoria(r))
+    if not _emitir(texto):
+        return RC_INDETERMINADO
     return RC_ROJO if r["estado"] == "rojo" else 0
 
 
@@ -818,11 +935,13 @@ def main(argv=None):
         traceback.print_exc()
         r = indeterminado("error interno: %s" % e, modo)
     if a.formato == "json":
-        sys.stdout.write(json.dumps(r, ensure_ascii=False, indent=2) + "\n")
+        texto = json.dumps(r, ensure_ascii=False, indent=2) + "\n"
     elif a.nativa and r["estado"] == "decidido" and modo != "rutas":
-        sys.stdout.write(humano_nativa(r, a.base))
+        texto = humano_nativa(r, a.base)
     else:
-        sys.stdout.write(humano(r))
+        texto = humano(r)
+    if not _emitir(texto):
+        return RC_INDETERMINADO
     if r["estado"] == "indeterminado":
         return RC_INDETERMINADO
     if a.nativa:
