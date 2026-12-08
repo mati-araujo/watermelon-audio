@@ -375,6 +375,10 @@ gate_guardrails() {
     step guardrails callers       python3 scripts/check-mechanism-callers.py || return 1
     step guardrails doc-self      python3 scripts/check-doc-counts.py --self-test || return 1
     step guardrails doc-counts    python3 scripts/check-doc-counts.py || return 1
+    # Las rutas de los docs VIGENTES existen en git (los congelados llevan su marca y no
+    # se miran). Source-only; --self-test primero, misma razon que arriba.
+    step guardrails doc-links-self python3 scripts/check-doc-links.py --self-test || return 1
+    step guardrails doc-links     python3 scripts/check-doc-links.py || return 1
     # REQ-025 — la FIRMA del cruce JNI, no solo el nombre. Va en guardrails y no en
     # `build` porque es source-only: no necesita .so ni NDK, al reves que su primo
     # check-jni-symbols. El --self-test primero, misma razon que los de arriba.
