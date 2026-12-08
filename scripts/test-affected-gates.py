@@ -585,6 +585,15 @@ class TestCliRango(unittest.TestCase):
         self.assertFalse(d["release"])
         self.assertEqual(d["celdas"], TODAS)
 
+    def test_la_version_se_compara_contra_el_merge_base_y_no_contra_la_base(self):
+        # AC-074.1 (merge-base, no dos puntos). Atrapa: leer `version=` de la punta de master
+        # cuando la rama SÍ toca gradle.properties: master subió la versión después de la
+        # bifurcación y la rama sólo cambió jvmargs; con la base en vez del merge-base,
+        # un PR común aparenta ser un release (el PR 407 con otra puerta de entrada).
+        self.r.escribir("gradle.properties", GP.replace("-Xmx1g", "-Xmx2g"))
+        self.r.commit("jvmargs")
+        self.assertFalse(self.rango()["release"])
+
     def test_head_explicito_es_el_que_se_mira(self):
         # Atrapa: ignorar --head y mirar siempre HEAD (y el árbol).
         self.r.escribir("docs/y.md")
@@ -745,6 +754,16 @@ class TestCliArbol(unittest.TestCase):
         d = self.arbol()
         self.assertEqual(rutas_de(d), {KT, "docs/A.kt.txt"})
         self.assertEqual(d["celdas"], celdas("lints", "build", "ios"))
+
+    def test_la_version_del_arbol_se_compara_contra_el_merge_base(self):
+        # AC-074.1. Atrapa: comparar `version=` del árbol contra la punta de master (que subió
+        # la versión) cuando el cambio sin commitear es otra línea de gradle.properties.
+        self.r.escribir("gradle.properties", GP.replace("-Xmx1g", "-Xmx2g"))
+        d = self.arbol()
+        self.assertEqual(rutas_de(d), {"gradle.properties"})
+        self.assertFalse(d["release"])
+        self.r.escribir("gradle.properties", GP.replace("version=1.0.0", "version=1.0.1"))
+        self.assertTrue(self.arbol()["release"])
 
     def test_commits_de_la_rama_mas_arbol(self):
         self.r.escribir("docs/y.md")
