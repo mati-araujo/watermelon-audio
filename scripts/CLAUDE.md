@@ -167,6 +167,9 @@ camino critico de un PR atestado (`local_first.md` §2).
 - `check-tsf-load-alloc.py` (REQ-048 S5, D12): todo `TSF_MALLOC`/`TSF_REALLOC` de `tsf.h` vive en `tsf_budget_malloc`/`tsf_budget_realloc` o en una funcion de `OUTSIDE_LOAD` (copia, voces, canales; por NOMBRE, no por linea); una reserva de la carga fuera del envoltorio no la ve ningun limite. Trinquete en las dos direcciones.
 - `check-doc-counts.py` (REQ-021): la tabla «Conteos medidos» del `CLAUDE.md` raiz. Lee el bloque
   entre sus marcas `BEGIN/END conteos-medidos`: no lo muevas de archivo.
+- `check-doc-links.py`: los enlaces relativos y las rutas en backticks (`docs/`, `scripts/`, `audio/`, `harness/`, `.github/`) de
+  los docs VIGENTES existen en `git ls-files`. No mira los marcados «Histórico — congelado»/«Propuesta previa» ni la
+  correspondencia (`docs/engine/`, `docs/tuner/`); el alcance y las salidas de build exceptuadas están en el script.
 - `check-no-ui-in-library.sh` (WA-5.5): ver `harness/CLAUDE.md`.
 - `check-literal-rate.py` (REQ-006.4): ningun subsistema se prepara con un sample rate LITERAL.
 - `check-ituner-implementations.py` (MINI-004): `TunerContractTest` ejerce TODA implementacion
