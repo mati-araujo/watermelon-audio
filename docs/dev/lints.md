@@ -84,7 +84,7 @@ Cada `sleep_for` es una de cuatro cosas:
 
 Una espera de presencia no se arregla agrandando el sleep: alcanza en la máquina de desarrollo y se queda
 corta en el runner. Por qué sincronizar con una duración y afirmar después está prohibido:
-`audio/src/main/cpp/CLAUDE.md`.
+[motor-cpp.md](motor-cpp.md).
 
 ### `check-time-dependence.sh`
 
