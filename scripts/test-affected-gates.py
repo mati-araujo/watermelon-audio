@@ -33,6 +33,8 @@ import unittest
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(AQUI)
+# El corredor de mutantes corre una copia de scripts/ fuera de git: el repo real lo fija él.
+REPO_REAL = os.environ.get("AFFECTED_GATES_REPO") or REPO
 SCRIPT = os.environ.get("AFFECTED_GATES") or os.path.join(AQUI, "affected-gates.py")
 BANCO = os.path.join(AQUI, "affected-gates-banco.json")
 
@@ -315,6 +317,25 @@ class TestTablaRutaCeldas(unittest.TestCase):
     """Atrapa: un glob que se ensancha o se angosta, una precedencia al reves, el
     default que deja de ser «todas», una celda fuera del orden fijo."""
 
+    def test_lo_que_se_lee_en_corrida_lo_da_la_tabla_para_cada_celda_que_declara(self):
+        # AC-074.2. Atrapa: una entrada de LECTURAS_EN_CORRIDA más ancha que la tabla (`cpp/*/tests/**`
+        # tomaba el README.md de usb/tests, que es prosa) o que declara una celda que REGLAS no da:
+        # la auditoría acepta como «leída por la celda» algo que la tabla no corre.
+        m = modulo()
+        p = subprocess.run(["git", "ls-files", "-z"], cwd=REPO_REAL, env=_env(), capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rastreados = [r for r in p.stdout.split("\0") if r]
+        self.assertGreater(len(rastreados), 500)
+        for glob, celdas, quien in m.LECTURAS_EN_CORRIDA:
+            rx = m._glob_a_regex(glob)
+            tomadas = [r for r in rastreados if rx.fullmatch(r)]
+            with self.subTest(entrada=glob):
+                self.assertTrue(tomadas, "la entrada no matchea ningún archivo trackeado: %s" % glob)
+                for ruta in tomadas:
+                    dadas = m.regla_de(ruta)[1]
+                    self.assertTrue(set(celdas) <= set(dadas),
+                                    "%s: la entrada «%s» declara %s y la tabla da %s" % (ruta, glob, list(celdas), list(dadas)))
+
     def test_cada_ruta_da_sus_celdas_y_su_marca_nativa(self):
         m = modulo()
         for ruta, esperadas, nativa in CASOS:
@@ -461,6 +482,19 @@ class TestCliRutas(unittest.TestCase):
         self.sin_git = os.path.realpath(tempfile.mkdtemp(prefix="wma-ag-sin-git."))
         self.addCleanup(shutil.rmtree, self.sin_git, True)
 
+    def test_una_ruta_no_normalizada_es_error_de_uso(self):
+        # AC-074.1. Atrapa: `./docs/tuner/accuracy_contract.md` clasificada como prosa (cae a `**/*.md`,
+        # sólo lints) en vez de la regla de su ruta: el test de analysis no correría.
+        for ruta in ("./docs/tuner/accuracy_contract.md", "docs/./x.md", "../x.md", "docs/../x.md",
+                     "/docs/x.md", "docs//x.md", "docs/x.md/", ".", "..", ""):
+            with self.subTest(ruta=ruta):
+                rc, out, err = correr_cli(["--rutas", "docs/x.md", ruta], self.sin_git)
+                self.assertEqual(rc, 2, out + err)
+                self.assertEqual(out, "")
+                self.assertIn(repr(ruta), err)
+        rc, _, _ = correr_cli(["--rutas", "docs/x.md", ".github/x.yml", "a..b/c.kt"], self.sin_git)
+        self.assertEqual(rc, 0)
+
     def test_json_trae_el_contrato_completo(self):
         d = json_de(self, 0, ["--rutas", "docs/x.md", "audio/src/commonMain/kotlin/A.kt", CPP],
                     self.sin_git)
@@ -595,6 +629,17 @@ class TestCliRango(unittest.TestCase):
         self.r.escribir("gradle.properties", GP.replace("-Xmx1g", "-Xmx2g"))
         self.r.commit("jvmargs")
         self.assertFalse(self.rango()["release"])
+
+    def test_desde_un_subdirectorio_la_version_y_las_rutas_son_las_del_toplevel(self):
+        # AC-074.1. Atrapa: `git ls-tree` es relativo al cwd; corrido desde docs/ no ve gradle.properties
+        # y un PR de release da `release: false` (sólo las celdas de sus rutas: un release sin gates).
+        self.r.escribir("gradle.properties", GP.replace("version=1.0.0", "version=1.0.1"))
+        self.r.escribir("docs/y.md")
+        self.r.commit("release")
+        d = json_de(self, 0, ["--base", "master"], os.path.join(self.r.d, "docs"))
+        self.assertTrue(d["release"])
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertEqual(rutas_de(d), {"gradle.properties", "docs/y.md"})
 
     def test_head_explicito_es_el_que_se_mira(self):
         # Atrapa: ignorar --head y mirar siempre HEAD (y el árbol).
@@ -1057,10 +1102,13 @@ class Auditoria:
         with open(os.path.join(d, "fake-%s.txt" % herramienta), "w", encoding="utf-8") as f:
             f.write(texto)
 
-    def traza(self, extra=(), rc=0, comando="bash scripts/run-cpp-tests.sh", raiz=None, nombre="traza.txt"):
+    def traza(self, extra=(), rc=0, comando="bash scripts/run-cpp-tests.sh", raiz=None, nombre="traza.txt",
+              tests="2481"):
         ruta = os.path.join(self.bin, nombre)
         with open(ruta, "w", encoding="utf-8") as f:
             f.write("# wma-traza 1\n# raiz: %s\n# comando: %s\n# rc: %s\n" % (raiz or self.d, comando, rc))
+            if tests is not None:
+                f.write("# tests: %s\n" % tests)
             for r in self.cpps[:320]:
                 f.write("%s/%s\tc++\n" % (self.d, r))
             for r, procs in extra:
@@ -1075,6 +1123,9 @@ class Auditoria:
     @staticmethod
     def tipos(d):
         return {x["tipo"] for x in d["rojos"]}
+
+
+RC_TRAZA_SIN_LECTURAS = 1  # un comando que no leyó nada bajo la raíz: la traza vacía es rojo
 
 
 # AC-074.2
@@ -1261,9 +1312,31 @@ class TestAuditoria(unittest.TestCase):
                 d = self.rojo("cpp-tests-macos", tipo, "--traza", t)
                 self.assertEqual(len([x for x in d["rojos"] if x["tipo"] == tipo]), 1, "un rojo por causa: %s" % d["rojos"])
         with open(os.path.join(self.a.bin, "chica.txt"), "w") as f:
-            f.write("# wma-traza 1\n# raiz: %s\n# comando: bash scripts/run-cpp-tests.sh\n# rc: 0\n%s/%s\tc++\n"
+            f.write("# wma-traza 1\n# raiz: %s\n# comando: bash scripts/run-cpp-tests.sh\n# rc: 0\n# tests: 2481\n%s/%s\tc++\n"
                     % (self.a.d, self.a.d, self.a.cpps[0]))
         self.rojo("cpp-tests-macos", "por debajo del mínimo", "--traza", os.path.join(self.a.bin, "chica.txt"))
+
+    def test_la_traza_prueba_que_ctest_corrio_la_suite(self):
+        # AC-074.2. Atrapa: `run-cpp-tests.sh -R NadaCoincide` (compila todo, no corre ningún test) o
+        # una traza sin la cuenta de tests, aceptadas como prueba de lo que leen los tests.
+        casos = (("0 tests", dict(tests="0"), "por debajo del mínimo"),
+                 ("1999 tests (bajo el mínimo)", dict(tests="1999"), "por debajo del mínimo"),
+                 ("sin la cuenta", dict(tests=None), "traza inválida"),
+                 ("cuenta ilegible", dict(tests="?"), "traza inválida"),
+                 ("filtro -R", dict(comando="bash scripts/run-cpp-tests.sh -R NadaCoincide"), "traza inválida"),
+                 ("filtro -E", dict(comando="bash scripts/run-cpp-tests.sh -E Foo"), "traza inválida"),
+                 ("--timeout sin número", dict(comando="bash scripts/run-cpp-tests.sh --timeout x"), "traza inválida"),
+                 ("--timeout y un filtro", dict(comando="bash scripts/run-cpp-tests.sh --timeout 180 -R X"), "traza inválida"),
+                 ("otro intérprete", dict(comando="sh scripts/run-cpp-tests.sh"), "traza inválida"),
+                 ("envuelto", dict(comando="echo bash scripts/run-cpp-tests.sh"), "traza inválida"))
+        for i, (nombre, kw, tipo) in enumerate(casos):
+            with self.subTest(caso=nombre):
+                self.rojo("cpp-tests-macos", tipo, "--traza", self.a.traza(nombre="c%d.txt" % i, **kw))
+        for i, cmd in enumerate(("bash scripts/run-cpp-tests.sh", "bash scripts/run-cpp-tests.sh --timeout 180")):
+            with self.subTest(sana=cmd):
+                d = self.aud("cpp-tests-macos", "--traza", self.a.traza(nombre="s%d.txt" % i, comando=cmd))
+                self.assertEqual(d["rojos"], [])
+                self.assertEqual(d["celdas"][0]["tests"], 2481)
 
     def test_declarada_y_no_trazada_es_aviso_no_rojo(self):
         # Atrapa: tratar un test salteado (su lectura no aparece) como rojo, o callarlo del todo.
@@ -1278,6 +1351,7 @@ class TestAuditoria(unittest.TestCase):
         self.assertEqual(d["rojos"], [])
         por = {c["celda"]: " | ".join(c["no_cubre"]) for c in d["celdas"]}
         self.assertIn("--sin-traza", por["cpp-tests-macos"])
+        self.assertIn("bash", por["cpp-tests-macos"])  # el kernel no registra la lectura de bash de su script
         self.assertIn("--sin-gradle", por["ios"])
         self.assertIn("--sin-gradle", por["build"])
         self.assertIn("simulador", por["ios"])
@@ -1316,6 +1390,21 @@ class TestAuditoria(unittest.TestCase):
         cab, lecturas = modulo().leer_traza(salida)
         self.assertEqual(cab["rc"], "0")
         self.assertIn("cat", lecturas.get(archivo, set()), sorted(lecturas)[:5])
+        self.assertEqual(cab["tests"], "?", "sin el resumen de ctest la cuenta es ilegible, no 0")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_trazar_registra_cuantos_tests_corrio_ctest(self):
+        # AC-074.2. Atrapa: una traza que no dice cuántos tests corrieron (`-R NadaCoincide` compila
+        # todo y no corre ninguno) o que lee mal el resumen de ctest (con y sin fallos).
+        for i, (linea, esperados) in enumerate((("100% tests passed out of 2481", "2481"),
+                                                ("100% tests passed, 0 tests failed out of 12", "12"))):
+            with self.subTest(linea=linea):
+                salida = os.path.join(self.a.bin, "ct%d.txt" % i)
+                rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "/bin/echo", linea],
+                                          self.a.d)
+                self.assertEqual(rc, RC_TRAZA_SIN_LECTURAS, out + err)
+                self.assertIn(linea, out, "la salida del comando se ve, no se la come la traza")
+                self.assertEqual(modulo().leer_traza(salida)[0]["tests"], esperados)
 
 
 if __name__ == "__main__":

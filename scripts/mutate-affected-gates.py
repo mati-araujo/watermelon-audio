@@ -46,6 +46,7 @@ def nunca(nombre):
 
 
 AUDITA = "TestAuditoria."
+LECTURAS = "TestTablaRutaCeldas.test_lo_que_se_lee_en_corrida_lo_da_la_tabla_para_cada_celda_que_declara"
 
 
 def audit(mutante, ancla, reemplazo, tests):
@@ -79,7 +80,7 @@ MUTANTES = [
      [RANGO + "test_head_explicito_es_el_que_se_mira"]),
     ("tabla de reglas", "borrar la regla de commonMain (cae al default)", FILTRO,
      [('"audio/src/commonMain/**"', '"audio/src/commonMain-borrada/**"')],
-     [CADA_RUTA, BANCO]),
+     [CADA_RUTA]),  # el banco no lo caza: ningún PR del banco toca commonMain
     ("tabla de reglas", "borrar la regla de la atestación (cae a .github/**)", FILTRO,
      [('("atestación", (".github/local-gate.json",)', '("atestación", (".github/local-gate-borrada.json",)')],
      [CADA_RUTA]),
@@ -114,6 +115,18 @@ MUTANTES = [
     ("CMake en cualquier profundidad", "regla de CMake sólo en la raíz (harness/x/CMakeLists.txt)", FILTRO,
      [('"**/CMakeLists.txt"', '"CMakeLists.txt"')],
      [CADA_RUTA]),
+    ("rango desde un subdirectorio", "el modo rango sin fijar el toplevel (ls-tree relativo al cwd)", FILTRO,
+     [("    cwd = _toplevel(cwd)  # `git ls-tree` es relativo al cwd: desde un subdirectorio no vería gradle.properties\n", "")],
+     [RANGO + "test_desde_un_subdirectorio_la_version_y_las_rutas_son_las_del_toplevel"]),
+    ("--rutas normalizadas (D24)", "sacar la validación de rutas no normalizadas", FILTRO,
+     [('if {"", ".", ".."} & set(r.split("/")):', "if False:")],
+     ["TestCliRutas.test_una_ruta_no_normalizada_es_error_de_uso"]),
+    ("lecturas en corrida = tabla", "volver a poner la entrada ancha cpp/*/tests/** (toma el README.md)", FILTRO,
+     [('("audio/src/main/cpp/*/tests/testdata/**", ', '("audio/src/main/cpp/*/tests/**", ')],
+     [LECTURAS]),
+    ("lecturas en corrida = tabla", "una entrada declara una celda que la tabla no da (accuracy_contract.md en las 8)", FILTRO,
+     [('("docs/tuner/accuracy_contract.md", _CPP_LINUX_Y_MACOS,', '("docs/tuner/accuracy_contract.md", CELDAS,')],
+     [LECTURAS]),
     ("rango vacío ≠ salida inválida", "rango vacío tomado como «ninguna celda»", FILTRO,
      [('    elif not entradas:\n        union.add("lints")', "    elif not entradas:\n        pass")],
      ["TestTablaRutaCeldas.test_conjunto_vacio_es_solo_lints",
@@ -187,8 +200,15 @@ MUTANTES = [
     audit("sin traza = verde (falta la traza no es rojo)",
           'else:\n            rojos.append(_rojo("falta la traza"', 'else:\n            avisos.append(_rojo("falta la traza"',
           ["test_sin_traza_es_rojo_salvo_opt_out_explicito"]),
+    audit("la traza no exige un mínimo de tests corridos (-R NadaCoincide da verde)",
+          "elif tests < minimo:", "elif False:",
+          ["test_la_traza_prueba_que_ctest_corrio_la_suite"]),
+    audit("la traza acepta argumentos de filtro en el comando",
+          '    return tuple(t[:n]) == ENTRADA_DE_LA_SUITE and (\n        len(t) == n or (len(t) == n + 2 and t[n] == "--timeout" and t[n + 1].isdigit()))',
+          "    return tuple(t[:n]) == ENTRADA_DE_LA_SUITE",
+          ["test_la_traza_prueba_que_ctest_corrio_la_suite"]),
     audit("una traza de ctest suelto se acepta (no es el punto de entrada real)",
-          'if ENTRADA_DE_LA_SUITE not in cab.get("comando", ""):', "if False:",
+          'if not _comando_de_la_suite(cab.get("comando", "")):', "if False:",
           ["test_la_traza_tiene_que_ser_valida"]),
 ]
 
@@ -248,7 +268,8 @@ def preparar(destino):
 def correr(destino, test):
     """rc, salida de un test dentro de `destino` (una copia de scripts/)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(AFFECTED_GATES=os.path.join(destino, FILTRO), PYTHONDONTWRITEBYTECODE="1")
+    env.update(AFFECTED_GATES=os.path.join(destino, FILTRO), AFFECTED_GATES_REPO=os.path.dirname(AQUI),
+               PYTHONDONTWRITEBYTECODE="1")
     cmd = ["bash", SH] if test == SH else [sys.executable, "test-affected-gates.py"] + ([test] if test else [])
     try:
         p = subprocess.run(cmd, cwd=destino, env=env, capture_output=True, text=True, timeout=TIMEOUT)
