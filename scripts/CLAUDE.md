@@ -34,7 +34,7 @@ camino critico de un PR atestado (`local_first.md` §2).
   untracked, desde el toplevel) y `--rutas ...`; `--nativa`; `--formato humano|json`.
   rc 0 decidido (rango vacío: `[lints]`, `rutas: []`), **3 indeterminado** (las 8 celdas; quien
   consume lo trata como «todas»), 2 uso; con `--nativa`: 0 toca, 1 no, 3 indeterminado.
-- `--auditar CELDA|todas [--traza ARCHIVO] [--sin-gradle]` (AC-074.2) contrasta la tabla con los inputs
+- `--auditar CELDA|todas [--traza ARCHIVO | --sin-traza] [--sin-gradle]` (AC-074.2) contrasta la tabla con los inputs
   REALES de `build`, `ios`, `cpp-tests-macos` y `windows-cross` (`ninja -t deps|inputs` de sus build dirs,
   los inputs que Gradle mismo resuelve, la traza de `run-cpp-tests.sh` bajo `sandbox-exec` que produce
   `--trazar --salida T -- bash scripts/run-cpp-tests.sh`): rc 1 si una ruta que la celda usa está

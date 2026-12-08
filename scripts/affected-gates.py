@@ -7,7 +7,7 @@
 #   python3 scripts/affected-gates.py --rutas a/b.kt docs/x.md             # rutas dadas
 #   ...  --nativa            # el veredicto de touches-native.sh: ¿alguna ruta es nativa?
 #   ...  --formato json      # salida de máquina (default: humano)
-#   python3 scripts/affected-gates.py --auditar CELDA|todas [--traza ARCHIVO] [--sin-gradle]
+#   python3 scripts/affected-gates.py --auditar CELDA|todas [--traza ARCHIVO | --sin-traza] [--sin-gradle]
 #   python3 scripts/affected-gates.py --trazar --salida ARCHIVO -- bash scripts/run-cpp-tests.sh
 #
 # ESTE ARCHIVO ES LA ÚNICA TABLA ruta -> celdas DEL REPO: la tabla de reglas, la
@@ -502,7 +502,7 @@ def auditar_traza(celda, raiz, rastreados, carpetas, conocidas, archivo):
     return set(leidas), rojos, avisos, excluidas
 
 
-def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False):
+def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False, sin_traza=False):
     spec = AUDITORIA[celda]
     inv, rojos, carpetas = inventariar(celda, raiz, rastreados, sin_gradle)
     avisos, excluidas = [], 0
@@ -516,8 +516,11 @@ def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False):
             rojos += r
             avisos += a
             inv["traza"] = {"lecturas de la suite": leidas}
+        elif sin_traza:
+            no_cubre.append("lo que los tests leen al correr (--sin-traza)")
         else:
-            no_cubre.append("lo que los tests leen al correr (sin --traza ARCHIVO)")
+            rojos.append(_rojo("falta la traza", "falta la traza de lecturas de la suite: --traza ARCHIVO "
+                               "(o --sin-traza, explícito)", fuente="traza"))
     for fuente, por_carpeta in sorted(inv.items()):
         for carpeta, rutas in sorted(por_carpeta.items()):
             for ruta in sorted(rutas):
@@ -552,7 +555,7 @@ def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False):
             "traza_excluidas": excluidas, "excluidas_de_la_traza": [n for n, _p in EXCLUIDAS_DE_LA_TRAZA]}
 
 
-def auditar(celdas, raiz, traza=None, sin_gradle=False):
+def auditar(celdas, raiz, traza=None, sin_gradle=False, sin_traza=False):
     try:
         rastreados = set(_nul(_git(raiz, "ls-files", "-z")))
     except Indeterminado as e:
@@ -563,7 +566,7 @@ def auditar(celdas, raiz, traza=None, sin_gradle=False):
     if not rastreados:
         return {"estado": "rojo", "raiz": raiz, "celdas": [],
                 "rojos": [_rojo("inventario vacío", motivo, celda="todas")]}
-    res = [auditar_celda(c, raiz, rastreados, traza, sin_gradle) for c in celdas]
+    res = [auditar_celda(c, raiz, rastreados, traza, sin_gradle, sin_traza) for c in celdas]
     rojos = [dict(r, celda=x["celda"]) for x in res for r in x["rojos"]]
     return {"estado": "rojo" if rojos else "verde", "raiz": raiz, "celdas": res, "rojos": rojos}
 
@@ -679,6 +682,8 @@ def _parser():
     p.add_argument("--traza", metavar="ARCHIVO", help="con --auditar: la traza de lecturas de la suite (--trazar)")
     p.add_argument("--sin-gradle", action="store_true",
                    help="con --auditar: sin los inputs de Gradle (el resumen lo dice)")
+    p.add_argument("--sin-traza", action="store_true",
+                   help="con --auditar: sin la traza de lecturas (opt-out explícito; sin él, falta la traza es rojo)")
     p.add_argument("--raiz", metavar="DIR", help="con --auditar o --trazar: la raíz del repo (default: el toplevel de cwd)")
     p.add_argument("--trazar", action="store_true",
                    help="corre el comando que sigue a `--` bajo sandbox-exec y escribe la traza de lecturas en --salida")
@@ -700,8 +705,8 @@ def _validar(p, a, comando):
         if a.auditar != "todas" and a.auditar not in CELDAS_AUDITADAS:
             p.error("--auditar: celda desconocida %r (%s o todas)" % (a.auditar, ", ".join(CELDAS_AUDITADAS)))
         return
-    if a.traza or a.sin_gradle or a.raiz:
-        p.error("--traza, --sin-gradle y --raiz son sólo de --auditar")
+    if a.traza or a.sin_gradle or a.sin_traza or a.raiz:
+        p.error("--traza, --sin-traza, --sin-gradle y --raiz son sólo de --auditar")
     for ref in (a.base, a.head):
         if ref is not None and ref.startswith("-"):
             p.error("una ref no puede empezar con «-»: %s" % ref)
@@ -730,7 +735,7 @@ def _main_auditoria(a, comando):
             print("affected-gates: la traza falló: %s" % e, file=sys.stderr)
             return RC_ROJO
     celdas = CELDAS_AUDITADAS if a.auditar == "todas" else (a.auditar,)
-    r = auditar(celdas, raiz, a.traza, a.sin_gradle)
+    r = auditar(celdas, raiz, a.traza, a.sin_gradle, a.sin_traza)
     if a.formato == "json":
         sys.stdout.write(json.dumps(r, ensure_ascii=False, indent=2, default=sorted) + "\n")
     else:

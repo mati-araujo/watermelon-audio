@@ -1274,10 +1274,10 @@ class TestAuditoria(unittest.TestCase):
     def test_sin_traza_o_sin_gradle_el_resumen_dice_que_no_cubre(self):
         # Atrapa: un alcance reducido que se calla: el verde parece más fuerte de lo que es.
         os.remove(os.path.join(self.a.d, "gradlew"))
-        d = self.aud("todas", "--sin-gradle")
+        d = self.aud("todas", "--sin-gradle", "--sin-traza")
         self.assertEqual(d["rojos"], [])
         por = {c["celda"]: " | ".join(c["no_cubre"]) for c in d["celdas"]}
-        self.assertIn("sin --traza", por["cpp-tests-macos"])
+        self.assertIn("--sin-traza", por["cpp-tests-macos"])
         self.assertIn("--sin-gradle", por["ios"])
         self.assertIn("--sin-gradle", por["build"])
         self.assertIn("simulador", por["ios"])
@@ -1286,6 +1286,16 @@ class TestAuditoria(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("NO CUBRE", out)
         self.assertIn("VERDE", out)
+
+    def test_sin_traza_es_rojo_salvo_opt_out_explicito(self):
+        # Atrapa: una celda con traza que da verde porque nadie la pasó (el verde parece más fuerte de lo que es).
+        for args in ([], ["--sin-gradle"]):
+            self.rojo("cpp-tests-macos", "falta la traza", *args)
+        d = self.rojo("todas", "falta la traza")
+        self.assertEqual({x["celda"] for x in d["rojos"] if x["tipo"] == "falta la traza"}, {"cpp-tests-macos"})
+        d = self.aud("cpp-tests-macos", "--sin-traza")
+        self.assertEqual(d["rojos"], [])
+        self.assertIn("--sin-traza", " ".join(d["celdas"][0]["no_cubre"]))
 
     def test_uso(self):
         # Atrapa: una celda mal escrita que audita nada y sale 0.
