@@ -7,6 +7,8 @@
 #   python3 scripts/affected-gates.py --rutas a/b.kt docs/x.md             # rutas dadas
 #   ...  --nativa            # el veredicto de touches-native.sh: ¿alguna ruta es nativa?
 #   ...  --formato json      # salida de máquina (default: humano)
+#   python3 scripts/affected-gates.py --auditar CELDA|todas [--traza ARCHIVO] [--sin-gradle]
+#   python3 scripts/affected-gates.py --trazar --salida ARCHIVO -- bash scripts/run-cpp-tests.sh
 #
 # ESTE ARCHIVO ES LA ÚNICA TABLA ruta -> celdas DEL REPO: la tabla de reglas, la
 # columna «nativa», la lista cerrada de lints y la lista de lecturas en tiempo de
@@ -21,12 +23,18 @@
 #      consume lo trata como «todas», nunca como «ninguna».
 #   2  uso (argparse)
 # Con --nativa: 0 toca código nativo, 1 no toca, 3 indeterminado, 2 uso.
+# Con --auditar (AC-074.2): 0 verde, 1 rojo (con la lista), 2 uso.
 # ============================================================================
 import argparse
+import fnmatch
+import glob
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import traceback
 
 # Orden fijo de las celdas: toda salida las lleva en este orden y sin repetir.
@@ -95,9 +103,15 @@ REGLA_RELEASE = "gradle.properties con version= cambiado (release)"
 
 # Lo que los tests y los lints LEEN al correr (inputs que ninja y Gradle no ven):
 # la auditoría de AC-074.2 contrasta esta lista con los accesos trazados.
-# (glob, celdas que lo leen, quién lo lee). Vacía de adrede de todo lo que la
-# auditoría de S1 todavía no confirmó.
+# (glob, celdas que lo leen, quién lo lee). Cada entrada sale de la traza real de
+# `run-cpp-tests.sh` (cpp-tests-macos) o de la lectura de código (las demás celdas).
 LECTURAS_EN_CORRIDA = (
+    ("audio/src/main/cpp/**/CMakeLists.txt", _CPP_LINUX_Y_MACOS,
+     "cmake al configurar y check-windows-not-run.py (ninja -t inputs all no lista lo que sólo regenera build.ninja)"),
+    ("audio/src/main/cpp/**/*.cmake", _CPP_LINUX_Y_MACOS, "cmake al configurar (thirdparty/*.cmake)"),
+    ("audio/src/main/cpp/tests/**", _CPP_LINUX_Y_MACOS,
+     "check-windows-not-run.py recorre todo tests/ (fuzz, hostjni, windows-not-run.txt) antes de compilar"),
+    ("scripts/check-windows-not-run.py", _CPP_LINUX_Y_MACOS, "run-cpp-tests.sh lo corre antes de compilar"),
     ("docs/tuner/accuracy_contract.md", _CPP_LINUX_Y_MACOS, "los tests de analysis"),
     ("scripts/smoke-device-fixtures/**", ("build", "ios"), "build-harness.sh (smoke-device.sh)"),
     ("scripts/smoke-device-fixtures/*/harness-smoke.txt", _CPP_LINUX_Y_MACOS,
@@ -265,6 +279,350 @@ def calcular_arbol(base, cwd="."):
 
 
 # ---------------------------------------------------------------------------
+# Auditoría de la tabla contra los inputs reales (AC-074.2).
+#
+# Para cada celda con build propio, junta los inputs que sus herramientas dicen
+# que usa (`ninja -t deps`, `ninja -t inputs all`, los inputs que Gradle mismo
+# resuelve, la traza de lecturas de la suite), los cruza con `git ls-files` y
+# exige que la tabla incluya la celda en cada uno. Falla CERRADO: lo que no se
+# pudo mirar es rojo, nunca verde.
+# ---------------------------------------------------------------------------
+RC_ROJO = 1
+CELDAS_AUDITADAS = ("build", "ios", "cpp-tests-macos", "windows-cross")
+TRAZA_VERSION = "# wma-traza 1"
+ENTRADA_DE_LA_SUITE = "scripts/run-cpp-tests.sh"
+
+# celda -> carpetas de build esperadas y mínimos. `carpetas`: (nombre, glob de la
+# carpeta desde la raíz, mínimo de carpetas, mínimo de rutas trackeadas por carpeta:
+# deps + inputs). `minimos`: por herramienta, sobre la celda entera. Cada mínimo va
+# bien por debajo de lo medido (2026-12-08, S0 y S1 1.8: el medido está al lado):
+# un build dir UP-TO-DATE o recién borrado da un inventario chico, no uno vacío.
+AUDITORIA = {
+    "build": {
+        # medido: Android 8 carpetas de 314 rutas; arnés JNI 279; deps 319, inputs 103, gradle 812
+        "carpetas": (("Android", "audio/.cxx/*/*/*", 4, 200),
+                     ("arnés JNI de host", "audio/build/hostjni", 1, 170)),
+        "minimos": {"ninja-deps": 200, "ninja-inputs": 60, "gradle": 500},
+        "gradle": "buildHostJniLib",
+        "traza": False,
+    },
+    "ios": {
+        # medido: 2 carpetas de 249 rutas; deps 249, inputs 78, gradle 470
+        "carpetas": (("slices de iOS", "audio/src/main/cpp/ios/build/iphone*", 2, 150),),
+        "minimos": {"ninja-deps": 150, "ninja-inputs": 45, "gradle": 300},
+        "gradle": "buildIosNativeLib",
+        "traza": False,
+    },
+    "cpp-tests-macos": {
+        # medido: 1 carpeta de 569 rutas; deps 534, inputs 319, traza 635 (2686 leídas, 737 sólo de git)
+        "carpetas": (("suite de host", "audio/src/main/cpp/tests/build", 1, 300),),
+        "minimos": {"ninja-deps": 300, "ninja-inputs": 190, "traza": 300},
+        "gradle": None,
+        "traza": True,
+    },
+    "windows-cross": {
+        # medido: 4 carpetas (desktop 248, dll 248, tests 536, tests-posix 555); deps 533, inputs 326
+        "carpetas": (("MinGW (objetos y DLL)", "build/windows-cross/*/*", 4, 150),),
+        "minimos": {"ninja-deps": 320, "ninja-inputs": 190},
+        "gradle": None,
+        "traza": False,
+    },
+}
+
+_IFDEF = "headers bajo un #ifdef de otra plataforma (ninja -t deps sólo conoce lo que esta configuración compiló)"
+NO_CUBRE = {
+    "build": ("lo que lee el daemon de Gradle y los tests JVM al correr (el sandbox no hereda: otro proceso)", _IFDEF),
+    "ios": ("lo que lee el simulador al correr los tests (CoreSimulator lanza el proceso: el sandbox no hereda)", _IFDEF),
+    "cpp-tests-macos": ("los tests salteados (sus lecturas no se observan)",
+                        "lecturas de procesos que el sandbox no hereda",
+                        "lecturas fuera de la raíz del repo (p. ej. el .sf3 de NoisyPad)"),
+    "windows-cross": ("lecturas en corrida: la celda sólo compila, no ejecuta", _IFDEF),
+}
+
+# Lecturas de la traza que no son del test sino de quien sella el árbol.
+EXCLUIDAS_DE_LA_TRAZA = (
+    ("tree_stamp (`git add -A` de run-cpp-tests.sh lee todo el árbol)", ("git",)),
+)
+
+# El init script que le pide a Gradle MISMO los inputs de una tarea (no se parsea el .kts).
+INIT_GRADLE = """\
+gradle.projectsEvaluated {
+    if (gradle.parent != null) { return }  // el init script también corre en build-logic, que es un build incluido
+    def nombre = System.getenv("WMA_AUDITAR_TAREA")
+    def tarea = null
+    gradle.rootProject.allprojects.each { p -> if (tarea == null) { tarea = p.tasks.findByName(nombre) } }
+    if (tarea == null) { throw new GradleException("WMA: no existe la tarea " + nombre) }
+    tarea.inputs.files.files.each { f -> println("WMA-INPUT " + f.absolutePath) }
+}
+"""
+
+
+def _ejecutar(cmd, cwd, env=None, timeout=1800):
+    """(rc, stdout, stderr); un binario que no está o un timeout es rc None."""
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True,
+                           errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, "", "no se pudo ejecutar `%s`: %s" % (" ".join(cmd), e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def a_ruta_del_repo(raiz, base, ruta):
+    """La ruta relativa a la raíz, o None si queda fuera. `raiz` es un realpath."""
+    a = os.path.realpath(os.path.join(base, ruta))
+    if not a.startswith(raiz + os.sep):
+        return None
+    return os.path.relpath(a, raiz)
+
+
+def parsear_deps(texto):
+    """`ninja -t deps`: la cabecera `obj: #deps N ...` no está indentada; cada dep sí."""
+    return [l.strip() for l in texto.splitlines() if l[:1].isspace() and l.strip()]
+
+
+def parsear_inputs(texto):
+    return [l.strip() for l in texto.splitlines() if l.strip()]
+
+
+def parsear_gradle(texto):
+    return [l[len("WMA-INPUT "):].strip() for l in texto.splitlines() if l.startswith("WMA-INPUT ")]
+
+
+def _rojo(tipo, detalle, **extra):
+    return dict(extra, tipo=tipo, detalle=detalle)
+
+
+def inventariar(celda, raiz, rastreados, sin_gradle):
+    """(inventario, rojos, carpetas): inventario[fuente][carpeta] = rutas trackeadas."""
+    spec, inv, rojos, carpetas = AUDITORIA[celda], {}, [], []
+    for nombre, patron, min_dirs, _min in spec["carpetas"]:
+        dirs = sorted(d for d in glob.glob(os.path.join(raiz, patron))
+                      if os.path.isfile(os.path.join(d, "build.ninja")))
+        if len(dirs) < min_dirs:
+            rojos.append(_rojo("build dir ausente", "%s: se esperaban %d carpetas con build.ninja en %s y hay %d"
+                               % (nombre, min_dirs, patron, len(dirs)), carpeta=patron))
+        for d in dirs:
+            rel = os.path.relpath(d, raiz)
+            carpetas.append(d)
+            deps = os.path.join(d, ".ninja_deps")
+            if not os.path.isfile(deps) or os.path.getsize(deps) == 0:
+                rojos.append(_rojo("build dir ausente", ".ninja_deps ausente o vacío: la carpeta nunca compiló",
+                                   carpeta=rel, fuente="ninja-deps"))
+            for fuente, args, parsear in (("ninja-deps", ("deps",), parsear_deps),
+                                          ("ninja-inputs", ("inputs", "all"), parsear_inputs)):
+                rc, out, err = _ejecutar(["ninja", "-C", d, "-t", *args], raiz)
+                if rc != 0:
+                    rojos.append(_rojo("herramienta falló", "ninja -t %s salió con %s: %s"
+                                       % (" ".join(args), rc, err.strip()[:200]), carpeta=rel, fuente=fuente))
+                    continue
+                crudas = parsear(out)
+                if not crudas:
+                    rojos.append(_rojo("inventario vacío", "ninja -t %s no devolvió ninguna ruta" % " ".join(args),
+                                       carpeta=rel, fuente=fuente))
+                    continue
+                rutas = {r for r in (a_ruta_del_repo(raiz, d, c) for c in crudas) if r in rastreados}
+                inv.setdefault(fuente, {}).setdefault(rel, set()).update(rutas)
+    tarea = spec["gradle"]
+    if tarea and not sin_gradle:
+        fd, init = tempfile.mkstemp(suffix=".gradle", prefix="wma-auditar-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(INIT_GRADLE)
+            rc, out, err = _ejecutar([os.path.join(raiz, "gradlew"), "-q", "--no-configuration-cache",
+                                      "--console=plain", "-I", init, "help"], raiz,
+                                     env=dict(os.environ, WMA_AUDITAR_TAREA=tarea))
+        finally:
+            os.unlink(init)
+        if rc != 0:
+            rojos.append(_rojo("herramienta falló", "gradle (inputs de %s) salió con %s: %s"
+                               % (tarea, rc, (err or out).strip()[-200:]), carpeta=tarea, fuente="gradle"))
+        else:
+            crudas = parsear_gradle(out)
+            if not crudas:
+                rojos.append(_rojo("inventario vacío", "Gradle no devolvió inputs para %s" % tarea,
+                                   carpeta=tarea, fuente="gradle"))
+            else:
+                inv.setdefault("gradle", {})[tarea] = {
+                    r for r in (a_ruta_del_repo(raiz, raiz, c) for c in crudas) if r in rastreados}
+    return inv, rojos, carpetas
+
+
+def leer_traza(ruta):
+    """(cabecera, {ruta absoluta: {procesos}}); ValueError si no es una traza."""
+    try:
+        with open(ruta, encoding="utf-8") as f:
+            lineas = f.read().splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError("no se pudo leer la traza %s: %s" % (ruta, e))
+    if not lineas or lineas[0] != TRAZA_VERSION:
+        raise ValueError("%s no es una traza (falta %r)" % (ruta, TRAZA_VERSION))
+    cab, lecturas = {}, {}
+    for l in lineas[1:]:
+        if l.startswith("# "):
+            k, _, v = l[2:].partition(": ")
+            cab[k] = v
+        elif "\t" in l:
+            r, _, procs = l.partition("\t")
+            lecturas[r] = set(procs.split(","))
+    return cab, lecturas
+
+
+def auditar_traza(celda, raiz, rastreados, carpetas, conocidas, archivo):
+    """(leidas, rojos, avisos, excluidas): las lecturas trackeadas de la suite contra la lista declarada."""
+    try:
+        cab, lecturas = leer_traza(archivo)
+    except ValueError as e:
+        return set(), [_rojo("inventario vacío", str(e), fuente="traza")], [], 0
+    rojos, avisos = [], []
+    if cab.get("rc") != "0":
+        rojos.append(_rojo("traza inválida", "la corrida trazada terminó con rc %s" % cab.get("rc"), fuente="traza"))
+    if ENTRADA_DE_LA_SUITE not in cab.get("comando", ""):
+        rojos.append(_rojo("traza inválida", "la traza no es del punto de entrada real (%s): %r"
+                           % (ENTRADA_DE_LA_SUITE, cab.get("comando")), fuente="traza"))
+    if cab.get("raiz") != raiz:
+        rojos.append(_rojo("traza inválida", "la traza es de otra raíz: %r" % cab.get("raiz"), fuente="traza"))
+    excluidos = {p for _n, procs in EXCLUIDAS_DE_LA_TRAZA for p in procs}
+    leidas, excluidas = {}, 0
+    for abs_, procs in lecturas.items():
+        rel = a_ruta_del_repo(raiz, raiz, abs_)
+        if rel is None or rel not in rastreados or any(abs_.startswith(d + os.sep) for d in carpetas):
+            continue
+        if procs <= excluidos:
+            excluidas += 1
+            continue
+        leidas[rel] = procs
+    declaradas = [(_glob_a_regex(g), q) for g, c, q in LECTURAS_EN_CORRIDA if celda in c]
+    for rel in sorted(set(leidas) - conocidas):
+        if not any(r.fullmatch(rel) for r, _q in declaradas):
+            rojos.append(_rojo("lectura no declarada", "%s (la leen: %s)" % (rel, ", ".join(sorted(leidas[rel]))),
+                               ruta=rel, fuente="traza"))
+    for r, quien in declaradas:
+        if not any(r.fullmatch(x) for x in leidas):
+            avisos.append("declarada y no trazada (¿un test salteado?): %s (%s)" % (r.pattern, quien))
+    return set(leidas), rojos, avisos, excluidas
+
+
+def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False):
+    spec = AUDITORIA[celda]
+    inv, rojos, carpetas = inventariar(celda, raiz, rastreados, sin_gradle)
+    avisos, excluidas = [], 0
+    no_cubre = list(NO_CUBRE[celda])
+    if sin_gradle and spec["gradle"]:
+        no_cubre.append("los inputs que Gradle declara para %s (--sin-gradle)" % spec["gradle"])
+    if spec["traza"]:
+        if traza:
+            conocidas = set().union(*(r for f in ("ninja-deps", "ninja-inputs") for r in inv.get(f, {}).values()))
+            leidas, r, a, excluidas = auditar_traza(celda, raiz, rastreados, carpetas, conocidas, traza)
+            rojos += r
+            avisos += a
+            inv["traza"] = {"lecturas de la suite": leidas}
+        else:
+            no_cubre.append("lo que los tests leen al correr (sin --traza ARCHIVO)")
+    for fuente, por_carpeta in sorted(inv.items()):
+        for carpeta, rutas in sorted(por_carpeta.items()):
+            for ruta in sorted(rutas):
+                regla, celdas, _ = regla_de(ruta)
+                if celda not in celdas:
+                    rojos.append(_rojo("ruta excluida de la celda es input",
+                                       "%s: input de %s (fuente %s, %s) y la regla «%s» no incluye la celda"
+                                       % (ruta, celda, fuente, carpeta, regla),
+                                       ruta=ruta, fuente=fuente, carpeta=carpeta))
+    herramientas = {}
+    for fuente, minimo in spec["minimos"].items():
+        if (fuente == "traza" and not traza) or (fuente == "gradle" and sin_gradle):
+            continue
+        n = len(set().union(*inv.get(fuente, {}).values()))
+        herramientas[fuente] = {"rutas": n, "minimo": minimo}
+        if n < minimo:
+            rojos.append(_rojo("por debajo del mínimo", "%s: %d rutas trackeadas y el mínimo es %d" % (fuente, n, minimo),
+                               fuente=fuente))
+    por_carpeta = {}
+    for _nombre, patron, _n, minimo in spec["carpetas"]:
+        for d in carpetas:
+            rel = os.path.relpath(d, raiz)
+            if not fnmatch.fnmatchcase(rel, patron):
+                continue
+            n = len(set().union(*(inv[f][rel] for f in ("ninja-deps", "ninja-inputs") if rel in inv.get(f, {}))))
+            por_carpeta[rel] = {"rutas": n, "minimo": minimo}
+            if n < minimo:
+                rojos.append(_rojo("por debajo del mínimo", "%s: %d rutas trackeadas y el mínimo es %d" % (rel, n, minimo),
+                                   carpeta=rel))
+    return {"celda": celda, "estado": "rojo" if rojos else "verde", "carpetas": por_carpeta,
+            "herramientas": herramientas, "rojos": rojos, "avisos": avisos, "no_cubre": no_cubre,
+            "traza_excluidas": excluidas, "excluidas_de_la_traza": [n for n, _p in EXCLUIDAS_DE_LA_TRAZA]}
+
+
+def auditar(celdas, raiz, traza=None, sin_gradle=False):
+    try:
+        rastreados = set(_nul(_git(raiz, "ls-files", "-z")))
+    except Indeterminado as e:
+        rastreados = set()
+        motivo = str(e)
+    else:
+        motivo = "git ls-files no devolvió nada en %s" % raiz
+    if not rastreados:
+        return {"estado": "rojo", "raiz": raiz, "celdas": [],
+                "rojos": [_rojo("inventario vacío", motivo, celda="todas")]}
+    res = [auditar_celda(c, raiz, rastreados, traza, sin_gradle) for c in celdas]
+    rojos = [dict(r, celda=x["celda"]) for x in res for r in x["rojos"]]
+    return {"estado": "rojo" if rojos else "verde", "raiz": raiz, "celdas": res, "rojos": rojos}
+
+
+def humano_auditoria(r):
+    lineas = ["auditoría AC-074.2: %s  (raíz %s)" % (r["estado"].upper(), r["raiz"])]
+    for c in r["celdas"]:
+        lineas.append("celda %s: %s" % (c["celda"], c["estado"]))
+        for rel, d in sorted(c["carpetas"].items()):
+            lineas.append("  carpeta %s: %d rutas (mínimo %d)" % (rel, d["rutas"], d["minimo"]))
+        for f, d in sorted(c["herramientas"].items()):
+            lineas.append("  %s: %d rutas (mínimo %d)" % (f, d["rutas"], d["minimo"]))
+        if "traza" in c["herramientas"]:
+            lineas.append("  traza: %d lecturas excluidas por nombre: %s"
+                          % (c["traza_excluidas"], "; ".join(c["excluidas_de_la_traza"])))
+        lineas += ["  aviso: " + a for a in c["avisos"]]
+    if r["rojos"]:
+        lineas.append("ROJOS (%d):" % len(r["rojos"]))
+        for x in r["rojos"]:
+            lineas.append("  [%s] %s: %s" % (x.get("celda", "-"), x["tipo"], x["detalle"]))
+    lineas.append("NO CUBRE:")
+    for c in r["celdas"]:
+        lineas += ["  [%s] %s" % (c["celda"], n) for n in c["no_cubre"]]
+    return "\n".join(lineas) + "\n"
+
+
+def trazar(raiz, comando, salida):
+    """Corre `comando` bajo sandbox-exec con las lecturas de `raiz` reportadas y escribe la traza."""
+    perfil = ('(version 1)\n(allow default)\n(allow file-read* (with report) (subpath "%s"))\n'
+              % raiz.replace("\\", "\\\\").replace('"', '\\"'))
+    fd, ruta_perfil = tempfile.mkstemp(suffix=".sb", prefix="wma-traza-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(perfil)
+        t0 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 2))
+        rc = subprocess.run(["/usr/bin/sandbox-exec", "-f", ruta_perfil, *comando], cwd=raiz).returncode
+    finally:
+        os.unlink(ruta_perfil)
+    time.sleep(3)  # el log del kernel se vuelca con un pequeño retraso
+    p = subprocess.run(["/usr/bin/log", "show", "--start", t0, "--style", "compact", "--predicate",
+                        'eventMessage CONTAINS "allow file-read-data %s/"' % raiz],
+                       capture_output=True, text=True, errors="replace")
+    if p.returncode != 0:
+        raise Indeterminado("`log show` salió con %d: %s" % (p.returncode, p.stderr.strip()[:200]))
+    rx = re.compile(r"Sandbox: (\S+)\(\d+\) allow file-read-data (/.*)$")
+    lecturas = {}
+    for l in p.stdout.splitlines():
+        m = rx.search(l)
+        if m:
+            lecturas.setdefault(m.group(2), set()).add(m.group(1))
+    with open(salida, "w", encoding="utf-8") as f:
+        f.write("%s\n# raiz: %s\n# comando: %s\n# rc: %d\n" % (TRAZA_VERSION, raiz, " ".join(comando), rc))
+        for r in sorted(lecturas):
+            f.write("%s\t%s\n" % (r, ",".join(sorted(lecturas[r]))))
+    print("traza: %d rutas leídas bajo %s, comando rc %d -> %s" % (len(lecturas), raiz, rc, salida))
+    return rc if rc != 0 else (0 if lecturas else RC_ROJO)
+
+
+# ---------------------------------------------------------------------------
 # Salida.
 # ---------------------------------------------------------------------------
 def humano(r):
@@ -315,10 +673,35 @@ def _parser():
     p.add_argument("--nativa", action="store_true",
                    help="el veredicto de touches-native.sh: rc 0 si alguna ruta lleva la marca nativa")
     p.add_argument("--formato", choices=("humano", "json"), default="humano")
+    p.add_argument("--auditar", metavar="CELDA|todas",
+                   help="AC-074.2: audita la tabla contra los inputs reales de la celda (%s) o de todas; "
+                        "rc 0 verde, 1 rojo" % ", ".join(CELDAS_AUDITADAS))
+    p.add_argument("--traza", metavar="ARCHIVO", help="con --auditar: la traza de lecturas de la suite (--trazar)")
+    p.add_argument("--sin-gradle", action="store_true",
+                   help="con --auditar: sin los inputs de Gradle (el resumen lo dice)")
+    p.add_argument("--raiz", metavar="DIR", help="con --auditar o --trazar: la raíz del repo (default: el toplevel de cwd)")
+    p.add_argument("--trazar", action="store_true",
+                   help="corre el comando que sigue a `--` bajo sandbox-exec y escribe la traza de lecturas en --salida")
+    p.add_argument("--salida", metavar="ARCHIVO", help="con --trazar: dónde escribir la traza")
     return p
 
 
-def _validar(p, a):
+def _validar(p, a, comando):
+    if a.trazar or a.auditar:
+        if a.rutas or a.base or a.head or a.arbol or a.nativa or a.version_cambiada:
+            p.error("--auditar y --trazar no se combinan con los modos de rutas")
+    if a.trazar:
+        if a.auditar or not a.salida or not comando:
+            p.error("--trazar pide --salida ARCHIVO y el comando después de `--`")
+        return
+    if comando or a.salida:
+        p.error("el comando después de `--` y --salida son sólo de --trazar")
+    if a.auditar:
+        if a.auditar != "todas" and a.auditar not in CELDAS_AUDITADAS:
+            p.error("--auditar: celda desconocida %r (%s o todas)" % (a.auditar, ", ".join(CELDAS_AUDITADAS)))
+        return
+    if a.traza or a.sin_gradle or a.raiz:
+        p.error("--traza, --sin-gradle y --raiz son sólo de --auditar")
     for ref in (a.base, a.head):
         if ref is not None and ref.startswith("-"):
             p.error("una ref no puede empezar con «-»: %s" % ref)
@@ -334,10 +717,38 @@ def _validar(p, a):
             p.error("--arbol mira HEAD: no admite --head")
 
 
+def _main_auditoria(a, comando):
+    try:
+        raiz = os.path.realpath(a.raiz) if a.raiz else os.path.realpath(_toplevel("."))
+    except Indeterminado as e:
+        print("affected-gates: no se pudo fijar la raíz: %s" % e, file=sys.stderr)
+        return RC_ROJO
+    if a.trazar:
+        try:
+            return trazar(raiz, comando, a.salida)
+        except (Indeterminado, OSError) as e:
+            print("affected-gates: la traza falló: %s" % e, file=sys.stderr)
+            return RC_ROJO
+    celdas = CELDAS_AUDITADAS if a.auditar == "todas" else (a.auditar,)
+    r = auditar(celdas, raiz, a.traza, a.sin_gradle)
+    if a.formato == "json":
+        sys.stdout.write(json.dumps(r, ensure_ascii=False, indent=2, default=sorted) + "\n")
+    else:
+        sys.stdout.write(humano_auditoria(r))
+    return RC_ROJO if r["estado"] == "rojo" else 0
+
+
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    comando = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, comando = argv[:i], argv[i + 1:]
     p = _parser()
     a = p.parse_args(argv)
-    _validar(p, a)
+    _validar(p, a, comando)
+    if a.auditar or a.trazar:
+        return _main_auditoria(a, comando)
     modo = "rutas" if a.rutas else "arbol" if a.arbol else "rango"
     try:
         if a.rutas:

@@ -34,6 +34,14 @@ camino critico de un PR atestado (`local_first.md` §2).
   untracked, desde el toplevel) y `--rutas ...`; `--nativa`; `--formato humano|json`.
   rc 0 decidido (rango vacío: `[lints]`, `rutas: []`), **3 indeterminado** (las 8 celdas; quien
   consume lo trata como «todas»), 2 uso; con `--nativa`: 0 toca, 1 no, 3 indeterminado.
+- `--auditar CELDA|todas [--traza ARCHIVO] [--sin-gradle]` (AC-074.2) contrasta la tabla con los inputs
+  REALES de `build`, `ios`, `cpp-tests-macos` y `windows-cross` (`ninja -t deps|inputs` de sus build dirs,
+  los inputs que Gradle mismo resuelve, la traza de `run-cpp-tests.sh` bajo `sandbox-exec` que produce
+  `--trazar --salida T -- bash scripts/run-cpp-tests.sh`): rc 1 si una ruta que la celda usa está
+  excluida de ella. Falla cerrado (build dir o `.ninja_deps` ausente, rc ≠ 0, inventario vacío, bajo el
+  mínimo) y el resumen dice qué NO cubre. Una discrepancia no se acalla ensanchando la tabla: se decide.
+  Lo que un test lee al correr y ninja no ve va en `LECTURAS_EN_CORRIDA`. Mutante con Gradle (D19):
+  `python3 scripts/mutate-affected-gates.py --con-gradle`.
 - Tests: `python3 scripts/test-affected-gates.py [Clase.test]` (~30 s; el banco de 32 PR reales sale
   de `affected-gates-banco.json`, sin red; `AFFECTED_GATES=<copia>` apunta el test a otro script).
   `python3 scripts/mutate-affected-gates.py` corre cada mutante sobre una copia y exige rojo con el
