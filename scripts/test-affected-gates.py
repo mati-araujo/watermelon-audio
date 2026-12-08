@@ -1,0 +1,961 @@
+#!/usr/bin/env python3
+# ============================================================================
+# El test de scripts/affected-gates.py (REQ-074 S1: AC-074.1 y AC-074.13).
+#
+#   python3 scripts/test-affected-gates.py
+#
+# Sale != 0 si algo falla. Sólo stdlib. Cada repo git que arma es un tmpdir con
+# `git init`: nunca toca el repo real. Escrito desde los criterios, ANTES de que
+# exista el script; cada test dice qué bug plausible atrapa.
+#
+# El script a probar sale de la variable AFFECTED_GATES (default:
+# scripts/affected-gates.py de este repo). Así un corredor de mutantes apunta a
+# una copia mutada y exige que este archivo dé rojo. Cargar el módulo (las
+# funciones puras `clasificar` y `version_cambiada`) y correr el CLI como
+# subproceso usan siempre ESA misma ruta.
+#
+# Contenido:
+#   - AC-074.1  : la tabla ruta -> celdas (casos frontera), la detección de
+#                 release, el CLI (rango / árbol / rutas), el contrato de salida.
+#   - AC-074.13 : el banco de PR reales (scripts/affected-gates-banco.json).
+# ============================================================================
+import ast
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(AQUI)
+SCRIPT = os.environ.get("AFFECTED_GATES") or os.path.join(AQUI, "affected-gates.py")
+BANCO = os.path.join(AQUI, "affected-gates-banco.json")
+
+ORDEN = ["lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan",
+         "build", "windows-cross", "cpp-tests-macos", "ios"]
+TODAS = list(ORDEN)
+LINTS = ["lints"]
+
+
+def celdas(*nombres):
+    """Las celdas nombradas, en el orden fijo (un test no puede equivocarse de orden)."""
+    assert all(n in ORDEN for n in nombres), nombres
+    return [c for c in ORDEN if c in nombres]
+
+
+def todas_menos(*nombres):
+    assert all(n in ORDEN for n in nombres), nombres
+    return [c for c in ORDEN if c not in nombres]
+
+
+_modulo = None
+
+
+def modulo():
+    """Carga affected-gates.py por ruta (el nombre lleva guion: no se puede `import`)."""
+    global _modulo
+    if _modulo is None:
+        if not os.path.isfile(SCRIPT):
+            raise AssertionError("no existe el script a probar: %s" % SCRIPT)
+        spec = importlib.util.spec_from_file_location("affected_gates", SCRIPT)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _modulo = m
+    return _modulo
+
+
+def _env(extra=None):
+    # Sin GIT_* heredados (un hook los fija y el repo temporal acabaria apuntando
+    # al real) y sin config global: el resultado no depende de esta maquina.
+    e = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    e.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+             PYTHONDONTWRITEBYTECODE="1")
+    if extra:
+        e.update(extra)
+    return e
+
+
+def correr_cli(args, cwd, env_extra=None):
+    if not os.path.isfile(SCRIPT):
+        raise AssertionError("no existe el script a probar: %s" % SCRIPT)
+    p = subprocess.run([sys.executable, SCRIPT, *args], cwd=cwd, env=_env(env_extra),
+                       capture_output=True, text=True, timeout=120)
+    return p.returncode, p.stdout, p.stderr
+
+
+class Repo:
+    """Un repo git descartable. `d` es el toplevel real (resuelto: en macOS /var es un link)."""
+
+    def __init__(self, test):
+        tmp = tempfile.mkdtemp(prefix="wma-affected-gates.")
+        test.addCleanup(shutil.rmtree, tmp, True)
+        self.d = os.path.realpath(tmp)
+        self.git("init", "-q", "-b", "master")
+        self.git("config", "user.email", "t@t")
+        self.git("config", "user.name", "t")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.hooksPath", os.devnull)
+
+    def git(self, *a, check=True):
+        p = subprocess.run(["git", *a], cwd=self.d, env=_env(), capture_output=True, text=True)
+        if check and p.returncode != 0:
+            raise AssertionError("git %s fallo: %s" % (" ".join(a), p.stderr))
+        return p.stdout.strip()
+
+    def escribir(self, rel, texto="x\n"):
+        ruta = os.path.join(self.d, rel)
+        os.makedirs(os.path.dirname(ruta), exist_ok=True)
+        with open(ruta, "w", encoding="utf-8") as f:
+            f.write(texto)
+
+    def commit(self, msg="c"):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", msg)
+        return self.git("rev-parse", "HEAD")
+
+
+CPP = "audio/src/main/cpp/dsp/a.cpp"
+KT = "audio/src/commonMain/kotlin/A.kt"
+GP = ("# Library version. Release Please updates this block.\n"
+      "# x-release-please-start-version\nversion=1.0.0\n# x-release-please-end\n"
+      "org.gradle.jvmargs=-Xmx1g\n")
+
+
+def bifurcado(test):
+    """master y una rama `etapa` que parte de el. Despues de la bifurcacion master
+    AVANZA: toca C++ y sube `version=`. Con un diff de dos puntos contra master la
+    rama parecería tocar C++ y ser un release (el PR 407 de verdad)."""
+    r = Repo(test)
+    r.escribir(CPP, "".join("int f%d(){return %d;}\n" % (i, i) for i in range(12)))
+    r.escribir(KT, "".join("val k%d = %d\n" % (i, i) for i in range(12)))
+    r.escribir("docs/x.md", "doc\n")
+    r.escribir("gradle.properties", GP)
+    r.escribir(".gitignore", "*.log\n")
+    r.escribir("scripts/run-cpp-tests.sh", "echo base\n")
+    r.fork = r.commit("base")
+    r.git("checkout", "-q", "-b", "etapa")
+    r.git("checkout", "-q", "master")
+    r.escribir(CPP, "master avanzo\n")
+    r.escribir("gradle.properties", GP.replace("version=1.0.0", "version=1.1.0"))
+    r.commit("master avanza")
+    r.git("checkout", "-q", "etapa")
+    return r
+
+
+def json_de(test, rc_esperado, args, cwd, env_extra=None):
+    """Corre el CLI con --formato json; la salida estandar tiene que ser SOLO un JSON."""
+    rc, out, err = correr_cli(["--formato", "json", *args], cwd, env_extra)
+    test.assertEqual(rc, rc_esperado, "rc=%s stdout=%r stderr=%r" % (rc, out, err))
+    try:
+        d = json.loads(out)
+    except ValueError:
+        test.fail("stdout no es JSON: %r (stderr=%r)" % (out, err))
+    test.assertIsInstance(d, dict)
+    return d
+
+
+CLAVES = {"estado", "motivo", "modo", "merge_base", "release", "celdas", "rutas"}
+
+
+def verificar_esquema(test, d, modo=None):
+    test.assertTrue(CLAVES <= set(d), "faltan claves: %s" % (CLAVES - set(d)))
+    test.assertIn(d["estado"], ("decidido", "indeterminado"))
+    test.assertIsInstance(d["release"], bool)
+    test.assertIsInstance(d["celdas"], list)
+    test.assertEqual(d["celdas"], [c for c in ORDEN if c in d["celdas"]],
+                     "las celdas van en el orden fijo y sin repetir")
+    test.assertIsInstance(d["rutas"], list)
+    for e in d["rutas"]:
+        test.assertTrue({"ruta", "celdas", "regla", "nativa"} <= set(e), e)
+        test.assertIsInstance(e["nativa"], bool)
+        test.assertIsInstance(e["regla"], str)
+        test.assertTrue(e["regla"], "la regla no puede ser vacia: %r" % (e,))
+        test.assertEqual(e["celdas"], [c for c in ORDEN if c in e["celdas"]])
+    if modo:
+        test.assertEqual(d["modo"], modo)
+
+
+def por_ruta(d):
+    return {e["ruta"]: e for e in d["rutas"]}
+
+
+def rutas_de(d):
+    return set(por_ruta(d))
+
+
+# ----------------------------------------------------------------------------
+# La tabla ruta -> celdas, vista por la funcion pura. Casos frontera: cada uno
+# atrapa un bug plausible (un glob de mas, una precedencia al reves, una lista
+# cerrada que se ensancha). (ruta, celdas esperadas, ¿nativa?)
+# ----------------------------------------------------------------------------
+LISTA_CERRADA = [
+    "check-ituner-implementations.py", "check-tsf-load-alloc.py", "check-mechanism-callers.py",
+    "check-doc-counts.py", "check-dep-pins.py", "check-rt-safety.py", "check-cpp-portability.sh",
+    "check-doc-links.py", "check-jni-preinit.py", "check-jni-results.py", "check-jni-signatures.py",
+    "check-jni-usb-access.py", "check-literal-rate.py", "check-test-waits.py",
+]
+DATOS_DE_LINTS = [
+    "mechanism-callers-baseline.txt", "rt-safety-baseline.txt", "rt-coverage-baseline.txt",
+    "cpp-portability-baseline.txt", "literal-rate-baseline.txt", "jni-preinit-config.txt",
+]
+NUNCA_LINTS = [  # los usan otras celdas: meterlos en lints deja una celda sin correr
+    "check-windows-not-run.py", "check-jni-symbols.py", "jni_bridge_source.py", "cpp_callgraph.py",
+    "check-release-flags.py", "check-no-ui-in-library.sh", "check-time-dependence.sh",
+    "smoke-device.sh", "smoke-device-fixtures/g42-x/harness-smoke.txt",
+    "smoke-device-fixtures/audio-flinger-cm720.txt",
+]
+CONTRATO = celdas("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "windows-cross",
+                  "cpp-tests-macos")
+
+CASOS = (
+    # sin regla -> todas (el default NUNCA es "ninguna")
+    [("foo/bar.xyz", TODAS, False),
+     ("sin-extension", TODAS, False),
+     (".release-please-manifest.json", TODAS, False),
+     (".gitattributes", TODAS, False),  # no es .gitignore
+     ("audio/src/main/AndroidManifest.xml", TODAS, False),  # bajo main/, pero no bajo cpp/
+     ("audio/src/androidInstrumentedTest/kotlin/T.kt", TODAS, False)]
+    # .github, gradle, build-logic, kts, NOTICE -> todas
+    + [(".github/workflows/ci.yml", TODAS, False),
+       (".github/workflows/x.yml", TODAS, False),
+       (".github/dependabot.yml", TODAS, False),
+       (".github/toolchain-pins.json", TODAS, False),
+       (".github/workflows/local-gate.json", TODAS, False),  # sólo .github/local-gate.json exacto
+       ("gradle/libs.versions.toml", TODAS, False),
+       ("gradle/wrapper/gradle-wrapper.properties", TODAS, False),
+       ("gradlew", TODAS, False),
+       ("gradlew.bat", TODAS, False),
+       ("gradle.properties", TODAS, False),  # sin version= cambiado: todas igual, release false
+       ("build-logic/convention/src/main/kotlin/KmpNativeConventionPlugin.kt", TODAS, False),
+       ("build.gradle.kts", TODAS, False),
+       ("settings.gradle.kts", TODAS, False),
+       ("audio/build.gradle.kts", TODAS, False),
+       ("harness/build.gradle.kts", TODAS, False),  # .kts le gana a harness/**
+       ("audio/src/commonMain/kotlin/script.kts", TODAS, False),  # .kts le gana a commonMain
+       ("NOTICE", TODAS, False)]
+    # C++ de producción, CMake y las entradas de la suite -> todas, y nativa
+    + [(CPP, TODAS, True),
+       ("audio/src/main/cpp/jni/jni_audio_bridge.cpp", TODAS, True),
+       ("audio/src/main/cpp/api/watermelon_audio.h", TODAS, True),
+       ("audio/src/main/cpp/dsp/tests.cpp", TODAS, True),  # "tests" en el nombre no es un dir tests/
+       ("audio/src/main/cpp/dsp/mytests/a.cpp", TODAS, True),
+       ("audio/src/main/cpp/testsuite/a.cpp", TODAS, True),
+       ("audio/src/main/cpp/CMakeLists.txt", TODAS, True),
+       ("CMakeLists.txt", TODAS, True),
+       ("harness/x/CMakeLists.txt", TODAS, True),  # CMake en CUALQUIER profundidad
+       ("audio/src/main/thirdparty/googletest.cmake", TODAS, True),
+       ("cmake/algo.cmake", TODAS, True),
+       ("scripts/run-cpp-tests.sh", TODAS, True),
+       ("scripts/gen-fuzz-seeds.py", TODAS, True)]
+    # tests/** bajo cpp -> todas menos ios; build queda adentro
+    + [("audio/src/main/cpp/dsp/tests/test_a.cpp", todas_menos("ios"), True),
+       ("audio/src/main/cpp/core/tests/support/Helper.h", todas_menos("ios"), True),
+       ("audio/src/main/cpp/looper/tests/testdata/loop.wav", todas_menos("ios"), True),
+       ("audio/src/main/cpp/tests/sanitizer_canary.cpp", todas_menos("ios"), True),
+       ("audio/src/main/cpp/thirdparty/libusb/tests/x.c", todas_menos("ios"), True)]
+    # ...pero CMake bajo tests/ -> todas (la regla de CMake gana a la de tests/)
+    + [("audio/src/main/cpp/tests/CMakeLists.txt", TODAS, True),
+       ("audio/src/main/cpp/analysis/tests/CMakeLists.txt", TODAS, True),
+       ("audio/src/main/cpp/dsp/tests/helpers.cmake", TODAS, True)]
+    # la atestación: sólo lints
+    + [(".github/local-gate.json", LINTS, False)]
+    # fuentes de Kotlin
+    + [("audio/src/commonMain/kotlin/A.kt", celdas("lints", "build", "ios"), False),
+       ("audio/src/commonMain/resources/x.json", celdas("lints", "build", "ios"), False),
+       ("audio/src/commonTest/kotlin/ATest.kt", celdas("lints", "build", "ios"), False),
+       ("audio/src/jvmSharedMain/kotlin/B.kt", celdas("lints", "build", "windows-cross", "ios"), False),
+       ("audio/src/androidMain/kotlin/C.kt", celdas("lints", "build"), False),
+       ("audio/src/androidUnitTest/kotlin/CTest.kt", celdas("lints", "build"), False),
+       ("audio/src/desktopMain/kotlin/D.kt", celdas("lints", "build"), False),
+       ("audio/src/iosMain/kotlin/E.kt", celdas("lints", "build", "ios"), False),
+       ("audio/src/iosTest/kotlin/ETest.kt", celdas("lints", "ios"), False),
+       ("audio/src/nativeInterop/cinterop/watermelon_audio.def", celdas("lints", "ios"), False),
+       ("harness/src/commonMain/kotlin/H.kt", celdas("lints", "build", "ios"), False),
+       ("harness/src/androidMain/kotlin/H.kt", celdas("lints", "build", "ios"), False),
+       ("harness/src/commonTest/kotlin/HTest.kt", celdas("lints", "build", "ios"), False)]
+    # lista cerrada de lints y sus datos: sólo lints, por ruta exacta bajo scripts/
+    + [("scripts/" + n, LINTS, False) for n in LISTA_CERRADA + DATOS_DE_LINTS]
+    # los que NUNCA son lints: todas
+    + [("scripts/" + n, TODAS, False) for n in NUNCA_LINTS]
+    # scripts sin regla, y lints "de mentira" fuera de su ruta exacta
+    + [("scripts/gate.sh", TODAS, False),
+       ("scripts/unknown-lint.py", TODAS, False),
+       ("scripts/sub/check-dep-pins.py", TODAS, False),
+       ("scripts/check-dep-pins.py.orig", TODAS, False),
+       ("tools/check-doc-counts.py", TODAS, False),  # un check-doc-counts fuera de scripts/ NO es lint
+       ("audio/check-dep-pins.py", TODAS, False)]
+    # el contrato del afinador: sus seis celdas; es nativa
+    + [("docs/tuner/accuracy_contract.md", CONTRATO, True)]
+    # prosa: sólo lints (y le gana a .github, a tests/ y a CMake: va antes en la precedencia)
+    + [("CHANGELOG.md", LINTS, False),
+       ("README.md", LINTS, False),
+       ("CLAUDE.md", LINTS, False),
+       ("scripts/CLAUDE.md", LINTS, False),
+       (".github/CLAUDE.md", LINTS, False),
+       ("audio/src/main/cpp/CLAUDE.md", LINTS, False),  # .md bajo cpp: prosa, NO nativa
+       ("audio/src/main/cpp/effects/README.md", LINTS, False),
+       ("audio/src/main/cpp/analysis/tests/NOTES.md", LINTS, False),
+       ("harness/README.md", LINTS, False),
+       ("docs/ci/local_first.md", LINTS, False),
+       ("docs/tuner/other.md", LINTS, False),
+       ("docs/accuracy_contract.md", LINTS, False),  # no es docs/tuner/accuracy_contract.md
+       ("docs/img/diagram.png", LINTS, False),
+       ("LICENSE", LINTS, False),
+       (".gitignore", LINTS, False)]
+)
+
+
+# AC-074.1
+class TestTablaRutaCeldas(unittest.TestCase):
+    """Atrapa: un glob que se ensancha o se angosta, una precedencia al reves, el
+    default que deja de ser «todas», una celda fuera del orden fijo."""
+
+    def test_cada_ruta_da_sus_celdas_y_su_marca_nativa(self):
+        m = modulo()
+        for ruta, esperadas, nativa in CASOS:
+            with self.subTest(ruta=ruta):
+                d = m.clasificar([ruta])
+                self.assertEqual(d["estado"], "decidido")
+                self.assertFalse(d["release"], "sin version= cambiado no hay release")
+                self.assertEqual(d["celdas"], esperadas)
+                e = por_ruta(d)[ruta]
+                self.assertEqual(e["celdas"], esperadas, "la atribución por ruta")
+                self.assertEqual(e["nativa"], nativa, "la columna nativa")
+                self.assertIsInstance(e["regla"], str)
+
+    def test_ruta_sin_regla_lo_dice_y_da_las_ocho(self):
+        # Atrapa: el default que cae en «ninguna», o que se atribuye a una regla inventada.
+        d = modulo().clasificar(["algo/que/nadie/previo.zzz"])
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertEqual(por_ruta(d)["algo/que/nadie/previo.zzz"]["regla"], "sin regla")
+
+    def test_una_ruta_con_regla_no_se_atribuye_a_sin_regla(self):
+        # Atrapa: atribuir todo a «sin regla» (el consumidor no podria saber POR QUE).
+        m = modulo()
+        for ruta in ("docs/x.md", "audio/src/commonMain/kotlin/A.kt", ".github/workflows/ci.yml",
+                     ".github/local-gate.json", "NOTICE", "scripts/check-dep-pins.py", CPP):
+            with self.subTest(ruta=ruta):
+                self.assertNotEqual(por_ruta(m.clasificar([ruta]))[ruta]["regla"], "sin regla")
+
+    def test_conjunto_vacio_es_solo_lints(self):
+        # Atrapa: «nada cambio» tomado como «ninguna celda» (el invariante de AC-074.1).
+        d = modulo().clasificar([])
+        self.assertEqual(d["estado"], "decidido")
+        self.assertEqual(d["celdas"], ["lints"])
+        self.assertEqual(d["rutas"], [])
+        self.assertFalse(d["release"])
+
+    def test_varias_rutas_son_la_union_en_orden_fijo(self):
+        # Atrapa: quedarse con la regla de la primera ruta o con la última, en vez de la unión.
+        m = modulo()
+        d = m.clasificar(["docs/x.md", "audio/src/commonMain/kotlin/A.kt"])
+        self.assertEqual(d["celdas"], celdas("lints", "build", "ios"))
+        d = m.clasificar(["audio/src/iosTest/kotlin/T.kt", "audio/src/androidMain/kotlin/C.kt"])
+        self.assertEqual(d["celdas"], celdas("lints", "build", "ios"))
+        d = m.clasificar(["audio/src/jvmSharedMain/kotlin/B.kt", "audio/src/iosTest/kotlin/T.kt"])
+        self.assertEqual(d["celdas"], celdas("lints", "build", "windows-cross", "ios"))
+        d = m.clasificar(["docs/x.md", "algo.sinregla"])
+        self.assertEqual(d["celdas"], TODAS)
+        d = m.clasificar(["audio/src/main/cpp/dsp/tests/test_a.cpp", "audio/src/iosTest/kotlin/T.kt"])
+        self.assertEqual(d["celdas"], TODAS, "tests/ da todas menos ios; iosTest aporta ios")
+        # la atribución de cada ruta no se contamina con la unión
+        d = m.clasificar(["docs/x.md", CPP])
+        self.assertEqual(por_ruta(d)["docs/x.md"]["celdas"], LINTS)
+        self.assertEqual(por_ruta(d)["docs/x.md"]["nativa"], False)
+        self.assertEqual(por_ruta(d)[CPP]["nativa"], True)
+
+    def test_el_orden_de_las_rutas_dadas_no_cambia_el_resultado(self):
+        m = modulo()
+        a = ["audio/src/jvmSharedMain/kotlin/B.kt", "docs/x.md", "audio/src/iosTest/kotlin/T.kt"]
+        self.assertEqual(m.clasificar(a)["celdas"], m.clasificar(list(reversed(a)))["celdas"])
+
+    def test_gradle_properties_con_version_cambiada_es_release(self):
+        # Atrapa: no marcar el release (AC-074.10 lo exige todo, sin pendientes).
+        m = modulo()
+        d = m.clasificar(["gradle.properties", "CHANGELOG.md"], version_cambiada=True)
+        self.assertTrue(d["release"])
+        self.assertEqual(d["celdas"], TODAS)
+        d = m.clasificar(["gradle.properties", "CHANGELOG.md"], version_cambiada=False)
+        self.assertFalse(d["release"])
+        self.assertEqual(d["celdas"], TODAS, "otra línea de gradle.properties: todas por gradle*")
+
+    def test_release_con_todo_lo_demas_es_prosa_sigue_siendo_todas(self):
+        # Atrapa: que la unión de CHANGELOG.md (lints) tape el release.
+        d = modulo().clasificar(["CHANGELOG.md", ".release-please-manifest.json", "gradle.properties"],
+                                version_cambiada=True)
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertTrue(d["release"])
+
+
+# AC-074.1
+class TestVersionCambiada(unittest.TestCase):
+    """Atrapa: confundir «gradle.properties cambió» con «version= cambió»."""
+
+    VIEJO = ("# Library version.\n# x-release-please-start-version\nversion=2.28.0\n"
+             "# x-release-please-end\norg.gradle.jvmargs=-Xmx2g\nndk.version=26.1\n")
+
+    def test_iguales(self):
+        self.assertFalse(modulo().version_cambiada(self.VIEJO, self.VIEJO))
+
+    def test_version_subida(self):
+        self.assertTrue(modulo().version_cambiada(self.VIEJO, self.VIEJO.replace("2.28.0", "2.29.0")))
+
+    def test_otra_linea_cambiada_no_es_release(self):
+        nuevo = self.VIEJO.replace("-Xmx2g", "-Xmx4g")
+        self.assertFalse(modulo().version_cambiada(self.VIEJO, nuevo))
+        nuevo = self.VIEJO + "kotlin.code.style=official\n"
+        self.assertFalse(modulo().version_cambiada(self.VIEJO, nuevo))
+
+    def test_un_comentario_cambiado_no_es_release(self):
+        nuevo = self.VIEJO.replace("Library version.", "La version de la libreria.")
+        self.assertFalse(modulo().version_cambiada(self.VIEJO, nuevo))
+
+    def test_una_clave_que_termina_en_version_no_cuenta(self):
+        # Atrapa: buscar «version=» como subcadena en vez de la línea `version=`.
+        nuevo = self.VIEJO.replace("ndk.version=26.1", "ndk.version=27.0")
+        self.assertFalse(modulo().version_cambiada(self.VIEJO, nuevo))
+
+    def test_la_linea_movida_sin_cambiar_su_valor_no_es_release(self):
+        nuevo = ("org.gradle.jvmargs=-Xmx2g\nndk.version=26.1\n"
+                 "# x-release-please-start-version\nversion=2.28.0\n# x-release-please-end\n")
+        self.assertFalse(modulo().version_cambiada(self.VIEJO, nuevo))
+
+    def test_vacios(self):
+        self.assertFalse(modulo().version_cambiada("", ""))
+
+
+# AC-074.1
+class TestUnSoloArchivoSoloStdlib(unittest.TestCase):
+    """AC-074.1: «un solo archivo, sólo stdlib, para que la guarda cubra todo lo que el
+    filtro importa». Atrapa: un `import` de un script hermano (p. ej. cpp_callgraph) o de
+    un paquete de pip, que dejaria código fuera de la guarda y rompe el CI en frio."""
+
+    def test_los_imports_son_stdlib(self):
+        if not os.path.isfile(SCRIPT):
+            self.fail("no existe el script a probar: %s" % SCRIPT)
+        with open(SCRIPT, encoding="utf-8") as f:
+            arbol = ast.parse(f.read(), SCRIPT)
+        ajenos = []
+        for n in ast.walk(arbol):
+            if isinstance(n, ast.Import):
+                ajenos += [a.name for a in n.names if a.name.split(".")[0] not in sys.stdlib_module_names]
+            elif isinstance(n, ast.ImportFrom):
+                if n.level or (n.module or "").split(".")[0] not in sys.stdlib_module_names:
+                    ajenos.append("." * n.level + (n.module or ""))
+        self.assertEqual(ajenos, [], "imports que no son de la stdlib")
+
+
+# ----------------------------------------------------------------------------
+# El CLI como subproceso.
+# ----------------------------------------------------------------------------
+# AC-074.1
+class TestCliRutas(unittest.TestCase):
+    """El modo `--rutas`: sin git; el contrato de salida."""
+
+    def setUp(self):
+        self.sin_git = os.path.realpath(tempfile.mkdtemp(prefix="wma-ag-sin-git."))
+        self.addCleanup(shutil.rmtree, self.sin_git, True)
+
+    def test_json_trae_el_contrato_completo(self):
+        d = json_de(self, 0, ["--rutas", "docs/x.md", "audio/src/commonMain/kotlin/A.kt", CPP],
+                    self.sin_git)
+        verificar_esquema(self, d, "rutas")
+        self.assertEqual(d["estado"], "decidido")
+        self.assertIsNone(d["motivo"])
+        self.assertIsNone(d["merge_base"])
+        self.assertFalse(d["release"])
+        self.assertEqual(d["celdas"], TODAS)
+        e = por_ruta(d)
+        self.assertEqual(set(e), {"docs/x.md", "audio/src/commonMain/kotlin/A.kt", CPP})
+        self.assertEqual(e["docs/x.md"]["celdas"], LINTS)
+        self.assertEqual(e["audio/src/commonMain/kotlin/A.kt"]["celdas"], celdas("lints", "build", "ios"))
+        self.assertEqual(e[CPP]["celdas"], TODAS)
+        self.assertEqual([e[r]["nativa"] for r in ("docs/x.md", "audio/src/commonMain/kotlin/A.kt", CPP)],
+                         [False, False, True])
+
+    def test_las_celdas_de_arriba_son_la_union_de_las_de_cada_ruta(self):
+        d = json_de(self, 0, ["--rutas", "docs/x.md", "audio/src/commonMain/kotlin/A.kt"], self.sin_git)
+        self.assertEqual(d["celdas"], celdas("lints", "build", "ios"))
+
+    def test_ruta_sin_regla_en_el_cli(self):
+        d = json_de(self, 0, ["--rutas", "algo/raro.zzz"], self.sin_git)
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertEqual(por_ruta(d)["algo/raro.zzz"]["regla"], "sin regla")
+
+    def test_release_solo_con_version_cambiada(self):
+        # Atrapa: inferir el release del nombre del archivo, sin mirar `version=`.
+        d = json_de(self, 0, ["--rutas", "gradle.properties"], self.sin_git)
+        self.assertFalse(d["release"])
+        self.assertEqual(d["celdas"], TODAS)
+        d = json_de(self, 0, ["--rutas", "gradle.properties", "--version-cambiada"], self.sin_git)
+        self.assertTrue(d["release"])
+        self.assertEqual(d["celdas"], TODAS)
+
+    def test_formato_humano_es_el_default_y_no_sale_vacio(self):
+        # Atrapa: una salida vacia, que el consumidor debe tratar como «todas».
+        rc, out, err = correr_cli(["--rutas", "docs/x.md"], self.sin_git)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(out.strip())
+        self.assertIn("lints", out)
+        self.assertIn("docs/x.md", out)
+        rc2, out2, _ = correr_cli(["--formato", "humano", "--rutas", "docs/x.md"], self.sin_git)
+        self.assertEqual((rc2, out2), (rc, out))
+
+    def test_nativa_por_rutas(self):
+        # La columna nativa da el veredicto de touches-native; NO es «afecta a Linux».
+        casos = [
+            (CPP, 0), ("audio/src/main/cpp/dsp/tests/test_a.cpp", 0), ("audio/src/main/cpp/CMakeLists.txt", 0),
+            ("harness/x/CMakeLists.txt", 0), ("a/b.cmake", 0), ("scripts/run-cpp-tests.sh", 0),
+            ("scripts/gen-fuzz-seeds.py", 0), ("docs/tuner/accuracy_contract.md", 0),
+            ("audio/src/main/cpp/CLAUDE.md", 1), (".github/workflows/x.yml", 1), (".github/local-gate.json", 1),
+            ("gradle/libs.versions.toml", 1), ("audio/build.gradle.kts", 1), ("NOTICE", 1),
+            ("scripts/check-dep-pins.py", 1), ("algo/sin/regla.zzz", 1), ("docs/x.md", 1),
+            ("audio/src/commonMain/kotlin/A.kt", 1),
+        ]
+        for ruta, rc_esperado in casos:
+            with self.subTest(ruta=ruta):
+                rc, out, err = correr_cli(["--nativa", "--rutas", ruta], self.sin_git)
+                self.assertEqual(rc, rc_esperado, "stdout=%r stderr=%r" % (out, err))
+        rc, _, _ = correr_cli(["--nativa", "--rutas", "docs/x.md", "NOTICE", CPP], self.sin_git)
+        self.assertEqual(rc, 0, "basta UNA ruta nativa entre varias")
+
+
+# AC-074.1
+class TestCliUso(unittest.TestCase):
+    """rc 2 es de uso (argparse): no se confunde con indeterminado (3) ni con «no toca» (1)."""
+
+    def setUp(self):
+        self.cwd = os.path.realpath(tempfile.mkdtemp(prefix="wma-ag-uso."))
+        self.addCleanup(shutil.rmtree, self.cwd, True)
+
+    def test_uso_invalido_es_rc_2(self):
+        for args in ([], ["--bogus"], ["--formato", "xml", "--rutas", "a"], ["--base"], ["--rutas"]):
+            with self.subTest(args=args):
+                rc, _, _ = correr_cli(args, self.cwd)
+                self.assertEqual(rc, 2)
+
+
+# AC-074.1
+class TestCliRango(unittest.TestCase):
+    """El modo CI: merge-base, --no-renames, borrados, rango vacío."""
+
+    def setUp(self):
+        self.r = bifurcado(self)
+
+    def rango(self, *extra, rc=0):
+        return json_de(self, rc, ["--base", "master", *extra], self.r.d)
+
+    def test_el_rango_sale_del_merge_base_no_de_dos_puntos(self):
+        # Atrapa: `git diff base head` (dos puntos): con master adelantado, la rama parece
+        # tocar el C++ y el version= que cambio master (el PR 407 aparentaba ser release).
+        self.r.escribir("docs/y.md")
+        self.r.commit("doc")
+        d = self.rango()
+        verificar_esquema(self, d, "rango")
+        self.assertEqual(d["estado"], "decidido")
+        self.assertEqual(rutas_de(d), {"docs/y.md"})
+        self.assertEqual(d["celdas"], LINTS)
+        self.assertFalse(d["release"])
+        self.assertTrue(len(d["merge_base"]) >= 7 and self.r.fork.startswith(d["merge_base"]),
+                        "merge_base %r != %s" % (d["merge_base"], self.r.fork))
+
+    def test_master_adelantado_con_version_distinta_no_es_release(self):
+        # El caso del PR 407 en chico: master subio version=; la rama no la toco.
+        self.r.escribir("docs/y.md")
+        self.r.commit("doc")
+        d = self.rango()
+        self.assertFalse(d["release"])
+        self.assertNotIn("gradle.properties", rutas_de(d))
+
+    def test_la_rama_que_sube_la_version_es_release(self):
+        self.r.escribir("gradle.properties", GP.replace("version=1.0.0", "version=1.0.1"))
+        self.r.commit("release")
+        d = self.rango()
+        self.assertTrue(d["release"])
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertIn("gradle.properties", rutas_de(d))
+
+    def test_otra_linea_de_gradle_properties_son_todas_pero_no_release(self):
+        self.r.escribir("gradle.properties", GP.replace("-Xmx1g", "-Xmx2g"))
+        self.r.commit("jvmargs")
+        d = self.rango()
+        self.assertFalse(d["release"])
+        self.assertEqual(d["celdas"], TODAS)
+
+    def test_head_explicito_es_el_que_se_mira(self):
+        # Atrapa: ignorar --head y mirar siempre HEAD (y el árbol).
+        self.r.escribir("docs/y.md")
+        self.r.commit("doc")
+        self.r.git("checkout", "-q", "master")
+        d = json_de(self, 0, ["--base", "master", "--head", "etapa"], self.r.d)
+        self.assertEqual(rutas_de(d), {"docs/y.md"})
+        self.assertEqual(d["celdas"], LINTS)
+        # sin --head, head es HEAD (= master = base): rango vacio
+        d = self.rango()
+        self.assertEqual(d["rutas"], [])
+
+    def test_el_rango_no_mira_el_arbol_de_trabajo(self):
+        # Atrapa: un diff contra el arbol que en el CI (checkout limpio) no pasaria, pero
+        # que haria depender el veredicto de basura local.
+        self.r.escribir("docs/y.md")
+        self.r.commit("doc")
+        self.r.escribir("audio/src/main/cpp/dsp/sin_commitear.cpp")
+        self.r.escribir(KT, "cambio sin commitear\n")
+        d = self.rango()
+        self.assertEqual(rutas_de(d), {"docs/y.md"})
+
+    def test_un_rename_cuenta_los_dos_lados(self):
+        # Atrapa: sacar --no-renames: `--name-only` mostraria sólo el nombre nuevo y el
+        # Kotlin de commonMain que se fue (build, ios) no se contaria.
+        self.r.git("mv", KT, "docs/A.kt.txt")
+        self.r.commit("mv")
+        d = self.rango()
+        self.assertEqual(rutas_de(d), {KT, "docs/A.kt.txt"})
+        self.assertEqual(por_ruta(d)[KT]["celdas"], celdas("lints", "build", "ios"))
+        self.assertEqual(por_ruta(d)["docs/A.kt.txt"]["celdas"], LINTS)
+        self.assertEqual(d["celdas"], celdas("lints", "build", "ios"))
+
+    def test_un_rename_que_saca_un_cpp_del_arbol_nativo_son_todas(self):
+        self.r.git("mv", CPP, "docs/a.cpp.txt")
+        self.r.commit("mv")
+        d = self.rango()
+        self.assertEqual(rutas_de(d), {CPP, "docs/a.cpp.txt"})
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertTrue(por_ruta(d)[CPP]["nativa"])
+
+    def test_un_borrado_cuenta(self):
+        # Atrapa: --diff-filter=AM (un borrado de C++ cambia el build igual).
+        self.r.git("rm", "-q", CPP)
+        self.r.commit("rm")
+        d = self.rango()
+        self.assertEqual(rutas_de(d), {CPP})
+        self.assertEqual(d["celdas"], TODAS)
+        self.r.git("rm", "-q", KT)
+        self.r.commit("rm kt")
+        d = self.rango()
+        self.assertEqual(por_ruta(d)[KT]["celdas"], celdas("lints", "build", "ios"))
+
+    def test_altas_modificaciones_y_borrados_juntos(self):
+        self.r.escribir("docs/nuevo.md")
+        self.r.escribir(KT, "modificado\n")
+        self.r.git("rm", "-q", "docs/x.md")
+        self.r.commit("mezcla")
+        d = self.rango()
+        self.assertEqual(rutas_de(d), {"docs/nuevo.md", KT, "docs/x.md"})
+        self.assertEqual(d["celdas"], celdas("lints", "build", "ios"))
+
+    def test_ruta_sin_regla_en_el_rango_son_todas_y_lo_dice(self):
+        self.r.escribir("algo/raro.zzz")
+        self.r.commit("raro")
+        d = self.rango()
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertEqual(por_ruta(d)["algo/raro.zzz"]["regla"], "sin regla")
+
+    def test_rango_vacio_no_es_salida_invalida(self):
+        # Atrapa: confundir «sin cambios» (sólo lints, rc 0) con «salida vacia/invalida»
+        # (todas): la tercera distinción de AC-074.1.
+        d = self.rango()
+        verificar_esquema(self, d, "rango")
+        self.assertEqual(d["estado"], "decidido")
+        self.assertIsNone(d["motivo"])
+        self.assertEqual(d["rutas"], [])
+        self.assertEqual(d["celdas"], ["lints"])
+        self.assertFalse(d["release"])
+        self.assertTrue(self.r.fork.startswith(d["merge_base"]))
+        rc, out, err = correr_cli(["--base", "master"], self.r.d)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(out.strip(), "el rango vacio imprime igual (una salida vacia significa «todas»)")
+        self.assertIn("lints", out)
+
+    def test_rango_vacio_con_base_igual_a_head(self):
+        d = json_de(self, 0, ["--base", "etapa"], self.r.d)
+        self.assertEqual((d["estado"], d["rutas"], d["celdas"]), ("decidido", [], ["lints"]))
+
+    def test_nativa_en_el_rango(self):
+        rc, _, err = correr_cli(["--nativa", "--base", "master"], self.r.d)
+        self.assertEqual(rc, 1, "master toco C++ despues de la bifurcacion; la rama no: " + err)
+        self.r.escribir("docs/y.md")
+        self.r.commit("doc")
+        self.assertEqual(correr_cli(["--nativa", "--base", "master"], self.r.d)[0], 1)
+        self.r.escribir("audio/src/main/cpp/dsp/b.cpp")
+        self.r.commit("cpp")
+        self.assertEqual(correr_cli(["--nativa", "--base", "master"], self.r.d)[0], 0)
+
+
+# AC-074.1
+class TestCliArbol(unittest.TestCase):
+    """El modo de touches-native: merge-base contra el árbol de trabajo + índice +
+    sin commitear + untracked no ignorados, desde el toplevel."""
+
+    def setUp(self):
+        self.r = bifurcado(self)
+
+    def arbol(self, cwd=None, rc=0):
+        return json_de(self, rc, ["--arbol", "--base", "master"], cwd or self.r.d)
+
+    def test_arbol_limpio_es_vacio(self):
+        d = self.arbol()
+        verificar_esquema(self, d, "arbol")
+        self.assertEqual((d["estado"], d["rutas"], d["celdas"]), ("decidido", [], ["lints"]))
+        self.assertTrue(self.r.fork.startswith(d["merge_base"]))
+
+    def test_cambio_sin_commitear_y_contra_el_merge_base(self):
+        # Atrapa: comparar contra la punta de master (veria el C++ y el version= que master
+        # cambio) o ignorar el arbol.
+        self.r.escribir(KT, "cambio\n")
+        d = self.arbol()
+        self.assertEqual(rutas_de(d), {KT})
+        self.assertEqual(d["celdas"], celdas("lints", "build", "ios"))
+        self.assertFalse(d["release"])
+
+    def test_cambio_en_el_indice(self):
+        self.r.escribir(CPP, "cambio en el indice\n")
+        self.r.git("add", "-A")
+        d = self.arbol()
+        self.assertEqual(rutas_de(d), {CPP})
+        self.assertEqual(d["celdas"], TODAS)
+
+    def test_untracked_no_ignorado_cuenta(self):
+        # Atrapa: el mutante «modo árbol sin untracked».
+        self.r.escribir("audio/src/main/cpp/dsp/nuevo.h")
+        d = self.arbol()
+        self.assertEqual(rutas_de(d), {"audio/src/main/cpp/dsp/nuevo.h"})
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertEqual(correr_cli(["--nativa", "--arbol", "--base", "master"], self.r.d)[0], 0)
+
+    def test_ignorado_no_cuenta(self):
+        # Atrapa: `git status`/`add -A` en vez de `ls-files --exclude-standard`.
+        self.r.escribir("audio/src/main/cpp/dsp/salida.log")
+        d = self.arbol()
+        self.assertEqual(d["rutas"], [])
+        self.assertEqual(d["celdas"], ["lints"])
+        self.assertEqual(correr_cli(["--nativa", "--arbol", "--base", "master"], self.r.d)[0], 1)
+
+    def test_borrado_sin_commitear_cuenta(self):
+        os.remove(os.path.join(self.r.d, CPP))
+        d = self.arbol()
+        self.assertEqual(rutas_de(d), {CPP})
+        self.assertEqual(d["celdas"], TODAS)
+
+    def test_rename_en_el_indice_cuenta_los_dos_lados(self):
+        self.r.git("mv", KT, "docs/A.kt.txt")
+        d = self.arbol()
+        self.assertEqual(rutas_de(d), {KT, "docs/A.kt.txt"})
+        self.assertEqual(d["celdas"], celdas("lints", "build", "ios"))
+
+    def test_commits_de_la_rama_mas_arbol(self):
+        self.r.escribir("docs/y.md")
+        self.r.commit("doc")
+        self.r.escribir(KT, "sin commitear\n")
+        self.r.escribir("audio/src/iosTest/kotlin/Nuevo.kt")
+        d = self.arbol()
+        self.assertEqual(rutas_de(d), {"docs/y.md", KT, "audio/src/iosTest/kotlin/Nuevo.kt"})
+        self.assertEqual(d["celdas"], celdas("lints", "build", "ios"))
+
+    def test_desde_un_subdirectorio_las_rutas_son_del_toplevel(self):
+        # Atrapa: `ls-files --others` es relativo al cwd y sólo baja de él: desde docs/sub
+        # un .cpp nuevo de otro lado se perdia (un «no toca» falso).
+        self.r.escribir("audio/src/main/cpp/dsp/nuevo b.cpp")
+        self.r.escribir("docs/sub/n.md")
+        self.r.escribir(KT, "cambio\n")
+        sub = os.path.join(self.r.d, "docs", "sub")
+        d = self.arbol(cwd=sub)
+        self.assertEqual(rutas_de(d), {"audio/src/main/cpp/dsp/nuevo b.cpp", "docs/sub/n.md", KT})
+        self.assertEqual(d["celdas"], TODAS)
+        self.assertEqual(correr_cli(["--nativa", "--arbol", "--base", "master"], sub)[0], 0)
+
+    def test_nombres_raros_sin_escapar(self):
+        # Atrapa: la salida de git sin -z (comillas y escapes en el nombre).
+        raros = ['audio/src/main/cpp/dsp/con"comilla.cpp', "audio/src/main/cpp/dsp/con espacio.cpp"]
+        for n in raros:
+            self.r.escribir(n)
+        d = self.arbol()
+        self.assertEqual(rutas_de(d), set(raros))
+
+    def test_nativa_en_el_arbol(self):
+        base = ["--nativa", "--arbol", "--base", "master"]
+        self.assertEqual(correr_cli(base, self.r.d)[0], 1)
+        self.r.escribir("docs/y.md")
+        self.r.escribir(".github/workflows/x.yml")
+        self.assertEqual(correr_cli(base, self.r.d)[0], 1, ".github no paga sanitizers locales")
+        self.r.escribir("docs/tuner/accuracy_contract.md", "otro\n")
+        self.assertEqual(correr_cli(base, self.r.d)[0], 0)
+
+
+# AC-074.1
+class TestIndeterminado(unittest.TestCase):
+    """Las tres distinciones: `indeterminado` tiene rc propio (3) y nunca es «ninguna»."""
+
+    def setUp(self):
+        self.r = bifurcado(self)
+        # una rama sin ancestro comun con master
+        vacio = subprocess.run(["git", "mktree"], cwd=self.r.d, env=_env(), input="",
+                               capture_output=True, text=True).stdout.strip()
+        huerfano = self.r.git("commit-tree", vacio, "-m", "huerfano")
+        self.r.git("branch", "huerfana", huerfano)
+
+    def verificar(self, d):
+        verificar_esquema(self, d)
+        self.assertEqual(d["estado"], "indeterminado")
+        self.assertIsInstance(d["motivo"], str)
+        self.assertTrue(d["motivo"].strip(), "el motivo dice por que no se pudo decidir")
+        self.assertEqual(d["celdas"], TODAS, "indeterminado = las ocho, nunca «ninguna»")
+        self.assertIsNone(d["merge_base"])
+
+    def test_base_inexistente(self):
+        d = json_de(self, 3, ["--base", "no-existe-esta-ref"], self.r.d)
+        self.verificar(d)
+        self.assertEqual(d["modo"], "rango")
+
+    def test_base_inexistente_en_humano_dice_indeterminado_y_las_ocho(self):
+        rc, out, err = correr_cli(["--base", "no-existe-esta-ref"], self.r.d)
+        self.assertEqual(rc, 3, err)
+        self.assertIn("indeterminado", out.lower())
+        for c in ORDEN:
+            self.assertIn(c, out)
+
+    def test_head_inexistente(self):
+        self.verificar(json_de(self, 3, ["--base", "master", "--head", "no-existe"], self.r.d))
+
+    def test_sin_merge_base(self):
+        # Atrapa: caer al diff directo (o a vacio) cuando no hay ancestro comun.
+        self.verificar(json_de(self, 3, ["--base", "huerfana"], self.r.d))
+        self.verificar(json_de(self, 3, ["--arbol", "--base", "huerfana"], self.r.d))
+
+    def test_arbol_con_base_inexistente(self):
+        d = json_de(self, 3, ["--arbol", "--base", "no-existe-esta-ref"], self.r.d)
+        self.verificar(d)
+        self.assertEqual(d["modo"], "arbol")
+
+    def test_nativa_indeterminada_es_3_nunca_1(self):
+        # Atrapa: el indeterminado degradado a «no toca» (se saltearian los sanitizers).
+        self.assertEqual(correr_cli(["--nativa", "--base", "no-existe-esta-ref"], self.r.d)[0], 3)
+        self.assertEqual(correr_cli(["--nativa", "--arbol", "--base", "no-existe-esta-ref"], self.r.d)[0], 3)
+        self.assertEqual(correr_cli(["--nativa", "--base", "huerfana"], self.r.d)[0], 3)
+
+    def test_fuera_de_un_repo_git(self):
+        sin_git = os.path.realpath(tempfile.mkdtemp(prefix="wma-ag-sin-git."))
+        self.addCleanup(shutil.rmtree, sin_git, True)
+        self.verificar(json_de(self, 3, ["--base", "master"], sin_git))
+        self.verificar(json_de(self, 3, ["--arbol", "--base", "master"], sin_git))
+
+    def test_git_que_no_esta_o_falla(self):
+        # Atrapa: un traceback (rc 1, salida vacia) cuando git no se puede ejecutar: lo
+        # unico que dice «todas» es el rc 3 con las ocho celdas.
+        vacio = os.path.realpath(tempfile.mkdtemp(prefix="wma-ag-sin-bin."))
+        self.addCleanup(shutil.rmtree, vacio, True)
+        d = json_de(self, 3, ["--base", "master"], self.r.d, env_extra={"PATH": vacio})
+        self.verificar(d)
+        self.assertEqual(correr_cli(["--nativa", "--base", "master"], self.r.d, {"PATH": vacio})[0], 3)
+
+
+# ----------------------------------------------------------------------------
+# AC-074.13: el banco de PR reales.
+# ----------------------------------------------------------------------------
+PR_DEL_BANCO = (set(range(396, 428)) - {423, 424}) | {442, 447}   # 30 mergeados + 2 posteriores
+CELDAS_DEL_BANCO = {
+    427: LINTS,
+    404: celdas("lints", "build", "ios"), 396: celdas("lints", "build", "ios"),
+}
+for _n in (418, 416, 413, 411, 409, 406, 400):
+    CELDAS_DEL_BANCO[_n] = TODAS
+for _n in (426, 425, 422, 421, 417, 415, 412, 410, 407, 405, 403, 402, 401, 398, 397,
+           408, 420, 419, 399, 414, 447, 442):
+    CELDAS_DEL_BANCO[_n] = TODAS
+RELEASES = {418, 416, 413, 411, 409, 406, 400}
+
+
+def cargar_banco():
+    with open(BANCO, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def texto_version(linea):
+    return "# x-release-please-start-version\n%s\n# x-release-please-end\norg.gradle.jvmargs=-Xmx1g\n" % linea
+
+
+# AC-074.13
+class TestBanco(unittest.TestCase):
+    """Los 30 PR mergeados de 396 a 427 más 447 y 442, con las listas de archivos y las
+    líneas `version=` capturadas del historial real (sin red). Atrapa: una regla que se
+    ensancha o se angosta, un release que no se ve, un PR que baja de celdas sin que
+    nadie lo mire. Las celdas esperadas son las de la tabla «Banco» de la spec: no se
+    ajustan a lo que da el script."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.banco = cargar_banco()
+        cls.prs = {p["pr"]: p for p in cls.banco["prs"]}
+
+    def test_el_banco_tiene_exactamente_los_pr_de_la_spec(self):
+        # Atrapa: sacar del dato un PR incomodo para que el banco dé verde.
+        self.assertEqual(set(self.prs), PR_DEL_BANCO)
+        self.assertEqual(len(self.banco["prs"]), 32)
+        self.assertEqual(set(CELDAS_DEL_BANCO), PR_DEL_BANCO, "cada PR del banco tiene su fila esperada")
+        self.assertTrue(self.banco["captura"].strip(), "el banco guarda el comando de captura")
+
+    def test_cada_pr_trae_su_captura_completa(self):
+        for n, p in self.prs.items():
+            with self.subTest(pr=n):
+                self.assertTrue(p["archivos"], "un PR mergeado cambia al menos un archivo")
+                self.assertEqual(len(p["archivos"]), len(set(p["archivos"])))
+                for k in ("merge", "base", "head", "primer_padre"):
+                    self.assertRegex(p[k], r"^[0-9a-f]{40}$")
+                for k in ("version_mb", "version_head", "version_primer_padre"):
+                    self.assertRegex(p[k], r"^version=\S+$")
+                self.assertEqual(p["celdas"], CELDAS_DEL_BANCO[n], "el JSON y la spec dicen lo mismo")
+                self.assertEqual(p["release"], n in RELEASES)
+
+    def test_las_celdas_de_cada_pr(self):
+        # AC-074.13: cada fila del banco.
+        m = modulo()
+        for n in sorted(self.prs):
+            p = self.prs[n]
+            with self.subTest(pr=n):
+                vc = m.version_cambiada(texto_version(p["version_mb"]), texto_version(p["version_head"]))
+                d = m.clasificar(p["archivos"], version_cambiada=vc)
+                self.assertEqual(d["estado"], "decidido")
+                self.assertEqual(d["celdas"], CELDAS_DEL_BANCO[n])
+                self.assertEqual(d["release"], n in RELEASES)
+
+    def test_las_celdas_de_cada_pr_por_el_cli(self):
+        # La misma fila, por el camino que usa el CI (subproceso, --rutas).
+        cwd = os.path.realpath(tempfile.mkdtemp(prefix="wma-ag-banco."))
+        self.addCleanup(shutil.rmtree, cwd, True)
+        for n in sorted(self.prs):
+            p = self.prs[n]
+            with self.subTest(pr=n):
+                extra = ["--version-cambiada"] if n in RELEASES else []
+                d = json_de(self, 0, [*extra, "--rutas", *p["archivos"]], cwd)
+                self.assertEqual(d["celdas"], CELDAS_DEL_BANCO[n])
+                self.assertEqual(d["release"], n in RELEASES)
+                self.assertEqual(rutas_de(d), set(p["archivos"]))
+
+    def test_los_release_son_los_que_cambian_version_y_ningun_otro(self):
+        # Atrapa: un release que no se detecta (sale sin «sin pendientes») o un PR común
+        # que se detecta como release (pide las ocho celdas atestadas).
+        m = modulo()
+        for n, p in sorted(self.prs.items()):
+            with self.subTest(pr=n):
+                vc = m.version_cambiada(texto_version(p["version_mb"]), texto_version(p["version_head"]))
+                self.assertEqual(vc, n in RELEASES)
+                self.assertEqual("gradle.properties" in p["archivos"], n in RELEASES)
+
+    def test_407_no_es_release_pero_con_dos_puntos_lo_seria(self):
+        # AC-074.1: «con dos puntos, el PR 407 aparenta ser un release». Con el merge-base
+        # las líneas version= son iguales; contra la punta de master (M^1) cambian.
+        m = modulo()
+        p = self.prs[407]
+        self.assertFalse(m.version_cambiada(texto_version(p["version_mb"]), texto_version(p["version_head"])))
+        self.assertTrue(m.version_cambiada(texto_version(p["version_primer_padre"]),
+                                           texto_version(p["version_head"])),
+                        "dato: M^1 de 407 tiene otra version=, por eso el diff de dos puntos miente")
+        self.assertNotEqual(p["version_mb"], p["version_primer_padre"])
+        self.assertFalse(m.clasificar(p["archivos"], version_cambiada=False)["release"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
