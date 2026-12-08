@@ -85,6 +85,8 @@ class KmpNativeConventionPlugin : Plugin<Project> {
                 inputs.files(
                     fileTree(file("src/main/cpp")) {
                         exclude("ios/build/**", "**/.deps/**", "**/build/**", "**/build-san/**")
+                        // D19: ninguna CMake de iOS compila tests/ ni lee .md.
+                        exclude("**/*.md", "**/tests/**")
                     }
                 )
 
