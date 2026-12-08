@@ -53,7 +53,14 @@ Lo verifica `scripts/check-rt-safety.py` en `gate.sh` y en el CI.
 - `check-time-dependence.sh` re-corre sólo lo que esperó a ciegas (`scripts/CLAUDE.md`); la traza la
   escribe `run-cpp-tests.sh` en `tests/build/wait-trace/`.
 - Los sanitizers no son opcionales. Local, siempre `CTEST_JOBS=4`; ante un timeout, bajá `CTEST_JOBS`,
-  nunca subas el techo. No es el default del script a propósito. Comandos: `CLAUDE.md` raíz.
+  nunca subas el techo. No es el default del script a propósito:
+
+  ```bash
+  CTEST_JOBS=4 ASAN_OPTIONS=abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    SANITIZE=address,undefined bash scripts/run-cpp-tests.sh --timeout 180
+  CTEST_JOBS=4 TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+    SANITIZE=thread bash scripts/run-cpp-tests.sh --timeout 180
+  ```
 - `detect_leaks=1` no existe en macOS: rompe el discovery de gtest (`discover_tests failed`, exit 8).
 - El TSan local (libc++) es más débil que el del CI (libstdc++): para carreras manda el CI.
 - `tests/hostjni/`: librería JNI de host con `FakeAudioBackend`; valida la frontera JNI/Kotlin, no
