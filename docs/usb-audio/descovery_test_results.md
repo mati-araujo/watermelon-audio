@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-04-13. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 1.   GHW USB AUDIO (UAC1, VID=0x31B2)
 1.a. Playback solo → audio sale limpio, sin distorsión: pasa 
 1.b. Full-duplex → input_fx funciona, sin garble (este fue el bug de v1.2.2): pasa

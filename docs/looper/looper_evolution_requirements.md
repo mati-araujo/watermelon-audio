@@ -1,5 +1,8 @@
 # Requerimiento: Looper Evolution — DSP y motor
 
+> [!NOTE]
+> **Propuesta previa al flujo de specs — congelada.** Último cambio: 2026-09-16. Lo que se tomó de acá vive como REQ/MINI en las specs; lo que no, sigue siendo sólo una propuesta. Mapa: [docs/README.md](../README.md).
+
 **Proyecto:** watermelon-audio (motor C++/Kotlin)
 **Documento hermano:** `NoisyPad/docs/korg-req/phase16_looper_evolution.md` (app, UX, orquestación)
 **Relacionado:** `docs/kmp/kmp_requirements.md` (reglas KMP/iOS de este repo)

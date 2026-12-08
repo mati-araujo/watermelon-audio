@@ -1,5 +1,8 @@
 # Etapa 2 — Descubrimiento completo y selección dirigida
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-05-04. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Estado:** API PÚBLICA, WIRING Y FIXTURES HOST IMPLEMENTADOS — pendiente validación hardware/golden raw.
 **Dependencias:** stage 1 mergeado (necesita `configureSampleRate()` funcional y UAC version explícita).
 **Duración estimada:** 4–6 días.

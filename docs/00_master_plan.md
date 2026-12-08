@@ -1,5 +1,8 @@
 # NoisyPad — Audio Module Extraction: Master Plan
 
+> [!NOTE]
+> **Histórico — congelado.** Extracción de la librería desde NoisyPad (abr–jun 2026). Último cambio: 2026-04-08. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](README.md).
+
 **De modulo Android monolitico a libreria multiplataforma independiente**
 
 *v1.0 — Abril 2026 | Plan de implementacion*

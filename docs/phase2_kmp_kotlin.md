@@ -1,5 +1,8 @@
 # Phase 2 — KMP Kotlin Layer — COMPLETADA 2026-04-08
 
+> [!NOTE]
+> **Histórico — congelado.** Extracción de la librería desde NoisyPad (abr–jun 2026). Último cambio: 2026-04-09. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](README.md).
+
 **Preparar la capa Kotlin para Kotlin Multiplatform**
 
 *Prerequisito: Phase 1 completada (C++ modularizado, C API funcional)*

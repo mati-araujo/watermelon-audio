@@ -1,5 +1,8 @@
 # Fase 1 — Latencia por configuración: perfiles, transfers de 1 ms y pacer en ms
 
+> [!NOTE]
+> **Histórico — congelado.** Programa de latencia USB (jun 2026). Último cambio: 2026-06-13. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Objetivo:** round-trip ~10–14 ms sin cambios estructurales — solo re-parametrizar el pipeline existente y exponer las palancas correctas. Todo detrás de un **perfil de latencia** seleccionable; el comportamiento actual queda como `SAFE`.
 
 **Hallazgos cubiertos:** L1, L2, L3, L4, L8.

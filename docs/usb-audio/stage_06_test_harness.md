@@ -1,5 +1,8 @@
 # Etapa 6 — Test harness profesional
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-04-10. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Estado:** propuesta — no iniciada.
 **Dependencias:** stages 1–5 mergeados (la API está consolidada, los backends son estables).
 **Duración estimada:** 4–6 días.

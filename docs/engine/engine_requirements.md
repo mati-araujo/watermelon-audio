@@ -1,5 +1,8 @@
 # Requerimiento: Solidez del motor de audio — watermelon-audio
 
+> [!NOTE]
+> **Histórico — congelado.** Programa de solidez del motor (WD-*), de antes del flujo de specs. Último cambio: 2026-08-20. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Proyecto:** watermelon-audio (**v2.0.2**). Coordenada KMP: `com.watermellonstudios:audio`
 **Prefijo de items:** `WD-N.N` (Watermelon Durability). **No** continúa la numeración `WA-N.N`:
 esa pertenece al programa KMP/iOS Readiness (`docs/kmp/kmp_requirements.md`), que cerró
