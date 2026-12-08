@@ -1,26 +1,22 @@
 # Watermelon Audio
 
-Motor de sintesis en tiempo real con efectos DSP profesionales. C++20 + Oboe + Kotlin
-Multiplatform. **Watermelon Studios.** Lo consume NoisyPad via GitHub Packages.
+Motor de síntesis en tiempo real con efectos DSP. C++20 + Oboe + Kotlin Multiplatform. **Watermelon
+Studios.** Lo consume NoisyPad vía GitHub Packages.
 
-Este archivo es el **nucleo**. Cada trampa local vive en el `CLAUDE.md` del subdirectorio que
-toca (se carga al trabajar ahi); la historia y los porques largos, en `docs/dev/`. Antes de
-editar en un directorio con `CLAUDE.md`, leelo.
+Este es el **núcleo**: cada trampa local vive en el `CLAUDE.md` de su subdirectorio (leelo antes de
+editar ahí) y los porqués, en `docs/dev/`.
 
 ## Mapa y stack
 
-Mapa de `audio/src/` y `harness/`, tabla de versiones y targets KMP: `docs/dev/mapa-y-stack.md`.
-Detalle por archivo y su historia: `docs/dev/arquitectura.md`. Cada pin tiene **una sola fuente**:
-`scripts/check-dep-pins.py` falla si aparece en un segundo lugar.
+Mapa, versiones y targets KMP: `docs/dev/mapa-y-stack.md`; detalle por archivo: `docs/dev/arquitectura.md`.
+Cada pin tiene **una sola fuente** (`scripts/check-dep-pins.py`).
 
 ## Conteos medidos
 
-Esta tabla **la escribe `scripts/check-doc-counts.py`, no la mano** (REQ-021); corre en
-`gate.sh` y en el CI, asi que un numero stale es **rojo**. Se re-mide con
-`python3 scripts/check-doc-counts.py --update` y **su diff es la revision**. Editarla a mano
-fabrica la prueba de una medicion que no se hizo. No vigila lo que exige *correr* algo (suite de
-host, cobertura del arnes JNI): eso lo imprime el comando que lo produce. **Medir antes de
-citar** cualquier otro numero; por que, en `docs/dev/conteos-que-envejecen.md`.
+La tabla **la escribe `scripts/check-doc-counts.py`, nunca la mano** (REQ-021): un número stale es rojo en
+`gate.sh` y en el CI. Se re-mide con `python3 scripts/check-doc-counts.py --update` y su diff es la revisión.
+Lo que exige *correr* algo (suite, cobertura del arnés) lo imprime su comando. **Medí antes de citar**
+cualquier otro número (`docs/dev/conteos-que-envejecen.md`).
 
 <!-- BEGIN conteos-medidos — los escribe scripts/check-doc-counts.py, NO la mano -->
 | métrica | valor | qué mide |
@@ -43,87 +39,64 @@ citar** cualquier otro numero; por que, en `docs/dev/conteos-que-envejecen.md`.
 
 ## Innegociables
 
-- **Callback de audio 100 % lock-free**: nunca mutex, new, malloc ni log. Lo verifica
-  `check-rt-safety.py`. Reglas y trampas: `audio/src/main/cpp/CLAUDE.md`.
-- **El thread RT jamas entra a Kotlin**; el estado sale por polling o colas lock-free.
-- **commonMain**: cero `android.*`/`java.*`. **Portabilidad C++**: `jni.h`/`android/` sólo en
-  `jni/`, `usb/`, `OboeBackend`, `LibusbBackend`, `PlatformAndroid.cpp`. `windows.h` y las APIs
-  sólo-POSIX/sólo-Windows sólo en la capa declarada (`platform/`, los backends de su plataforma,
-  `usb/`, `jni/`): lo vigila `check-cpp-portability.sh` y la red es `windows-cross`. Los paths
-  `const char*` son UTF-8 y se abren por `platform/`.
-- **Tests**: nunca sincronizar con una duracion y afirmar despues (REQ-002); ver
-  `audio/src/main/cpp/CLAUDE.md`.
-- **JNI**: tres preguntas (simbolo, firma, ejecucion), cada una con su gate; ver
-  `audio/src/main/cpp/jni/CLAUDE.md`.
-- 🔴 **`.github/local-gate.json` lo escribe `gate.sh` y NADIE MAS**, agentes incluidos.
-  Escribirlo o "regenerarlo" a mano para acallar un CI rojo es fabricar la prueba. Si el gate no
-  pasa, se arregla el codigo.
-- **Un baseline es un trinquete y su diff es la revision.** Si tu cambio paga una deuda, saca la
-  entrada; si aparece una nueva, se arregla el codigo. Cobertura del walker de RT y homonimos de
-  mechanism-callers: **se renombra el metodo**, no se redeclara (`scripts/CLAUDE.md`).
+- **Callback de audio 100 % lock-free**: nunca mutex, new, malloc ni log (`check-rt-safety.py`; reglas en
+  `audio/src/main/cpp/CLAUDE.md`). **El thread RT jamás entra a Kotlin**: el estado sale por polling o
+  colas lock-free.
+- **commonMain**: cero `android.*`/`java.*`. **C++**: `jni.h`/`android/` sólo en `jni/`, `usb/`,
+  `OboeBackend`, `LibusbBackend`, `PlatformAndroid.cpp`; `windows.h` y las APIs sólo-POSIX/sólo-Windows
+  sólo en su capa (`platform/`, los backends de su plataforma, `usb/`, `jni/`), vigilado por
+  `check-cpp-portability.sh` y `windows-cross`. Los paths `const char*` son UTF-8 y se abren por `platform/`.
+- **Tests**: nunca sincronizar con una duración y afirmar después (REQ-002).
+- **JNI**: tres preguntas (símbolo, firma, ejecución), cada una con su gate (`audio/src/main/cpp/jni/CLAUDE.md`).
+- 🔴 **`.github/local-gate.json` lo escribe `gate.sh` y NADIE MÁS**, agentes incluidos. Escribirlo o
+  "regenerarlo" a mano para acallar un CI rojo es fabricar la prueba: si el gate no pasa, se arregla el código.
+- **Un baseline es un trinquete y su diff es la revisión.** Si pagás una deuda, sacá la entrada; si aparece
+  una nueva, se arregla el código. Cobertura del walker de RT y homónimos de mechanism-callers: **se renombra
+  el método**, no se redeclara (`scripts/CLAUDE.md`).
 
 ## Commits y merges
 
-**Master sólo acepta merge commits** (ADR-0011; squash y rebase deshabilitados desde el
-2026-08-31). Por eso **cada commit de etapa llega a `master` y release-please lo lee**: su tipo es
-una entrada del CHANGELOG publico.
+**Master sólo acepta merge commits** (ADR-0011): cada commit de etapa llega a `master` y release-please lee
+su tipo como entrada del CHANGELOG público (`docs/dev/commits-y-changelog.md`).
 
-- Commit de etapa **interno** → `chore:`, `build:`, `ci:`, `test:`, `docs:` o `refactor:` (ocultos).
-- `feat:`, `fix:`, `perf:`, `revert:` sólo para lo que un consumidor entenderia en el CHANGELOG.
-  Pregunta: *"¿esto le cambia algo a NoisyPad?"*
-- El titulo del PR va con prefijo convencional (nombra el merge commit).
-
-Medicion que sostiene la regla: `docs/dev/commits-y-changelog.md`.
+- Interno → `chore:`, `build:`, `ci:`, `test:`, `docs:` o `refactor:` (ocultos).
+- `feat:`, `fix:`, `perf:`, `revert:` sólo si *"¿esto le cambia algo a NoisyPad?"* es sí.
+- El título del PR va con prefijo convencional (nombra el merge commit).
 
 ## Comandos
 
-```bash
-bash scripts/gate.sh                     # TODO lo de los jobs ios, build y cpp-tests-macos; si da
-                                         # verde atesta en .github/local-gate.json y el CI del PR
-                                         # saltea esos jobs. En push a master el CI corre entero.
-bash scripts/gate.sh --only ios          # un gate solo, para iterar. NO atesta
-bash scripts/gate.sh --with-sanitizers   # + ASan/UBSan local (opt-in, no atesta)
+`[gate]` = lo corre `bash scripts/gate.sh`, que si da verde atesta y el CI del PR saltea `ios`, `build` y
+`cpp-tests-macos` (en push a master corre todo). `--only <gate>` itera sin atestar; `--with-sanitizers` suma
+ASan/UBSan, tampoco atesta. Los jobs de ubuntu (`cpp-tests`, `-asan`, `-tsan`) nunca se atestan: **el TSan de Linux es la única
+autoridad sobre carreras** (`docs/ci/local_first.md`).
 
-./gradlew :audio:assembleDebug           # [gate] (4 ABIs)   ·  :audio:assembleRelease [gate]
-./gradlew :audio:testDebugUnitTest       # [gate] commonTest JVM + arnes JNI; imprime su cobertura
+```bash
+./gradlew :audio:assembleDebug           # [gate] 4 ABIs; también :audio:assembleRelease [gate]
+./gradlew :audio:testDebugUnitTest       # [gate] commonTest JVM + arnés JNI
 ./gradlew :audio:iosSimulatorArm64Test   # [gate] (Xcode con first-launch hecho)
 ./gradlew :audio:compileKotlinIosArm64   # Kotlin para iOS, por target
-./gradlew :audio:compileIosMainKotlinMetadata   # el source set COMPARTIDO iosMain: NI gate.sh NI
-                                         # el CI lo compilan, y es lo que compila un consumidor KMP
-                                         # con targets iOS. Correlo si tocas iosMain. Necesita
-                                         # kotlin.mpp.enableCInteropCommonization (gradle.properties)
-bash scripts/run-cpp-tests.sh            # [gate] suite C++ de host; ctest imprime el total
-powershell -File scripts/run-cpp-tests.ps1   # la misma suite en la PC Windows (MSYS2 UCRT64)
-powershell -File scripts/gate-windows.ps1    # gate LOCAL de la PC Windows (suite, lint, DLL); no atesta
+./gradlew :audio:compileIosMainKotlinMetadata  # si tocás iosMain: ni gate ni CI lo compilan
+bash scripts/run-cpp-tests.sh            # [gate] suite C++ de host (sanitizers: cpp/CLAUDE.md)
 bash scripts/build-ios.sh                # [gate] libwatermelon_audio.a, ambos slices + link
 bash scripts/build-harness.sh            # [gate] :harness Android + iOS + arranque de la app
+bash scripts/test-attestation.sh         # verificador de la atestación
 ./gradlew :audio:publishToMavenLocal     # NoisyPad local (o includeBuild en su settings)
-./gradlew :audio:publishAllPublicationsToGitHubPackagesRepository   # GitHub (CI/produccion)
-bash scripts/test-attestation.sh         # el verificador de la atestacion (~10 s)
-
-# Sanitizers: SIEMPRE con CTEST_JOBS=4 en esta maquina. Si da timeout, bajar CTEST_JOBS,
-# nunca subir el techo. detect_leaks=1 no existe en macOS.
-CTEST_JOBS=4 ASAN_OPTIONS=abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-  SANITIZE=address,undefined bash scripts/run-cpp-tests.sh --timeout 180
-CTEST_JOBS=4 TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
-  SANITIZE=thread bash scripts/run-cpp-tests.sh --timeout 180
+powershell -File scripts/gate-windows.ps1     # PC Windows: suite, lint, DLL; no atesta
+powershell -File scripts/run-cpp-tests.ps1    # PC Windows: sólo la suite
 ```
 
-`gate.sh` **no** corre los tres jobs de ubuntu (`cpp-tests`, `-asan`, `-tsan`): nunca se
-atestan, porque el TSan local (libc++) es mas debil que el del CI (libstdc++). **El TSan de
-Linux es la unica autoridad sobre carreras.** Reparto y numeros: `docs/ci/local_first.md`.
+Publicar a GitHub Packages (`publishAllPublicationsToGitHubPackagesRepository`) es del workflow `Publish`
+(`docs/release.md`). Lints y trinquetes: `scripts/CLAUDE.md`; medición
+del afinador y del corpus: `audio/src/main/cpp/analysis/CLAUDE.md`.
 
-Que vigila cada lint del gate y sus trinquetes: `scripts/CLAUDE.md`; los scripts
-de medicion del afinador y del corpus, en `audio/src/main/cpp/analysis/CLAUDE.md`.
-
-## Agregar codigo nuevo
+## Agregar código nuevo
 
 - Efecto → `audio/src/main/cpp/effects/CLAUDE.md`
 - Synth engine → `audio/src/main/cpp/engines/CLAUDE.md`
-- Funcion JNI → `audio/src/main/cpp/jni/CLAUDE.md`
+- Función JNI → `audio/src/main/cpp/jni/CLAUDE.md`
 
 ## Links
 
 - Qué doc leer y cuál ignorar (lo **Histórico** no es fuente de verdad): `docs/README.md`
 - Consumidor principal: NoisyPad (`github.com/mati-araujo`, privado). Workflow: `CONTRIBUTING.md`
-- Historia de la extraccion: `docs/00_master_plan.md`
+- Historia de la extracción: `docs/00_master_plan.md`
