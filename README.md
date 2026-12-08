@@ -1,85 +1,58 @@
 # Watermelon Audio
 
-Real-time audio synthesis and effects engine for Android. C++20 + Oboe + Kotlin Multiplatform.
+Real-time synthesis and DSP effects engine. C++20 core, Kotlin Multiplatform API.
+Targets **Android** (Oboe / libusb), **iOS** (CoreAudio) and **desktop JVM**.
 
 **Watermelon Studios** — *Make sound. See sound. Feel sound.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Kotlin](https://img.shields.io/badge/Kotlin-2.3.20-7F52FF.svg)
 ![C++](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)
-![Platform](https://img.shields.io/badge/Platform-Android-3DDC84.svg)
+![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20iOS%20%7C%20JVM-3DDC84.svg)
 
----
+> Versions, pins and measured counts are deliberately **not** written here: they drift.
+> Current release → [CHANGELOG.md](CHANGELOG.md). Toolchain → [docs/dev/mapa-y-stack.md](docs/dev/mapa-y-stack.md).
+> All documentation, by audience → [docs/README.md](docs/README.md).
 
 ## Features
 
-- **Low Latency** — <10ms via Oboe (AAudio/OpenSL ES)
-- **7 Synth Engines** — Classic, FM, Karplus-Strong, Supersaw, Wavetable, Granular, SoundFont
-- **20 Professional Effects** — Filter, Delay, Reverb, Chorus, Flanger, Phaser, Distortion, Compressor, EQ, Vocoder, and more
-- **16-Voice Polyphony** — VoicePool with stealing strategies, ADSR envelopes
-- **8-Track Looper** — Independent playheads, loop regions, overdub, import/export WAV
-- **Mixer** — Per-track volume/pan/mute/solo, master volume, peak metering
-- **Arpeggiator** — 10 patterns, swing, gate, latch, scale-aware
-- **SoundFont Support** — SF2 loading via TinySoundFont, mmap, lock-free SPSC
-- **Musical Scales** — 12 scale modes including quarter-tone (24-TET)
-- **USB Audio** — Libusb backend for low-latency USB audio interfaces
-- **Kotlin Multiplatform** — commonMain (pure Kotlin) + androidMain (JNI)
+- **Low latency** — Oboe (AAudio/OpenSL ES) on Android, CoreAudio on iOS; the audio callback is lock-free and allocation-free.
+- **Synth engines** — classic oscillators, FM, Karplus-Strong, Supersaw, Wavetable, Granular, SoundFont (SF2/SF3 via a TinySoundFont fork).
+- **Effects** — filter, delays, reverbs (hall, plate, spring, shimmer, riser), chorus, phaser, distortion, amp + cabinet, compressor, vocoder, decimators and more (see `EffectType`).
+- **Voices** — VoicePool with stealing strategies, ADSR, dual-touch and multi-touch.
+- **Looper** — multi-track (16 hardware tracks), loop regions, overdub, WAV import/export.
+- **Tuner** — lock-free analysis thread (phase slope, strobe, inharmonicity); accuracy contract in [docs/tuner/accuracy_contract.md](docs/tuner/accuracy_contract.md).
+- **Offline rendering** — songs and mixes rendered off the RT thread ([docs/dev/render-offline.md](docs/dev/render-offline.md)).
+- **USB audio** — libusb backend for UAC interfaces (Android).
+- **Pure C API** — `watermelon_audio.h`, the same engine behind JNI (Android/JVM) and cinterop (iOS).
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────┐
-│  Kotlin API (commonMain)                    │
-│  AudioEngine, IEffectManager, factories     │
-│  Domain models, StateFlow, coroutines       │
-├─────────────────────────────────────────────┤
-│  Bridge (androidMain)                       │
-│  AudioNativeBridge (222 JNI functions)      │
-│  IAudioNativeBridge interface (~70 methods) │
-├─────────────────────────────────────────────┤
-│  C API — watermelon_audio.h                 │
-│  181 functions, pure C, platform-agnostic   │
-├─────────────────────────────────────────────┤
-│  C++20 Engine                               │
-│  ┌─────────┬──────────┬─────────┐           │
-│  │  DSP    │ Effects  │ Engines │           │
-│  │ (30 f.) │ (53 f.)  │ (9 f.)  │           │
-│  ├─────────┼──────────┼─────────┤           │
-│  │  Voice  │ Looper   │ Seq.    │           │
-│  │ (10 f.) │ (3 f.)   │ (arp)   │           │
-│  └─────────┴──────────┴─────────┘           │
-│  AudioEngine facade + 7 subsystems          │
-├─────────────────────────────────────────────┤
-│  Backends: Oboe | Libusb                    │
-└─────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+  app["Consumer app (NoisyPad)"] --> api
+  subgraph kotlin["Kotlin Multiplatform"]
+    api["commonMain — AudioEngine, IEffectManager, ITuner, factories, StateFlow"]
+    jvm["jvmSharedMain — AudioNativeBridge (JNI)"]
+    ios["iosMain — IosAudioBridge (cinterop)"]
+    api --> jvm & ios
+  end
+  jvm --> capi
+  ios --> capi
+  capi["C API — watermelon_audio.h (pure C)"] --> core
+  subgraph cpp["C++20 engine"]
+    core["core — AudioEngine facade + subsystems"]
+    core --> dsp["dsp"] & fx["effects"] & eng["engines"] & voice["voice"] & loop["looper"] & ana["analysis (tuner)"]
+  end
+  core --> be["backends — Oboe · libusb · CoreAudio · desktop"]
 ```
 
-### Source Layout
-
-```
-audio/src/
-  commonMain/kotlin/    52 files — pure Kotlin, zero Android deps
-    api/                AudioEngine interface, factories, IAudioNativeBridge
-    domain/             Effect types, oscillators, scales, modes, USB types
-    callback/           AudioLogger, AudioAnalyticsListener
-    internal/           AudioEngineImpl, EffectManagerImpl, StateSynchronizer
-  androidMain/kotlin/   18 files — JNI bridge, USB, platform-specific
-    internal/bridge/    AudioNativeBridge (2,619 LOC, 222 JNI functions)
-    internal/usb/       USB audio driver (DataStore, BroadcastReceiver)
-  main/cpp/             C++20 engine
-    api/                C API (watermelon_audio.h — 181 functions)
-    dsp/                Biquad, FDN, LFO, ADSR, delay lines, FFT
-    effects/            20 effects + EffectChain + EffectRegistry
-    engines/            7 synth engines + SoundFont
-    voice/              VoiceManager, VoicePool, polyphony
-    looper/             AudioLooper, TrackBuffer, WavFile
-    core/               AudioEngine facade + 7 subsystems
-    backends/           IAudioBackend, OboeBackend, LibusbBackend
-```
+The RT thread never enters Kotlin: state leaves the engine by polling or lock-free queues.
+Per-file map: [docs/dev/arquitectura.md](docs/dev/arquitectura.md).
 
 ## Installation
 
-### From GitHub Packages
+GitHub Packages. Consume the **KMP coordinate** `com.watermellonstudios:audio`
+(`audio-android` is only the Android AAR).
 
 ```kotlin
 // settings.gradle.kts
@@ -88,106 +61,63 @@ dependencyResolutionManagement {
         maven {
             url = uri("https://maven.pkg.github.com/mati-araujo/watermelon-audio")
             credentials {
-                username = project.findProperty("gpr.user")?.toString()
-                password = project.findProperty("gpr.key")?.toString()
+                username = providers.gradleProperty("gpr.user").orNull
+                password = providers.gradleProperty("gpr.key").orNull
             }
         }
     }
 }
 
-// build.gradle.kts
+// build.gradle.kts — <version>: latest entry of CHANGELOG.md
 dependencies {
-    implementation("com.watermellonstudios:audio-android:1.5.0")
+    implementation("com.watermellonstudios:audio:<version>")
 }
 ```
 
-### From Local Maven
+Local development against NoisyPad (composite build or `publishToMavenLocal`): [CONTRIBUTING.md](CONTRIBUTING.md).
 
-```bash
-# In this repo:
-./gradlew :audio:publishToMavenLocal
-
-# In consuming project — add mavenLocal() to repositories:
-dependencies {
-    implementation("com.watermellonstudios:audio-android:1.5.0")
-}
-```
-
-## Quick Start
+## Quick start
 
 ```kotlin
-// Create engine with defaults
-val engine = AudioEngineFactory.create()
+val engine = AudioEngineFactory.create()           // config tuned to the device
+// or: AudioEngineFactory.create(AudioEngineConfig.builder().logger(myLogger).build())
 
-// Or with custom config
-val engine = AudioEngineFactory.create(
-    AudioEngineConfig.builder()
-        .logger(myLogger)
-        .analyticsListener(myAnalytics)
-        .build()
-)
+scope.launch {
+    engine.start().getOrThrow()                    // suspend, returns Result<Unit>
 
-// Start audio
-engine.start()
+    engine.setOscillator(OscillatorType.SAW)
+    engine.setXY(0.5f, 0.7f)                       // lock-free: frequency, amplitude
+    engine.setMasterVolume(0.8f)
 
-// Control synthesis
-engine.setOscillator(OscillatorType.SAW)
-engine.setXY(0.5f, 0.7f)  // frequency, amplitude
-engine.setMasterVolume(0.8f)
+    if (engine.addEffect(EffectType.REVERB)) {
+        engine.setEffectParameter(0, EffectParameter.ReverbDecay.id, 3f)
+    }
 
-// Add effects
-engine.addEffect(EffectType.REVERB)
-engine.addEffect(EffectType.DELAY)
-engine.setEffectParameter(0, ReverbParams.DECAY, 0.7f)
-
-// Observe state
-engine.state.collect { state ->
-    updateUI(state)
+    engine.state.collect { state -> render(state) } // StateFlow<AudioState>
 }
 
-// Cleanup
 engine.release()
 ```
 
 ## Building
 
 ```bash
-./gradlew :audio:assembleDebug      # Debug build (4 ABIs)
-./gradlew :audio:assembleRelease    # Release build (optimized)
-./gradlew :audio:publishToMavenLocal # Publish to local Maven
+./gradlew :audio:assembleDebug        # 4 ABIs, needs the NDK
+bash scripts/run-cpp-tests.sh         # C++ host suite, no NDK / device
+bash scripts/gate.sh                  # everything CI checks on macOS (see CLAUDE.md)
 ```
 
-### Requirements
+## Thread safety
 
-| Requirement | Version                             |
-|------------|-------------------------------------|
-| Android Min SDK | 29 (Android 10)                     |
-| Compile SDK | 36                                  |
-| Kotlin | 2.3.20                              |
-| AGP | 9.2.1                               |
-| CMake | 3.22.1                              |
-| C++ | C++20                               |
-| NDK ABIs | arm64-v8a, armeabi-v7a, x86_64, x86 |
-
-## Thread Safety
-
-- **UI thread safe** — all Kotlin API methods can be called from any thread
-- **Audio thread** — 100% lock-free, zero allocations, atomic parameters
-- **Mutex categories** — lifecycle, effects, mode, input (separate locks, no contention)
-- **Real-time params** — `setXY()`, `setFrequencyAndAmplitude()` are lock-free (safe during playback)
+- Every Kotlin API method is callable from any thread.
+- Audio callback: lock-free, zero allocations, atomic parameters — enforced by `scripts/check-rt-safety.py`.
+- Real-time params (`setXY`, `setFrequencyAndAmplitude`) take no lock.
 
 ## Dependencies
 
-| Library | Version | License |
-|---------|---------|---------|
-| Oboe | 1.11.0 | Apache 2.0 |
-| kotlinx-coroutines | 1.10.2 | Apache 2.0 |
-| TinySoundFont | 0.9 | MIT |
-| pffft | 1.3.1 | FFTPACKv5 (BSD-like) |
-| AndroidX Core KTX | 1.18.0 | Apache 2.0 |
-| AndroidX DataStore | 1.2.1 | Apache 2.0 |
-| AndroidX Lifecycle | 2.10.0 | Apache 2.0 |
+Native code vendored or fetched by pinned hash: [audio/src/main/cpp/thirdparty/VENDORED.md](audio/src/main/cpp/thirdparty/VENDORED.md)
+(Oboe, pffft, TinySoundFont fork, libusb, googletest). Kotlin/AndroidX: `gradle/libs.versions.toml`.
 
 ## License
 
-Released under the [MIT License](LICENSE). Copyright (c) 2026 Matías Araujo (Watermelon Studios).
+[MIT](LICENSE). Copyright (c) 2026 Matías Araujo (Watermelon Studios).

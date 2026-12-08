@@ -1,5 +1,8 @@
 # Fase 3 — Modo experimental sub-5 ms (servicing por microframe, solo UAC2 HS)
 
+> [!NOTE]
+> **Histórico — congelado.** Programa de latencia USB (jun 2026). Último cambio: 2026-06-12. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Objetivo:** explorar el piso físico de usbfs/libusb en Android: URBs de 125–250 µs, bloques DSP de 16–32 frames, jitter budget de 1 ms. **Opt-in explícito**, gated por hardware probado, nunca default. Si el resultado en hardware real no baja de ~6 ms o el costo de CPU es inaceptable, la fase se cierra documentando el límite — eso también es un resultado válido.
 
 **Depende de:** Fases 0–2 validadas; Fase 5 disponible (sin el test de round-trip automatizado no se puede evaluar honestamente).

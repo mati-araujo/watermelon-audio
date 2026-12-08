@@ -8,13 +8,31 @@ Watermelon Audio publishes Maven artifacts to GitHub Packages from tags named
 The library version lives in `gradle.properties`:
 
 ```properties
-version=1.3.1
+version=X.Y.Z
 ```
 
 `audio/build.gradle.kts` reads that value for the Maven artifact version and
 passes it to CMake so `wma_get_version()` reports the same value.
 
 ## Cutting a release — three deliberate manual steps
+
+```mermaid
+sequenceDiagram
+  actor M as Maintainer
+  participant RP as Release Please
+  participant GH as master / tags
+  participant P as Publish
+  participant R as GitHub Packages
+  M->>RP: first dispatch
+  RP->>GH: opens release PR (CHANGELOG, manifest, gradle.properties)
+  M->>GH: merge release PR
+  M->>RP: second dispatch (easy to forget)
+  RP->>GH: GitHub release + tag vX.Y.Z
+  M->>P: dispatch on the tag
+  P->>P: wait for green CI of that commit (fail-closed)
+  P->>R: 4 publications
+  M->>R: verify the 4 artifacts (see below)
+```
 
 Since 2026-08-25 **none of these steps happen on their own.** `Release Please` used to run on
 every push to `master`, so any merge — a one-line `fix:` included — opened or updated a
@@ -131,8 +149,8 @@ For an emergency tag, update `gradle.properties`, commit it, then tag the exact
 same version:
 
 ```bash
-git tag v1.3.1
-git push origin v1.3.1
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
 If the tag already exists but the package was not published, run the `Publish`

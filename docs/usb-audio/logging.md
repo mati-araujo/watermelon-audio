@@ -1,5 +1,8 @@
 # USB Audio Logging Conventions
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-04-14. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 Status: **active** — introduced 2026-04-14 as part of the stage 3 / first-playback
 bug investigation cleanup.
 

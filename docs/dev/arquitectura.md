@@ -13,6 +13,7 @@ audio/src/
     callback/           AudioLogger, AudioAnalyticsListener (dependency inversion)
     internal/           AudioEngineImpl, EffectManagerImpl, StateSynchronizer,
                         ScaleQuantizer, ChordGenerator, BridgeConcurrency,
+                        mode/ (ModeTransitionManagerImpl, NativeModeStateWriter),
                         util/Format, util/Time
                         expect: AudioBridgeProvider, NativeLibraryLoader,
                                 currentDeviceCapabilities
@@ -22,9 +23,8 @@ audio/src/
     internal/bridge/    AudioNativeBridge (conteos: tabla del CLAUDE.md raiz)
     export/             Mp4AacTranscoder (API) + IAacEncoder, expect platformAacEncoder
   androidMain/kotlin/   USB, platform-specific; MediaCodecAacEncoder, LogcatAudioLogger
-  desktopMain/kotlin/   target jvm("desktop"): actual minimos (stderr, loadLibrary, sin AAC)
     internal/usb/       USB audio driver (DataStore, BroadcastReceiver)
-    internal/mode/      ModeTransitionManagerImpl, NativeModeStateWriter
+  desktopMain/kotlin/   target jvm("desktop"): actual minimos (stderr, loadLibrary, sin AAC)
   iosMain/kotlin/       6 files — IosAudioBridge (sobre cinterop), AudioBridgeProvider,
                         AudioSessionManager (AVAudioSession como Flow),
                         NativeLibraryLoader (no-op, link estatico),

@@ -124,5 +124,6 @@ de medicion del afinador y del corpus, en `audio/src/main/cpp/analysis/CLAUDE.md
 
 ## Links
 
+- Qué doc leer y cuál ignorar (lo **Histórico** no es fuente de verdad): `docs/README.md`
 - Consumidor principal: NoisyPad (`github.com/mati-araujo`, privado). Workflow: `CONTRIBUTING.md`
 - Historia de la extraccion: `docs/00_master_plan.md`

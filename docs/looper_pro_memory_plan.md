@@ -1,5 +1,8 @@
 # Looper Pro — Plan de memoria, CPU y estructuras de datos (watermelon-audio)
 
+> [!NOTE]
+> **Histórico — congelado.** Plan o auditoría puntual. Último cambio: 2026-07-03. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](README.md).
+
 **Objetivo:** sentar la base técnica del motor de loops para mezcla profesional en vivo:
 pistas largas con silencio (inicio/medio/final) sin costo de memoria, loops repetibles X veces,
 escalado por tier de dispositivo (más pistas / más duración / más budget en gama alta),

@@ -8,7 +8,7 @@ git clone https://github.com/mati-araujo/watermelon-audio.git
 cd watermelon-audio
 
 # Create local.properties with Android SDK path
-echo "sdk.dir=C:\\Users\\<user>\\AppData\\Local\\Android\\Sdk" > local.properties
+echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties   # macOS; Windows: C:\\Users\\<user>\\AppData\\Local\\Android\\Sdk
 
 # Build
 ./gradlew :audio:assembleDebug
@@ -29,7 +29,7 @@ Best for active development where you're making frequent changes.
 // NoisyPad/settings.gradle.kts — add before include(":app"):
 includeBuild("../watermelon-audio") {
     dependencySubstitution {
-        substitute(module("com.watermellonstudios:audio-android"))
+        substitute(module("com.watermellonstudios:audio"))
             .using(project(":audio"))
     }
 }
@@ -39,30 +39,31 @@ includeBuild("../watermelon-audio") {
 
 **3. When done, remove the `includeBuild` block and publish:**
 ```bash
-cd ~/android/watermelon-audio
+cd ../watermelon-audio
 ./gradlew :audio:publishToMavenLocal
 ```
 
 **4. Verify NoisyPad builds against the published artifact** (not composite).
 
-### Option B: SNAPSHOT workflow (CI-friendly)
+### Option B: Maven Local workflow
 
 Best for isolated changes or when working from different machines.
 
 ```bash
 # 1. Make changes in watermelon-audio
-cd ~/android/watermelon-audio
+cd ../watermelon-audio
 # ... edit code ...
 
 # 2. Publish locally
 ./gradlew :audio:publishToMavenLocal
 
-# 3. Build NoisyPad (auto-resolves new SNAPSHOT)
-cd ~/android/NoisyPad
+# 3. Build NoisyPad (reads the artifact just published to ~/.m2)
+cd ../NoisyPad
 ./gradlew assembleDebug
 ```
 
-SNAPSHOT versions in local Maven are resolved fresh each build — no version bump needed.
+`mavenLocal()` is read on every build, so re-publishing the same version is picked up — no bump needed.
+The version is the one in `gradle.properties`; NoisyPad must ask for that exact version.
 
 ### Option C: Release workflow (production)
 
@@ -87,11 +88,11 @@ For shipping to production:
 # It waits for the CI of the commit to be green before publishing (fail-closed); the
 # `saltear_espera_ci` input skips that wait, and is only for a rescue. See docs/release.md.
 
-# 4. Update version in NoisyPad
-# All build.gradle.kts: "com.watermellonstudios:audio-android:<released-version>"
+# 5. Update version in NoisyPad
+# All build.gradle.kts: "com.watermellonstudios:audio:<released-version>" (KMP coordinate)
 
-# 5. Build and test NoisyPad
-cd ~/android/NoisyPad
+# 6. Build and test NoisyPad
+cd ../NoisyPad
 ./gradlew assembleRelease
 ```
 

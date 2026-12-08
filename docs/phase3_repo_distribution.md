@@ -1,5 +1,8 @@
 # Phase 3 — Repositorio y Distribucion
 
+> [!NOTE]
+> **Histórico — congelado.** Extracción de la librería desde NoisyPad (abr–jun 2026). Último cambio: 2026-06-01. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](README.md).
+
 **Extraer a repositorio independiente y publicar via GitHub Packages**
 
 *Prerequisito: Phase 2 completada (KMP structure funcional)*

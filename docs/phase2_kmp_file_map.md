@@ -1,5 +1,8 @@
 # Phase 2 — KMP File Migration Map
 
+> [!NOTE]
+> **Histórico — congelado.** Extracción de la librería desde NoisyPad (abr–jun 2026). Último cambio: 2026-04-09. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](README.md).
+
 **Clasificacion de los 65 archivos Kotlin del modulo audio.**
 *Generado 2026-04-07 contra el codebase real.*
 

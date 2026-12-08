@@ -1,5 +1,8 @@
 # Auditoría de Implementación — Driver E1, E2, E3(core) — 2026-07-08
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-07-08. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Contra:** `docs/usb-audio/PLAN_DRIVER_2026-07.md` (Etapas 1–3).
 **Commit auditado:** `38e2979` "usb improvements".
 **Contexto:** E1 y E2 con build verificado; **E3 nunca se compiló** (sandbox sin gradlew) — auditoría profunda de compilabilidad y corrección.

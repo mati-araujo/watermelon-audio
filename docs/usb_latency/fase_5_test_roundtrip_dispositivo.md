@@ -1,5 +1,8 @@
 # Fase 5 — Test de round-trip en dispositivo real (loopback físico)
 
+> [!NOTE]
+> **Histórico — congelado.** Programa de latencia USB (jun 2026). Último cambio: 2026-06-12. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Objetivo:** medición automatizada y confiable de la latencia round-trip **real** (analógica, end-to-end) usando un DAC USB full-duplex con la salida conectada a la entrada por un cable miniplug↔miniplug. La librería provee toda la lógica (estímulo, captura, análisis, estado, resultado); **NoisyPad implementa solo la UI** consumiendo la API Kotlin.
 
 Es además la herramienta de verificación de las Fases 1–3 (criterios de aceptación) y la fuente del `measuredRoundTripMs` que persiste la Fase 2.3.
