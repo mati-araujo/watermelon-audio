@@ -57,6 +57,8 @@ flowchart LR
 | La precisión del afinador | [tuner/accuracy_contract.md](tuner/accuracy_contract.md) |
 | Sanitizers en esta máquina | [dev/sanitizers.md](dev/sanitizers.md) |
 | Por qué un `feat:` aparece en el CHANGELOG | [dev/commits-y-changelog.md](dev/commits-y-changelog.md) |
+| Por qué el callback es lock-free, los dos builds y los niveles de la suite | [dev/motor-cpp.md](dev/motor-cpp.md) (las reglas cortas: `audio/src/main/cpp/CLAUDE.md`) |
+| Qué vigila cada lint del gate y por qué | [dev/lints.md](dev/lints.md) (las reglas cortas: `scripts/CLAUDE.md`) |
 | Por qué los conteos los escribe un script | [dev/conteos-que-envejecen.md](dev/conteos-que-envejecen.md) |
 | Qué hay vendorizado y cómo buscar CVEs | [VENDORED.md](../audio/src/main/cpp/thirdparty/VENDORED.md) |
 
@@ -70,7 +72,7 @@ flowchart LR
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Flujo cruzado con NoisyPad y credenciales |
 | [CHANGELOG.md](../CHANGELOG.md) | **Generado** por release-please; no se edita a mano |
 | [release.md](release.md) | Cortar, publicar y verificar una versión |
-| [dev/](dev/) | Los porqués que salieron de `CLAUDE.md` (mapa, arquitectura, render, mezcla, canción, sanitizers, commits, conteos) |
+| [dev/](dev/) | Los porqués que salieron de `CLAUDE.md` (mapa, arquitectura, render, mezcla, canción, sanitizers, commits, conteos, lints, motor C++) |
 | [ci/local_first.md](ci/local_first.md) | Análisis medido del CI local-first |
 | [kmp/c_api_coverage.md](kmp/c_api_coverage.md) | Cobertura C API vs JNI (§3 medido; el detalle, por script) |
 | [tuner/accuracy_contract.md](tuner/accuracy_contract.md) | Contrato de precisión del afinador |
@@ -103,4 +105,5 @@ specs privado, no acá. Lo congelado **no se mueve**: las specs lo citan por rut
   `check-doc-counts.py` lo vigilan donde pueden).
 - **Diagramas en Mermaid** dentro del `.md` (GitHub los dibuja): se versionan como texto y el diff
   es la revisión. Nada de imágenes de diagramas.
+- **Idioma:** `README.md` en inglés (lo lee el consumidor); todo lo demás en español.
 - **Algo se cierra → marca de Histórico** arriba, con la fecha; no se borra ni se mueve.

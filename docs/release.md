@@ -1,78 +1,75 @@
-# Release workflow
+# Cómo se saca una versión
 
-Watermelon Audio publishes Maven artifacts to GitHub Packages from tags named
-`vX.Y.Z`.
+Watermelon Audio publica artefactos Maven en GitHub Packages a partir de tags `vX.Y.Z`.
 
-## Source of truth
+## La fuente de la versión
 
-The library version lives in `gradle.properties`:
+La versión de la librería vive en `gradle.properties`:
 
 ```properties
 version=X.Y.Z
 ```
 
-`audio/build.gradle.kts` reads that value for the Maven artifact version and
-passes it to CMake so `wma_get_version()` reports the same value.
+`audio/build.gradle.kts` la lee para la versión del artefacto Maven y se la pasa a CMake, así
+`wma_get_version()` devuelve lo mismo.
 
-## Cutting a release — three deliberate manual steps
+## Cortar una versión: tres gestos manuales a propósito
 
 ```mermaid
 sequenceDiagram
-  actor M as Maintainer
+  actor M as Mantenedor
   participant RP as Release Please
   participant GH as master / tags
   participant P as Publish
   participant R as GitHub Packages
-  M->>RP: first dispatch
-  RP->>GH: opens release PR (CHANGELOG, manifest, gradle.properties)
-  M->>GH: merge release PR
-  M->>RP: second dispatch (easy to forget)
+  M->>RP: primer disparo
+  RP->>GH: abre el PR de release (CHANGELOG, manifest, gradle.properties)
+  M->>GH: mergea el PR de release
+  M->>RP: segundo disparo (fácil de olvidar)
   RP->>GH: GitHub release + tag vX.Y.Z
-  M->>P: dispatch on the tag
-  P->>P: wait for green CI of that commit (fail-closed)
-  P->>R: 4 publications
-  M->>R: verify the 4 artifacts (see below)
+  M->>P: disparo sobre el tag
+  P->>P: espera el CI verde de ese commit (fail-closed)
+  P->>R: 4 publicaciones
+  M->>R: verifica los 4 artefactos (ver abajo)
 ```
 
-Since 2026-08-25 **none of these steps happen on their own.** `Release Please` used to run on
-every push to `master`, so any merge — a one-line `fix:` included — opened or updated a
-release PR and dragged a full CI run behind it. That produced noise, not releases: a new
-version for every patch, and release PRs nobody had decided to cut.
+Desde el 2026-08-25 **ninguno de estos pasos ocurre solo.** `Release Please` corría en cada push
+a `master`, así que cualquier merge —un `fix:` de una línea incluido— abría o actualizaba un PR
+de release y arrastraba una corrida entera de CI. Eso producía ruido, no releases: una versión
+por parche y PRs de release que nadie había decidido cortar.
 
-1. Merge feature and fix commits to `master` using Conventional Commit prefixes
-   when possible: `feat:`, `fix:`, `perf:`, `build:`, `docs:`, `chore:`.
-2. **When you decide to cut a version**, trigger the `Release Please` workflow by hand
-   (`workflow_dispatch`). It reads every conventional commit since the last tag, so
-   nothing is lost by waiting — you only choose *when* to look at it.
-3. Review the release PR it opens:
+1. Mergear a `master` con prefijos de Conventional Commits (`feat:`, `fix:`, `perf:`, `build:`,
+   `docs:`, `chore:`). Qué tipo llega al CHANGELOG público: `CLAUDE.md` §Commits.
+2. **Cuando decidas cortar una versión**, disparar `Release Please` a mano
+   (`workflow_dispatch`). Lee todos los commits convencionales desde el último tag: esperar no
+   pierde nada, sólo elegís *cuándo* mirarlo.
+3. Revisar el PR de release que abre:
    - `CHANGELOG.md`
    - `.release-please-manifest.json`
    - `gradle.properties`
-4. Merge the release PR.
-5. **Trigger `Release Please` again.** This second dispatch is what creates the GitHub
-   release and the `vX.Y.Z` tag.
+4. Mergear el PR de release.
+5. **Disparar `Release Please` otra vez.** Ese segundo disparo crea el GitHub release y el tag
+   `vX.Y.Z`.
 
-   > 🔴 This step is easy to miss and it was missed the first time (2026-08-25, v2.10.0).
-   > While the workflow ran `on: push`, merging the release PR *was itself* a push, so the
-   > same run that opened the PR later tagged it — the tag looked like a consequence of the
-   > merge. With a manual trigger nothing observes that merge, so `gradle.properties` says
-   > the new version and **no tag exists**. Release Please is idempotent: running it against
-   > an already-merged release PR just creates the release and tag.
+   > 🔴 Este paso es fácil de olvidar, y se olvidó la primera vez (2026-08-25, v2.10.0).
+   > Mientras el workflow corría `on: push`, mergear el PR de release *era en sí* un push, así
+   > que la misma corrida que abrió el PR después lo tagueaba: el tag parecía consecuencia del
+   > merge. Con disparo manual nada observa ese merge, así que `gradle.properties` dice la
+   > versión nueva y **no existe el tag**. Release Please es idempotente: correrlo sobre un PR
+   > de release ya mergeado sólo crea el release y el tag.
 
-6. **Publish as a third explicit gesture**: trigger the `Publish` workflow against that
-   tag.
+6. **Publicar como tercer gesto explícito**: disparar el workflow `Publish` sobre ese tag.
 
-### What the split had to preserve
+### Lo que la separación tenía que conservar
 
-The old automatic publish job was the only one that waited for the CI of that exact
-commit to go green (`scripts/wait-for-ci.sh`), fail-closed: no green CI, no publish. The
-`Publish` workflow deliberately did *not* wait, because it was the emergency override —
-that is how v1.8.0 was rescued.
+El viejo job automático de publicación era el único que esperaba el CI verde de ese commit
+exacto (`scripts/wait-for-ci.sh`), fail-closed: sin CI verde, no se publica. El workflow
+`Publish` a propósito *no* esperaba, porque era la salida de emergencia: así se rescató v1.8.0.
 
-Moving publication would have dropped that guarantee silently, so `Publish` now waits by
-default and exposes a `saltear_espera_ci` input for a genuine rescue. **The safe path is
-the default; the shortcut has to be asked for.** Either way the job still fails before
-building if the tag version does not match `gradle.properties`.
+Mudar la publicación habría tirado esa garantía sin que nadie lo notara, así que `Publish` ahora
+espera por defecto y expone el input `saltear_espera_ci` para un rescate de verdad. **El camino
+seguro es el default; el atajo hay que pedirlo.** En los dos casos el job falla antes de compilar
+si la versión del tag no coincide con `gradle.properties`.
 
 ## Verificar el release CONTRA EL REGISTRO
 
@@ -90,7 +87,7 @@ cuatro sesiones —y anotado como tal en este repo— hasta que se preguntó de 
 credencial se estaba hablando.
 
 El que sirve es el **PAT que ya usás para consumir Packages** (ver
-`CONTRIBUTING.md` §Credentials). En esta máquina, hoy, está en
+`CONTRIBUTING.md` §Credenciales). En esta máquina, hoy, está en
 `NoisyPad/local.properties` como `gpr.key`, con scopes `repo, workflow,
 write:packages` — alcanza para listar. Para encontrarlo sin imprimirlo:
 
@@ -136,25 +133,25 @@ consumidor iOS sin nada, con el release y el changelog diciendo que salió.
 
 **2.0.2 fue el primero verificado así** (2026-08-13): presente en los cuatro.
 
-## Manual publish checks
+## Chequeos para una publicación manual
 
-Use these before publishing a local or emergency release:
+Antes de publicar un release local o de emergencia:
 
 ```bash
 ./gradlew :audio:assembleRelease
 ./gradlew :audio:publishToMavenLocal
 ```
 
-For an emergency tag, update `gradle.properties`, commit it, then tag the exact
-same version:
+Para un tag de emergencia: actualizar `gradle.properties`, commitearlo y taguear exactamente
+esa versión:
 
 ```bash
 git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-If the tag already exists but the package was not published, run the `Publish`
-workflow manually from GitHub Actions and choose the existing tag ref.
+Si el tag ya existe pero el paquete no se publicó, correr `Publish` a mano desde GitHub Actions
+eligiendo ese tag.
 
-Avoid passing `-Pversion=...` for releases. It can make the artifact version
-different from the checked-in version metadata.
+No pasar `-Pversion=...` en un release: el artefacto puede quedar con una versión distinta de la
+que está versionada.

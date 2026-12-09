@@ -371,8 +371,8 @@ protegía nada:
 Qué cambió: el detector lee una **traza** que deja `sleepFixed` y re-corre en paralelo sólo esos
 tests (en `push: master` corre la suite entera, y también sin traza válida); la suite compila a
 `-O1 -g` con asserts vivos. Mismos tests, mismos sanitizers, mismo detector; no se sacó un chequeo.
-Cómo funciona y su invariante: `scripts/CLAUDE.md`. Las excepciones al `-O1` (TSan, D6; Windows, D29, y macOS, D23, quedan a `-O0`, idénticos a master: Windows porque su suite no se puede verificar desde la PC de desarrollo, macOS por `SongMix`) y por
-qué: `audio/src/main/cpp/CLAUDE.md`.
+Cómo funciona: `docs/dev/lints.md`; su invariante, también en `scripts/CLAUDE.md`. Las excepciones al `-O1` (TSan, D6; Windows, D29, y macOS, D23, quedan a `-O0`, idénticos a master: Windows porque su suite no se puede verificar desde la PC de desarrollo, macOS por `SongMix`) y por
+qué: `docs/dev/motor-cpp.md`.
 
 **Medición base** (run 42848245291, PR `stage/REQ-055.3-espiga-mac`, a `-O0`):
 

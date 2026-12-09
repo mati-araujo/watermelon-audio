@@ -1,0 +1,372 @@
+# Los lints del gate — qué vigilan y por qué
+
+Las reglas que un agente necesita para no romper nada están en
+[`scripts/CLAUDE.md`](../../scripts/CLAUDE.md), una por línea. Acá va lo que no entra ahí: por qué existe
+cada lint, cómo funciona por dentro, qué **no** ve y qué se midió para decidirlo. Las mediciones citadas son
+de cuando se tomaron; la fuente viva es el script (`--help` y su docstring) y su self-test.
+
+## Dónde corre cada cosa
+
+```mermaid
+flowchart LR
+  G["gate.sh<br/>(atesta)"] --> L["lints estáticos<br/>--self-test primero"]
+  G --> S["run-cpp-tests.sh<br/>suite de host"]
+  G --> I["build-ios.sh<br/>suelto, antes de Gradle"]
+  G --> WC["--only windows-cross<br/>windows-cross/check.py"]
+  S --> WNR["check-windows-not-run.py<br/>(estática)"]
+  S --> TR["wait-trace/ + MANIFEST"]
+  U["CI ubuntu: cpp-tests"] --> TD["check-time-dependence.sh"]
+  TR --> TD
+  PS["PC Windows:<br/>gate-windows.ps1"] --> RPS["run-cpp-tests.ps1 -Offline"]
+  RPS --> RES["check-windows-not-run.py --results"]
+  AR["assembleRelease"] --> RF["check-release-flags.py"]
+```
+
+## Dos reglas para todos
+
+**El self-test va antes.** Un lint es un parser: si el parser se rompe y deja de reconocer lo que busca, no
+encuentra nada y el lint queda en verde para siempre. Por eso `gate.sh` y el CI corren el `--self-test` de cada
+lint que lo tiene antes del lint mismo: el self-test prueba que el lint todavía *sabe fallar*.
+
+**Cada baseline es un trinquete.** Falla si aparece deuda nueva **y** si una entrada declarada ya no se
+reproduce. La segunda dirección es la que importa: sin ella, una entrada pagada queda en la lista y la próxima
+deuda del mismo tipo entra tapada por ella. Se redeclara con el comando de su lint, y el diff del baseline es
+la revisión: quien lo lee ve exactamente qué deuda entró o salió.
+
+## Atestación
+
+`.github/local-gate.json` lo escribe `gate.sh` y nadie más (ver el `CLAUDE.md` raíz): con él el CI del PR
+saltea los jobs que el gate ya corrió. `bash scripts/test-attestation.sh` verifica la atestación contra árboles
+mutados (~10 s). El diseño, en [ci/local_first.md](../ci/local_first.md). Una consecuencia: con `ios`
+atestándose en segundos, los tres jobs de ubuntu (`cpp-tests`, `-asan`, `-tsan`) **son** el camino crítico de
+un PR atestado (`local_first.md` §2).
+
+## Sanitizers locales (MINI-056)
+
+`run-cpp-tests.sh` con `SANITIZE` construye en `build-san/<config>` (`address-undefined`, `thread`) y lo
+**reusa**: borra sólo con `CLEAN=1` o si el `CMakeCache.txt` pide otra configuración. Como un reuso mal hecho
+daría un build viejo en verde, `bash scripts/test-sanitizer-builds.sh` lo verifica: segunda corrida sin
+recompilar, `nm` del canario y mutaciones rojas sobre el build reusado. Es pesado; se corre al tocar esa
+lógica, el CMakeLists de la suite o `gate.sh`.
+
+`touches-native.sh [base]` decide si una rama toca código nativo (rc 0 toca, 1 no, 2 indeterminado = toca). Su
+test (`test-touches-native.sh`) va en los guardrails porque un "no toca" falso saltea los sanitizers locales
+en silencio. La red de fondo es el CI, que corre ASan y TSan en todo PR con código. Cómo correrlos en esta
+máquina: [sanitizers.md](sanitizers.md).
+
+Es una **vista** de `affected-gates.py` (columna «nativa»), sin reglas de paths propias. Si el filtro falla, no
+hay `python3` o su salida no cierra, da 2, nunca 1.
+
+## Qué celdas afecta un cambio (REQ-074)
+
+`affected-gates.py` es la única tabla ruta → celdas del repo: las 8 celdas, la columna «nativa», la lista cerrada
+de lints y la de lecturas en corrida, ordenada por precedencia, en un solo archivo y sólo con stdlib. Hoy la
+consume `touches-native.sh`; todavía no decide qué corre `gate.sh` ni el CI.
+
+| modo | qué mira |
+|---|---|
+| `--base B [--head H]` | el rango desde el **merge-base**, con `--no-renames`; vacío → sólo `lints` |
+| `--arbol --base B` | árbol, índice y untracked (el de `touches-native`) |
+| `--rutas ...` | las rutas dadas |
+
+`--formato humano|json` y `--nativa` valen para los tres. Todo lo que no se puede decidir sale rc 3 con las 8
+celdas, y quien consume lo trata como «todas».
+
+**La auditoría** (`--auditar CELDA|todas [--traza ARCHIVO | --sin-traza] [--sin-gradle]`) contrasta la tabla con
+los inputs reales de `build`, `ios`, `cpp-tests-macos` y `windows-cross`: `ninja -t deps|inputs` de sus build
+dirs, los inputs que Gradle mismo resuelve y la traza de la suite bajo `sandbox-exec`, que produce
+`--trazar --salida T -- bash scripts/run-cpp-tests.sh`. Da rc 1 si una celda usa una ruta que la tabla le
+excluye. Falla cerrado (build dir o `.ninja_deps` ausente, inventario vacío o bajo el mínimo, traza de otro
+árbol) y el resumen dice qué **no** cubre.
+
+**Los tests.** `python3 scripts/test-affected-gates.py [Clase.test]` usa un banco de 32 PR reales
+(`affected-gates-banco.json`, sin red); `AFFECTED_GATES=<copia>` lo apunta a otro script. Tarda de 2 a 5 min con
+la máquina cargada. `mutate-affected-gates.py` corre cada mutante sobre una copia y exige rojo con el test que
+lo caza; si el ancla no está, es error del corredor.
+
+## Tiempo real
+
+### `check-rt-safety.py` (WD-1.1)
+
+Camina el call-graph del callback de audio y falla por logging, allocation, un lock que bloquee o
+`shared_ptr`. `--graph` imprime lo alcanzado. Dos salidas legítimas: `// RT-SAFE-ALLOW: razón` para lo
+inofensivo, y `rt-safety-baseline.txt` para deuda con dueño.
+
+Tiene un **segundo trinquete, sobre la cobertura**: `rt-coverage-baseline.txt` declara *qué* funciones alcanza
+el walker y falla si el conjunto cambia en cualquier dirección (`--update-coverage`). Existe porque la
+cobertura se encoge sola: un método nuevo con un nombre común vuelve ambigua una llamada, el walker deja de
+seguirla y todo lo que había detrás desaparece del análisis sin que nada falle. La salida es renombrar el
+método, no redeclarar la cobertura.
+
+## Esperas en los tests
+
+### `check-test-waits.py` (REQ-002)
+
+Toda espera cruda en un test está **clasificada**, no detectada por su forma (una forma se evade sin querer).
+Cada `sleep_for` es una de cuatro cosas:
+
+| clase | qué es | cómo se escribe |
+|---|---|---|
+| `polling` | bucle con deadline | lo reconoce solo |
+| `estimulo` | la duración **es** el experimento: jitter, intervalo, forzar un orden | `// WAIT-OK: razón` |
+| `presencia` | espera y después afirma | `wma_test::waitUntil` |
+| `ausencia` | espera a que algo **no** pase | `wma_test::sleepFixed` |
+
+Una espera de presencia no se arregla agrandando el sleep: alcanza en la máquina de desarrollo y se queda
+corta en el runner. Por qué sincronizar con una duración y afirmar después está prohibido:
+[motor-cpp.md](motor-cpp.md).
+
+### `check-time-dependence.sh`
+
+Corre la suite con las esperas **ciegas** colapsadas (`WMA_TEST_WAIT_SCALE=0`) y dice qué test cambia de
+veredicto. Lo corre el job `cpp-tests` de ubuntu, no `gate.sh`.
+
+**No carga la máquina a propósito, y está medido.** La contención no reproduce esta clase de bug: 40 quemadores
+sobre 10 núcleos dieron 0/10; `taskpolicy -c background` más carga, 1/10, y fue un timeout. Un
+`sleep_for(120ms)` es tiempo absoluto, y un render lento le da *más* margen. Colapsar la espera: 10/10 en 2 s.
+
+Cubre **una** clase. No ve una espera *por condición* que se vuelve inalcanzable, ni las esperas de ausencia
+(darían un falso verde). El script lo imprime.
+
+**Qué re-corre (MINI-057).** Hasta su primera llamada a `sleepFixed`, un test hace lo mismo a escala 1 que a 0,
+así que sólo los que llegaron a `sleepFixed` pueden cambiar de veredicto. Con `WMA_TEST_WAIT_TRACE=<dir>`,
+`sleepFixed` deja un archivo vacío por test (nombre gtest con percent-encoding, `tests/support/TestWait.h`) y
+**aborta** si no puede escribirlo o no hay test en curso: una traza perdida en silencio daría verde por ceguera.
+
+- `run-cpp-tests.sh` es el dueño de `$BUILD/wait-trace/`: la vacía antes del build, sella el árbol (tree-id con
+  índice temporal) antes del build y lo re-sella tras ctest, y escribe el `MANIFEST` (`tree`, `tests`, `traced`)
+  sólo si ctest dio rc 0, no hubo filtros (`-R -E -L -I -F -N -U ...` en `"$@"`) y los dos sellos coinciden.
+- El detector, por defecto, exige el `MANIFEST` con el sello actual y la cuenta de trazas igual a la del
+  directorio. Lee `ctest --show-only=json-v1` y mapea cada test de ctest por el `--gtest_filter=` de su comando
+  (el nombre que registra ctest es otro: pretty, sin `DISABLED_`, `#GetParam()=…`), y elige por **número** con
+  `-I`. Un nombre puede ser varios tests de ctest (el mismo `.cpp` en dos binarios): se corren todos y la
+  afirmación es «corridos == números elegidos»; imprime ambas cantidades. `-j` como `run-cpp-tests.sh`
+  (`CTEST_JOBS`; si no, `nproc`; si no, `sysctl -n hw.ncpu`; si no, 4).
+- **Falla cerrado:** sin `MANIFEST`, de otro árbol, con la cuenta rota, un nombre que ctest no registra, una
+  numeración de `ctest -N` que no cuadra con json-v1 o sin `python3`, corre la suite **entera** y dice el
+  motivo. `--full` fuerza eso (push a master).
+- **exit 3**: traza ciega (`MANIFEST` válido pero sin el probe positivo en la traza; no cae a la suite entera,
+  porque taparía justo eso), ctest sin resumen legible, o corridos ≠ elegidos. El self-test corre **sin** la
+  variable, así que el probe de la traza no es una tautología.
+- **Invariante (D4):** hoy las llamadas a `sleepFixed` son incondicionales en su camino. Un `sleepFixed`
+  detrás de una condición que a escala 1 no se cumple escapa a la traza en el PR; lo cubre sólo el barrido
+  completo de master. Quien lo agregue así rompe el atajo a sabiendas.
+- **Windows (D22):** `run-cpp-tests.ps1` no exporta `WMA_TEST_WAIT_TRACE` ni escribe `MANIFEST` (el detector no
+  corre allí), así que `sleepFixed` no escribe nada. Windows compila y corre a `-O0` (D29). MinGW a `-O1` se
+  midió una sola vez en D22 (0 warnings en 262 TUs y la DLL) y ningún gate lo cubre hoy (seguimiento de D29).
+
+## Portabilidad y Windows (REQ-061)
+
+### `check-cpp-portability.sh` (WA-0.4, AC-061.7)
+
+- Regla 1: `jni.h` / `android/` fuera de su capa.
+- Regla 2: una API sólo-POSIX o sólo-Windows fuera de su capa (`platform/`, el backend de su plataforma,
+  `usb/`, `jni/`), por header **y** por símbolo suelto medido (`lstat`, `link(`, `O_NOFOLLOW`…). Los símbolos
+  hacen falta porque viven en headers que MinGW sí tiene, así que un lint de headers no los ve. Comentarios y
+  strings se ignoran.
+
+Dos baselines, trinquetes en las dos direcciones y hoy vacíos: `cpp-portability-baseline.txt` (`ruta|API`) y
+`windows-cross/baseline.txt` (fuentes cuyo objeto no compila para Windows). Nunca se agrega una entrada para
+acallar un rojo.
+
+### `check-windows-not-run.py` (AC-061.1)
+
+Lo que no corre en Windows se declara, no se esconde. El listado `tests/windows-not-run.txt` lleva
+`Suite.Test | razón` (test POSIX por naturaleza: `WMA_WINDOWS_NOT_RUN("razón")`, `tests/support/WindowsNotRun.h`)
+y estas secciones, todas con razón y trinquete en las dos direcciones:
+
+| sección | qué declara |
+|---|---|
+| `variante` | un cuerpo de TEST con un `#if` de plataforma |
+| `ambiente` | el prefijo exacto de un skip de ambiente |
+| `solo-windows` | test que sólo existe en Windows |
+| `deshabilitado` | TEST con prefijo `DISABLED_` |
+| `posix-solo \| target \| Suite.Test \| razón` | se compila en POSIX y no en Windows |
+| `cmake \| ruta \| construcción \| razón` | hallazgo en CMake (ver abajo) |
+| `fuera \| ruta \| condición \| razón` | todo `#if` de plataforma fuera de los cuerpos de TEST, sin números de línea; N apariciones = N entradas |
+
+Son **tres partes**, y cada una ve una cosa distinta:
+
+1. **Diff de registro** (`windows-cross/check.py`, abajo): la verdad. Qué tests se compilan en cada lado, por `nm`.
+2. **Estática** (`python3 scripts/check-windows-not-run.py`, en `gate.sh`, CI y `run-cpp-tests.sh`, con su
+   `--self-test` antes): lo que (1) no ve porque el TEST sí se registra pero queda vacío o filtrado.
+   - Fuentes: ningún TEST/INSTANTIATE bajo un `#if` de plataforma/compilador (`_WIN32`, `__APPLE__`, `__GNUC__`,
+     `__clang__`, `_POSIX_*`, `GTEST_OS_*`…), ningún `#if` así en un cuerpo sin declarar (`variante`) ni fuera de
+     los cuerpos sin declarar (`fuera`).
+   - CMake (los CMakeLists de tests y los `.cmake` que incluyen, `thirdparty/googletest.cmake` incluido;
+     paréntesis balanceados): bajo un `if()` de plataforma o de compilador (`WIN32`, `UNIX`, `APPLE`, `MINGW`,
+     `MSVC`, `CMAKE_SYSTEM_*`, `CMAKE_HOST_*`, `CMAKE_*_COMPILER*`, `ENV{MSYSTEM}`), todo `return()`, target,
+     `list(FILTER|REMOVE_*)`, fuente de test, definición (`target_compile_definitions`, `add_definitions`, `-D`)
+     o propiedad (`set_*_properties`, `TIMEOUT`); en cualquier lado, un genex con `PLATFORM_ID`/`*_COMPILER_ID`,
+     un `${WIN32}`, y `DISABLED`/`TEST_FILTER`/`EXTRA_ARGS`/`SKIP_REGULAR_EXPRESSION`/`WILL_FAIL`/
+     `EXCLUDE_FROM_ALL` sobre algo que ctest registra. Cada hallazgo se declara `cmake | ruta | clave | razón`.
+   - **Límite:** es una lista de construcciones. Lo que se le escape lo caza (1) si saca el TEST, y **nadie** si
+     lo deja registrado y lo vacía por una variable que el parser no sigue (`set(X ${Y})`).
+3. **Resultados** (`--results DIR --build-dir BUILD`, lo corre `run-cpp-tests.ps1` en Windows): cada test que
+   lista cada exe de la suite (`<exe> --gtest_list_tests`; suites parametrizadas y typed incluidas) tiene su XML
+   (sin XML = ctest no lo corrió: `-E`, `TEST_FILTER`, `DISABLED`), ningún `<failure>` aunque ctest haya salido
+   0, y todo skip declarado (marcador contra el listado, ambiente por prefijo, sin mensaje = rojo). `--partial`
+   (`-Filter`/`-Fast`) tolera los registrados sin XML; un `<failure>` sigue rojo. Si Smart App Control no deja
+   ejecutar un exe para listarlo, es rojo.
+   - **Todo es por target.** El XML de `gtest-xml/<target>/` ata cada test a su exe: `looper_tests` y
+     `looper_tests_dense` registraban los mismos 207 nombres al medirlo, y un conjunto global dejaba que el XML
+     de uno tapara al otro. Un test registrado por un exe necesita **su** XML en **su** directorio; el skip del
+     listado se compara por target (corre en uno y se saltea en otro = rojo).
+   - También rojo: un `*_include.cmake` sin `TEST_XML_OUTPUT_DIR` (o que no termina en el nombre del target) y,
+     en la estática, un `gtest_discover_tests` directo fuera de `function(wma_gtest_discover_tests)` (se
+     declara como `cmake`).
+
+El inventario `fuera` obliga a declarar cada `#if` de plataforma fuera de un cuerpo, pero no juzga si la razón
+es cierta: que no cambie lo que el test afirma se revisa a mano.
+
+### `windows-cross/check.py`
+
+`gate.sh --only windows-cross`. En la Mac usa Homebrew; si no, un contenedor Fedora (`build-image.sh`).
+
+- **(a)** Compila los objetos de `desktop/` y de la suite de host para Windows (MinGW-w64, Debug, `-Werror`),
+  con baseline-trinquete sobre fuentes (`windows-cross/baseline.txt`).
+- **(b)** Compila la suite POSIX con el compilador nativo del host (Mac: el de Xcode; contenedor: `gcc-c++`,
+  pineado en `toolchain-pins.json`) en `build/windows-cross/<prefijo>/tests-posix`, y compara con `nm` las
+  clases `<Suite>_<Test>_Test::TestBody` que define cada target de test (TEST_P y plantillas de TYPED_TEST
+  incluidas; el espacio de nombres y los argumentos de plantilla se descartan): POSIX − Windows == `posix-solo`
+  y Windows − POSIX == `solo-windows`, por target. Un target que el host no construye es «no verificable en
+  este host» (se informa, en verde).
+- **(c)** Compila la DLL Release de `desktop/` (`--dll`: `-O3`, `-Werror`, `-static`) y corre
+  `check-jni-symbols.py --pe/--imports` sobre ella.
+
+**No ve:** un `INSTANTIATE_TEST_SUITE_P` que sólo existe en un lado (la clase del TEST_P está en los dos; lo
+caza la estática), ni nada que cambie sin cambiar la lista de clases (eso es el `--results` de Windows), ni
+corre nada.
+
+Una fuente de tests que no compila para Windows (en el baseline) no frena el diff: se excluyen sus objetos de
+los dos lados (sus clases no se cuentan en ninguno) y se informa cuál; un target de test sin ningún objeto vivo
+es rojo. TYPED_TEST_P (`gtest_suite_<S>_::<N><T>::TestBody()`) se mapea a `S_N_Test`. Los nombres se juntan,
+nunca se parten por `_`: el árbol tiene tests con `_` y ninguna suite con `_` (`Suite_With_Underscores` está en
+el self-test). En la Mac el diff usa `nm` + `c++filt` de Xcode; se midió el 2026-11-25 (lo único distinto es lo
+declarado).
+
+### `gate-windows.ps1`
+
+El gate **local** de la PC Windows (MSYS2 UCRT64), PowerShell 5.1. No atesta, no baja nada y no escribe en el
+árbol: lo compara por contenido antes y después (`git status --porcelain=v1 --untracked-files=all`, hash de
+`git diff HEAD --binary` y de cada untracked). La suite escribe en `audio/src/main/cpp/tests/build` (declarado) y
+en `.../tests/.deps/googletest-build` (no declarable: `.deps` está ignorado entero y preexiste, así que el
+chequeo no ve lo de adentro). Los untracked se leen como UTF-8: PowerShell 5.1 usa OEM y un `diseño.md` rompía
+el snapshot. Tiene `-SelfTest`. **Límite:** una escritura dentro de un directorio ignorado preexistente no se ve.
+
+Pasos:
+
+| paso | qué hace |
+|---|---|
+| `pin` | el GCC es el de `toolchain-pins.json` (lógica compartida en `windows-toolchain.ps1` con `run-cpp-tests.ps1`) |
+| `lint` | los lints |
+| `suite` | `run-cpp-tests.ps1 -Offline -TimeoutSec 180` (ctest con timeout por test) |
+| `dll` | build Release en `%LOCALAPPDATA%\Temp\wma-gate-windows`, `--pe`/`--imports` |
+| `jvm` | `System.loadLibrary` + `nativeIsEngineInitialized()==false` con PATH reducido; `-SkipJvm` lo salta, deja la corrida parcial y lo dice |
+| `repo` | el árbol no cambió |
+
+Fija `SetErrorMode` antes de lanzar hijos: un crash o `abort()` vuelve solo, sin diálogo de WER. `-Only <paso>`
+sirve para iterar y no cuenta como corrida completa.
+
+`run-cpp-tests.ps1 -Offline` configura sin red y sale 2 con mensaje si falta googletest o si su `HEAD` no es el
+SHA de `thirdparty/googletest.cmake` (se lee de ahí): sin ese chequeo, un bump correría en verde contra el
+checkout viejo. googletest se actualiza fuera del gate, sin `-Offline`.
+
+## JNI
+
+Las tres preguntas (símbolo, firma, ejecución) y su gate: `audio/src/main/cpp/jni/CLAUDE.md`. La ruta del bridge
+Kotlin que leen `check-jni-symbols`, `check-jni-signatures` y `check-doc-counts` es **una** constante:
+`jni_bridge_source.py` (el source set, REQ-055 S1).
+
+- **`check-jni-signatures.py` (REQ-025):** la firma del cruce JNI. Lo sostiene su guarda de completitud: si el
+  parser abarca menos prototipos de los que hay en el árbol, falla. Sin baseline: nació en cero desajustes.
+- **`check-jni-symbols.py` (MINI-001):** sólo nombres contra el `.so`. Para la DLL (REQ-061): `--pe DLL` exige
+  exports == `external fun` menos USB y menos el benchmark de Oboe (REQ-061 D12: regiones `#if WMA_JNI_USB`,
+  `jni_usb.cpp`, `jni_benchmark.cpp`, restados por archivo), más `JNI_OnLoad`/`JNI_OnUnload`, sin stubs. No hay
+  `.def` ni `--export-all-symbols`: salen sólo los `JNIEXPORT`. `--imports DLL` exige que la DLL importe sólo
+  `KERNEL32.dll` y `api-ms-win-crt-*`: un runtime que no viaja dentro, como `libwinpthread-1.dll`, es rojo.
+  Ambos leen `objdump -p` (`--objdump X` o `$OBJDUMP`).
+- **`check-jni-results.py` (REQ-045):** ninguna `JNIEXPORT` descarta un `WmaResult`.
+- **`check-jni-preinit.py` (REQ-045):** una configuración llamada antes del init no se pierde muda.
+- **`check-jni-usb-access.py` (MINI-042):** cada `JNIEXPORT` entra al `LibusbBackend` por el accesor con el
+  alcance que le toca. Es lint porque ningún test de host lo ve: el arnés compila un backend vacío.
+
+## Build y release
+
+### `check-release-flags.py` (MINI-036)
+
+Las flags **efectivas** del `.so` de `assembleRelease` en las 4 ABIs: `-O3`, FP seguras, `-ftree-vectorize`,
+`-flto=thin` y `-g` en cada objeto, con la semántica del driver (gana la última: un `-fno-lto` al final anula);
+sin `-ffinite-math-only` ni lo que lo implique (`-ffast-math`, `-ffp-model=*`); link LTO a `-O3`; la copia sin
+strip con `.symtab/.debug_info/.debug_line` y el `.so` del AAR sin `.debug_*`, leídos con `readelf`. Le pregunta
+a ninja (`-n`) si el `.so` está al día. Corre después de assemble-release.
+
+**No lee el CMakeLists, y ese es el punto.** El CMakeLists pedía "Release", AGP construía RelWithDebInfo, y todo
+salió a `-O2` sin LTO hasta MINI-036. El lint lee el `build.ninja` que produjo el `.so` **empaquetado**, atado
+por contenido, porque `.cxx/` acumula un hash por configuración.
+
+### `build-ios.sh`
+
+`gate.sh` lo corre suelto y antes de Gradle, y no es redundante: el porqué está en el comentario de
+`KmpNativeConventionPlugin.kt`.
+
+## Dependencias y publicación
+
+- **`check-dep-pins.py` (REQ-047 S4):** un lugar por pin: googletest, NDK/CMake del SDK, `java-version`, el
+  Xcode del CI (aplicado por `ci-select-xcode.sh` en todo job de macOS) y el SHA+tag de cada action.
+- **`diff-published-artifact.py --self-test` (REQ-047 S4, 4.10):** el instrumento de AC-047.2 puede fallar, y el
+  self-test lo prueba. El diff real contra el registro no es gate (necesita publish y credencial): lo corre la
+  etapa que toca lo publicado.
+
+## Llamadores, carga y conteos
+
+### `check-mechanism-callers.py` (REQ-013)
+
+Falla si una función de producción tiene sus **únicos** llamadores en tests. Nació porque REQ-012 entregó un
+mecanismo verificado que nadie llamaba. El baseline lleva categoría y razón por entrada (sin razón falla). El
+reparto por categoría se deriva, no se escribe:
+
+```bash
+grep -v '^#' scripts/mechanism-callers-baseline.txt | grep -v '^$' | sed 's/ | .*//' | awk -F'::' '{print $NF}' | sort | uniq -c
+```
+
+**No es** detector de código muerto (si no la llama nadie, no se reporta) y no ve el hueco del JNI. Tiene un
+falso negativo medido: nombres simples con homónimos en producción quedan tapados (`reset` tenía ~96
+definiciones y había 117 nombres tapados al medirlo). La salida es renombrar.
+
+### `check-tsf-load-alloc.py` (REQ-048 S5, D12)
+
+Todo `TSF_MALLOC`/`TSF_REALLOC` de `tsf.h` vive en `tsf_budget_malloc`/`tsf_budget_realloc` o en una función de
+`OUTSIDE_LOAD` (copia, voces, canales; por nombre, no por línea). Una reserva de la carga fuera del envoltorio
+no la ve ningún límite. Trinquete en las dos direcciones.
+
+### `check-doc-counts.py` (REQ-021) y `check-doc-links.py`
+
+`check-doc-counts.py` escribe la tabla «Conteos medidos» del `CLAUDE.md` raíz. Lee el bloque entre sus marcas
+`BEGIN/END conteos-medidos`: no lo muevas de archivo. Por qué los conteos los escribe un script:
+[conteos-que-envejecen.md](conteos-que-envejecen.md).
+
+`check-doc-links.py`: los enlaces relativos y las rutas en backticks (`docs/`, `scripts/`, `audio/`, `harness/`,
+`.github/`) de los docs vigentes existen en `git ls-files`. No mira los marcados «Histórico — congelado» /
+«Propuesta previa» ni la correspondencia (`docs/engine/`, `docs/tuner/`); el alcance y las salidas de build
+exceptuadas están en el script.
+
+## Los lints de una línea
+
+| lint | origen | qué vigila |
+|---|---|---|
+| `check-literal-rate.py` | REQ-006.4 | ningún subsistema se prepara con un sample rate literal |
+| `check-ituner-implementations.py` | MINI-004 | `TunerContractTest` ejerce toda implementación de `ITuner`: un test paramétrico sólo protege a las que alguien registró |
+| `check-no-ui-in-library.sh` | WA-5.5 | ver `harness/CLAUDE.md` |
+
+## Otros scripts
+
+- **`c-api-gap.py` (WA-2.6):** gap C API vs JNI más delegación. Imprime;
+  [kmp/c_api_coverage.md](../kmp/c_api_coverage.md) se actualiza a mano con esa salida.
+- **`gen-fuzz-seeds.py` (REQ-048 S3):** el corpus semilla del fuzzer del camino del motor
+  (`audio/src/main/cpp/tests/fuzz/`). Lo corren el build de la suite de host (`FuzzSeedCorpus` lo re-ejecuta) y
+  `.github/workflows/fuzz.yml`, que es manual, no requerido, y donde viven los flags. Local: Apple clang no trae
+  libFuzzer; el LLVM de Homebrew sí, y con LSan anda en macOS. Un font hostil nuevo entra a `testdata/hostile/`
+  y es semilla sólo; uno que todavía tumba al motor va a `testdata/hostile/pending/`, que nadie corre.
+- Los del corpus y del afinador: `audio/src/main/cpp/analysis/CLAUDE.md`. `sf-delta-host.py`:
+  `audio/src/main/cpp/engines/CLAUDE.md`. `regen-golden.sh`: `audio/src/main/cpp/effects/CLAUDE.md`.

@@ -1,32 +1,30 @@
-# Contributing to Watermelon Audio
+# Contribuir a Watermelon Audio
 
-## Development Setup
+## Entorno
 
 ```bash
-# Clone
 git clone https://github.com/mati-araujo/watermelon-audio.git
 cd watermelon-audio
 
-# Create local.properties with Android SDK path
-echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties   # macOS; Windows: C:\\Users\\<user>\\AppData\\Local\\Android\\Sdk
+# local.properties con la ruta del SDK de Android
+echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties   # macOS; Windows: C:\\Users\\<usuario>\\AppData\\Local\\Android\\Sdk
 
-# Build
 ./gradlew :audio:assembleDebug
 ```
 
-## Workflow: Audio changes that affect NoisyPad
+## Cambios de audio que afectan a NoisyPad
 
-Since NoisyPad consumes this library as an external dependency, changes require
-a coordinated workflow across two repos.
+NoisyPad consume esta librería como dependencia externa, así que un cambio se coordina entre
+los dos repos.
 
-### Option A: Local development (fast iteration)
+### Opción A: desarrollo local (iteración rápida)
 
-Best for active development where you're making frequent changes.
+Para cuando estás cambiando seguido.
 
-**1. Enable composite build in NoisyPad:**
+**1. Activar el composite build en NoisyPad:**
 
 ```kotlin
-// NoisyPad/settings.gradle.kts — add before include(":app"):
+// NoisyPad/settings.gradle.kts — antes de include(":app"):
 includeBuild("../watermelon-audio") {
     dependencySubstitution {
         substitute(module("com.watermellonstudios:audio"))
@@ -35,124 +33,120 @@ includeBuild("../watermelon-audio") {
 }
 ```
 
-**2. Make changes in watermelon-audio/ — NoisyPad sees them immediately** (no publish needed).
+**2. Los cambios en watermelon-audio/ se ven en NoisyPad al instante** (sin publicar).
 
-**3. When done, remove the `includeBuild` block and publish:**
+**3. Al terminar, sacar el bloque `includeBuild` y publicar:**
 ```bash
 cd ../watermelon-audio
 ./gradlew :audio:publishToMavenLocal
 ```
 
-**4. Verify NoisyPad builds against the published artifact** (not composite).
+**4. Verificar que NoisyPad compila contra el artefacto publicado** (no el composite).
 
-### Option B: Maven Local workflow
+### Opción B: Maven Local
 
-Best for isolated changes or when working from different machines.
+Para cambios aislados o cuando trabajás desde otra máquina.
 
 ```bash
-# 1. Make changes in watermelon-audio
+# 1. Cambiar watermelon-audio
 cd ../watermelon-audio
-# ... edit code ...
+# ... editar ...
 
-# 2. Publish locally
+# 2. Publicar local
 ./gradlew :audio:publishToMavenLocal
 
-# 3. Build NoisyPad (reads the artifact just published to ~/.m2)
+# 3. Compilar NoisyPad (lee el artefacto recién publicado en ~/.m2)
 cd ../NoisyPad
 ./gradlew assembleDebug
 ```
 
-`mavenLocal()` is read on every build, so re-publishing the same version is picked up — no bump needed.
-The version is the one in `gradle.properties`; NoisyPad must ask for that exact version.
+`mavenLocal()` se lee en cada build, así que volver a publicar la misma versión se toma sin
+subirla. La versión es la de `gradle.properties`, y NoisyPad tiene que pedir exactamente esa.
 
-### Option C: Release workflow (production)
-
-For shipping to production:
+### Opción C: release (producción)
 
 ```bash
-# 1. Use Conventional Commit prefixes on the changes that should drive the release
-# feat:, fix:, perf:, build:, docs:, chore:
+# 1. Prefijos de Conventional Commits en los cambios que van al release
+#    (feat:, fix:, perf:, build:, docs:, chore:). Qué tipo ve el consumidor: CLAUDE.md §Commits.
 
-# 2. When you decide to cut a version, trigger the `Release Please` workflow BY HAND
-# (workflow_dispatch). Since 2026-08-25 it no longer runs on every push to master:
-# a one-line fix: used to open a release PR nobody had asked for. Merging its PR
-# updates CHANGELOG.md, .release-please-manifest.json and gradle.properties, and
-# creates the tag — but it does NOT publish.
+# 2. Cuando decidas cortar una versión, disparar `Release Please` A MANO (workflow_dispatch).
+#    Desde el 2026-08-25 ya no corre en cada push a master. Mergear su PR actualiza
+#    CHANGELOG.md, .release-please-manifest.json y gradle.properties, pero NO publica.
 
-# 3. Trigger `Release Please` AGAIN. That second dispatch is what creates the release and
-# the vX.Y.Z tag. It is easy to miss: while this ran on push, merging the release PR was
-# itself the push that tagged it. With a manual trigger nothing observes that merge, so
-# you end up with the version bumped and no tag. It is idempotent — just run it again.
+# 3. Disparar `Release Please` OTRA VEZ: ese segundo disparo crea el release y el tag vX.Y.Z.
+#    Es fácil olvidarlo; es idempotente, así que se puede volver a correr.
 
-# 4. Publish as a third, explicit gesture: trigger the `Publish` workflow on that tag.
-# It waits for the CI of the commit to be green before publishing (fail-closed); the
-# `saltear_espera_ci` input skips that wait, and is only for a rescue. See docs/release.md.
+# 4. Publicar como tercer gesto: disparar `Publish` sobre ese tag. Espera el CI verde del
+#    commit (fail-closed); el input `saltear_espera_ci` es sólo para un rescate.
 
-# 5. Update version in NoisyPad
-# All build.gradle.kts: "com.watermellonstudios:audio:<released-version>" (KMP coordinate)
+# 5. Subir la versión en NoisyPad
+#    En cada build.gradle.kts: "com.watermellonstudios:audio:<versión>" (coordenada KMP)
 
-# 6. Build and test NoisyPad
+# 6. Compilar y probar NoisyPad
 cd ../NoisyPad
 ./gradlew assembleRelease
 ```
 
-See `docs/release.md` for the full release and emergency publish workflow.
+El flujo completo, la publicación de emergencia y cómo verificar en el registro:
+[`docs/release.md`](docs/release.md).
 
-## Adding a new effect
+## Agregar un efecto
 
-This is the most common cross-repo change. The workflow:
-
-```
-watermelon-audio                          NoisyPad
-─────────────────                         ────────
-1. C++: effects/NewEffect.h/.cpp
-2. Register in EffectRegistry
-3. Add to CMakeLists.txt
-4. Add to EffectTypes.h (C++)
-5. Kotlin: EffectType enum
-6. Kotlin: EffectParameter constants
-7. Kotlin: EffectConstants defaults
-8. Publish (local or GitHub)
-                                          9. Presets in core-domain/preset/
-                                          10. UI in feature-effects/
-                                          11. Scene support if needed
-```
-
-## Adding a new synth engine
+Es el cambio cruzado más común:
 
 ```
 watermelon-audio                          NoisyPad
 ─────────────────                         ────────
-1. C++: engines/NewEngine.h
-2. Register in AudioEngine + OscillatorNode
-3. Publish
-                                          4. EngineType.kt already in audio
-                                          5. UI in feature-chaospad if needed
+1. C++: effects/NuevoEfecto.h/.cpp
+2. Registrarlo en EffectRegistry
+3. Agregarlo a CMakeLists.txt
+4. EffectTypes.h (C++)
+5. Kotlin: enum EffectType
+6. Kotlin: constantes de EffectParameter
+7. Kotlin: defaults de EffectConstants
+8. Publicar (local o GitHub)
+                                          9. Presets en core-domain/preset/
+                                          10. UI en feature-effects/
+                                          11. Soporte de escenas si hace falta
 ```
 
-## Commands
+Las trampas del lado del motor: `audio/src/main/cpp/effects/CLAUDE.md`.
+
+## Agregar un synth engine
+
+```
+watermelon-audio                          NoisyPad
+─────────────────                         ────────
+1. C++: engines/NuevoEngine.h
+2. Registrarlo en AudioEngine + OscillatorNode
+3. Publicar
+                                          4. EngineType.kt ya está en audio
+                                          5. UI en feature-chaospad si hace falta
+```
+
+## Comandos
 
 ```bash
-./gradlew :audio:assembleDebug                                    # Debug build (4 ABIs)
-./gradlew :audio:assembleRelease                                  # Release build
-./gradlew :audio:publishToMavenLocal                              # Publish to ~/.m2/
-./gradlew :audio:publishAllPublicationsToGitHubPackagesRepository  # Publish to GitHub
+./gradlew :audio:assembleDebug                                    # build debug (4 ABIs)
+./gradlew :audio:assembleRelease                                  # build release
+./gradlew :audio:publishToMavenLocal                              # publica en ~/.m2/
+./gradlew :audio:publishAllPublicationsToGitHubPackagesRepository  # publica en GitHub
+bash scripts/gate.sh                                              # todo lo que vigila el CI de macOS
 ```
 
-## Credentials
+## Credenciales
 
-GitHub Packages auth goes in `~/.gradle/gradle.properties` (NOT in the project):
+La autenticación de GitHub Packages va en `~/.gradle/gradle.properties` (NO en el proyecto):
 
 ```properties
-gpr.user=<github-username>
-gpr.key=<personal-access-token-with-write:packages>
+gpr.user=<usuario-de-github>
+gpr.key=<personal-access-token-con-write:packages>
 ```
 
-Un `local.properties` gitignoreado del consumidor también sirve, y es donde está
-hoy en la máquina de desarrollo.
+Un `local.properties` gitignoreado del consumidor también sirve, y es donde está hoy en la
+máquina de desarrollo.
 
-**Ese PAT es el único que puede consultar el registro.** El token de `gh auth
-login` es un OAuth propio de la CLI y no trae scope de packages, así que
-`gh api user/packages` devuelve 403 por más que estés logueado. Para verificar un
-release contra el registro —que no es lo mismo que ver el publish en verde— ver
-`docs/release.md`.
+**Ese PAT es el único que puede consultar el registro.** El token de `gh auth login` es un
+OAuth propio de la CLI y no trae scope de packages, así que `gh api user/packages` devuelve 403
+por más que estés logueado. Para verificar un release contra el registro —que no es lo mismo
+que ver el publish en verde— ver [`docs/release.md`](docs/release.md).
