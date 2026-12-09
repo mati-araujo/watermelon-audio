@@ -105,4 +105,5 @@ specs privado, no acá. Lo congelado **no se mueve**: las specs lo citan por rut
   `check-doc-counts.py` lo vigilan donde pueden).
 - **Diagramas en Mermaid** dentro del `.md` (GitHub los dibuja): se versionan como texto y el diff
   es la revisión. Nada de imágenes de diagramas.
+- **Idioma:** `README.md` en inglés (lo lee el consumidor); todo lo demás en español.
 - **Algo se cierra → marca de Histórico** arriba, con la fecha; no se borra ni se mueve.
