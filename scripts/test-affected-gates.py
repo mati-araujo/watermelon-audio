@@ -1205,12 +1205,20 @@ class TestBanco(unittest.TestCase):
 # margen y cada test rompe UNA cosa.
 # ----------------------------------------------------------------------------
 N_AUD = 400
+# Lo que ctest registra en el build dir falso; el nombre largo es el que el kernel trunca a MAXCOMLEN (16).
+EJECUTABLES_DE_TEST = ("core_tests", "effects_tests", "libusb_backend_lifetime_tests")
 CPP_DIR = "audio/src/main/cpp/dsp"
 NINJA_FALSO = """#!/bin/sh
 # ninja -C DIR -t deps | ninja -C DIR -t inputs all
 d="$2"; t="$4"
 if [ -f "$d/fake-rc" ]; then echo "boom de ninja" >&2; exit "$(cat "$d/fake-rc")"; fi
 cat "$d/fake-$t.txt"
+"""
+CTEST_FALSO = """#!/bin/sh
+# ctest --test-dir DIR --show-only=json-v1
+d="$2"
+cat "$d/fake-ctest.json"
+if [ -f "$d/fake-ctest-rc" ]; then echo "boom de ctest" >&2; exit "$(cat "$d/fake-ctest-rc")"; fi
 """
 GRADLEW_FALSO = """#!/bin/sh
 d="$(dirname "$0")"
@@ -1237,6 +1245,7 @@ class Auditoria:
         self.bin = tempfile.mkdtemp(prefix="wma-ag-bin.")
         test.addCleanup(shutil.rmtree, self.bin, True)
         self.fake("ninja", NINJA_FALSO, self.bin)
+        self.fake("ctest", CTEST_FALSO, self.bin)
         self.fake("gradlew", GRADLEW_FALSO, self.d)
         for tarea in ("buildHostJniLib", "buildIosNativeLib"):
             self.escribir_gradle(tarea, self.cpps + self.hdrs)
@@ -1264,8 +1273,17 @@ class Auditoria:
                         h.write(t)
                 self.poner(d, "deps", self.hdrs)
                 self.poner(d, "inputs", self.cpps)
+                self.registrar(d, EJECUTABLES_DE_TEST)
                 dirs.append(d)
         return dirs
+
+    @staticmethod
+    def registrar(d, nombres, fuera=()):
+        """Lo que `ctest --show-only=json-v1` va a decir en `d`: un test por ejecutable de `nombres` (en `d`) y
+        uno por cada comando de `fuera` (rutas absolutas)."""
+        cmds = [[os.path.join(d, n), "--gtest_filter=Suite.Caso"] for n in nombres] + [[c, "-P", "x.cmake"] for c in fuera]
+        with open(os.path.join(d, "fake-ctest.json"), "w", encoding="utf-8") as f:
+            json.dump({"kind": "ctestInfo", "tests": [{"name": "t%d" % i, "command": c} for i, c in enumerate(cmds)]}, f)
 
     def poner(self, d, herramienta, rutas):
         """Lo que `ninja -t deps|inputs` va a decir en la carpeta `d` (rutas desde la raíz)."""
@@ -1291,7 +1309,7 @@ class Auditoria:
             if tests is not None:
                 f.write("# tests: %s\n" % tests)
             for i, r in enumerate(self.cpps[:320]):  # `de_test` lecturas de un ejecutable de test, el resto del intérprete
-                f.write("%s/%s\t%s\n" % (self.d, r, "c++" if i < de_test else "Python"))
+                f.write("%s/%s\t%s\n" % (self.d, r, "core_tests" if i < de_test else "Python"))
             for r, procs in extra:
                 f.write("%s/%s\t%s\n" % (self.d, r, procs))
         return ruta
@@ -1577,6 +1595,54 @@ class TestAuditoria(unittest.TestCase):
         extra = [("%s/f%03d.cpp" % (CPP_DIR, i), "git,core_tests") for i in range(30)]
         self.assertEqual(self.aud("cpp-tests-macos", "--traza",
                                   self.a.traza(nombre="mix2.txt", de_test=0, extra=extra))["rojos"], [])
+
+    def test_traza_tests_cuenta_solo_los_ejecutables_que_ctest_registra(self):
+        # AC-074.2. Atrapa: la lista negra de procesos (todo lo que no sea python, cmake, ctest, bash, sh ni
+        # git «es un test»): en una traza en frío clang, ninja y ld leen cientos de headers y harían verde
+        # `traza-tests` sin que ningún test leyera nada. Cuentan los ejecutables que ctest registra, también
+        # con el nombre truncado a MAXCOMLEN (16) por el log del kernel, pero no un prefijo corto.
+        def reads(procs):
+            return [("%s/f%03d.cpp" % (CPP_DIR, i), procs) for i in range(40)]
+        sanas = (("el nombre completo", "effects_tests"),
+                 ("el nombre truncado a 16 por el kernel", "libusb_backend_l"),
+                 ("registrado y con git", "git,core_tests"))
+        for i, (nombre, procs) in enumerate(sanas):
+            with self.subTest(sana=nombre):
+                t = self.a.traza(nombre="w%d.txt" % i, de_test=0, extra=reads(procs))
+                self.assertEqual(self.aud("cpp-tests-macos", "--traza", t)["rojos"], [])
+        ajenas = (("una traza en frío", "clang++,ninja,ld,rm,find,cc1plus"),
+                  ("un test que ctest no registra", "otros_tests"),
+                  ("un prefijo corto de un registrado", "core"),
+                  ("16 caracteres que no son prefijo de ninguno", "libusb_backend_x"))
+        for i, (nombre, procs) in enumerate(ajenas):
+            with self.subTest(ajena=nombre):
+                t = self.a.traza(nombre="a%d.txt" % i, de_test=0, extra=reads(procs))
+                d = self.rojo("cpp-tests-macos", "por debajo del mínimo", "--traza", t)
+                self.assertIn("traza-tests", {x["fuente"] for x in d["rojos"] if x["tipo"] == "por debajo del mínimo"})
+
+    def test_sin_ejecutables_de_test_que_ctest_registre_es_rojo(self):
+        # AC-074.2. Atrapa: la lista blanca vacía o ilegible leída como «nada que contar» (o como «todo cuenta»):
+        # ctest que falla, que no devuelve JSON, que no registra tests o sólo registra comandos que no son
+        # ejecutables del build dir (cmake -P, un compilador) deja `traza-tests` sin fuente: rojo que lo nombra.
+        d0 = None  # lo fija cada caso tras su setUp; los lambdas lo leen al llamarse
+        casos = (("ctest sale con rc 1", "herramienta falló", lambda: self.escribir(d0, "fake-ctest-rc", "1")),
+                 ("ctest no devuelve JSON", "herramienta falló", lambda: self.escribir(d0, "fake-ctest.json", "no es json")),
+                 ("el JSON no es un objeto con tests", "herramienta falló", lambda: self.escribir(d0, "fake-ctest.json", "[]")),
+                 ("ctest no registra ningún test", "inventario vacío", lambda: self.a.registrar(d0, ())),
+                 ("sólo comandos de fuera del build dir", "inventario vacío",
+                  lambda: self.a.registrar(d0, (), fuera=("/opt/homebrew/bin/cmake", "/usr/bin/clang++"))))
+        for nombre, tipo, romper in casos:
+            with self.subTest(caso=nombre):
+                self.setUp()
+                d0 = self.a.dirs["cpp-tests-macos"][0]
+                t = self.a.traza()
+                romper()
+                d = self.rojo("cpp-tests-macos", tipo, "--traza", t)
+                self.assertIn("traza-tests", {x.get("fuente") for x in d["rojos"] if x["tipo"] == tipo}, d["rojos"])
+
+    def escribir(self, d, nombre, texto):
+        with open(os.path.join(d, nombre), "w", encoding="utf-8") as f:
+            f.write(texto)
 
     def test_declarada_y_no_trazada_es_aviso_no_rojo(self):
         # Atrapa: tratar un test salteado (su lectura no aparece) como rojo, o callarlo del todo.

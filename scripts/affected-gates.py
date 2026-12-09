@@ -418,7 +418,7 @@ AUDITORIA = {
     },
     "cpp-tests-macos": {
         # medido: 1 carpeta de 569 rutas; deps 534, inputs 319, traza 295 en caliente, 630 en frío; el mínimo caza un sandbox que no hereda, ≈ 0
-        # traza-tests (lecturas de procesos que no son python, cmake, ctest, bash/sh ni git: los ejecutables de test):
+        # traza-tests (lecturas de los ejecutables que ctest registra en el build dir):
         # medido 64 de 332 en caliente (traza4; las otras 267 son de python: check-windows-not-run.py)
         "carpetas": (("suite de host", "audio/src/main/cpp/tests/build", 1, 300),),
         "minimos": {"ninja-deps": 300, "ninja-inputs": 190, "traza": 200, "traza-tests": 30},
@@ -447,12 +447,37 @@ NO_CUBRE = {
     "windows-cross": ("lecturas en corrida: la celda sólo compila, no ejecuta", _IFDEF),
 }
 
-# Procesos de la traza que no son un ejecutable de test: el intérprete de python, cmake, ctest, bash/sh, git.
-PROCESOS_QUE_NO_SON_DE_TEST = ("python", "cmake", "ctest", "bash", "sh", "git")
+# El log del kernel trunca el nombre del proceso a MAXCOMLEN (16): un nombre de esa longitud es un prefijo.
+MAXCOMLEN = 16
 
 
-def _es_de_test(proceso):
-    return proceso.lower().rstrip("0123456789.") not in PROCESOS_QUE_NO_SON_DE_TEST
+def ejecutables_de_test(carpetas, raiz):
+    """({nombres}, rojos): los ejecutables que ctest registra dentro de los build dirs de la celda
+    (`ctest --show-only=json-v1`: la lista no se desactualiza sola al sumar un target de test)."""
+    nombres, rojos = set(), []
+    for d in carpetas:
+        rel = os.path.relpath(d, raiz)
+        rc, out, err = _ejecutar(["ctest", "--test-dir", d, "--show-only=json-v1"], raiz, timeout=300)
+        try:
+            if rc != 0:
+                raise ValueError("salió con %s: %s" % (rc, err.strip()[:200]))
+            comandos = [t["command"][0] for t in json.loads(out)["tests"] if t.get("command")]
+        except (ValueError, KeyError, TypeError, IndexError) as e:
+            rojos.append(_rojo("herramienta falló", "ctest --show-only=json-v1 no dio los tests: %s" % e,
+                               carpeta=rel, fuente="traza-tests"))
+            continue
+        base = os.path.realpath(d) + os.sep
+        propios = {os.path.basename(c) for c in comandos
+                   if isinstance(c, str) and os.path.realpath(c).startswith(base)}
+        if not propios:
+            rojos.append(_rojo("inventario vacío", "ctest no registra ningún ejecutable de test dentro de %s" % rel,
+                               carpeta=rel, fuente="traza-tests"))
+        nombres |= propios
+    return nombres, rojos
+
+
+def _es_de_test(proceso, ejecutables):
+    return proceso in ejecutables or (len(proceso) >= MAXCOMLEN and any(e.startswith(proceso) for e in ejecutables))
 
 
 # Lecturas de la traza que no son del test sino de quien sella el árbol.
@@ -627,6 +652,8 @@ def auditar_traza(celda, raiz, rastreados, carpetas, conocidas, archivo):
             rojos.append(_rojo("traza inválida", "la traza no es de este árbol: huella %r y el árbol actual da %r "
                                "(se trazó otro contenido: volver a correr --trazar)" % (cab.get("arbol"), actual),
                                fuente="traza"))
+    ejecutables, r_ctest = ejecutables_de_test(carpetas, raiz)
+    rojos += r_ctest
     excluidos = {p for _n, procs in EXCLUIDAS_DE_LA_TRAZA for p in procs}
     leidas, excluidas = {}, 0
     for abs_, procs in lecturas.items():
@@ -645,7 +672,7 @@ def auditar_traza(celda, raiz, rastreados, carpetas, conocidas, archivo):
     for r, quien in declaradas:
         if not any(r.fullmatch(x) for x in leidas):
             avisos.append("declarada y no trazada (¿un test salteado?): %s (%s)" % (r.pattern, quien))
-    return set(leidas), rojos, avisos, excluidas, tests, {r for r, procs in leidas.items() if any(_es_de_test(p) for p in procs)}
+    return set(leidas), rojos, avisos, excluidas, tests, {r for r, procs in leidas.items() if any(_es_de_test(p, ejecutables) for p in procs)}
 
 
 def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False, sin_traza=False):
