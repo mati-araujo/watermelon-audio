@@ -1464,6 +1464,17 @@ class TestAuditoria(unittest.TestCase):
         self.assertEqual([y["ruta"] for y in x], ["%s/OTRO.txt" % CPP_DIR])
         self.assertIn("ctest", x[0]["detalle"], "dice quién la lee")
 
+    def test_un_rojo_de_una_lectura_de_test_sale_una_sola_vez(self):
+        # AC-074.2. Atrapa: `traza-tests` es un subconjunto de `traza`: cruzar las dos fuentes con la tabla
+        # repite el rojo de una lectura de un test (fuentes `traza` y `traza-tests`) y lo infla en el resumen.
+        ruta = "%s/NOTAS.md" % CPP_DIR  # la tabla se la saca a la celda
+        t = self.a.traza([(ruta, "core_tests")])
+        d = self.rojo("cpp-tests-macos", "ruta excluida de la celda es input", "--traza", t)
+        x = [(y["tipo"], y["ruta"], y["fuente"]) for y in d["rojos"] if y.get("ruta") == ruta]
+        self.assertEqual(sorted(x), [("lectura no declarada", ruta, "traza"),
+                                     ("ruta excluida de la celda es input", ruta, "traza")], d["rojos"])
+        self.assertEqual(len({(y["tipo"], y.get("ruta")) for y in d["rojos"]}), len(d["rojos"]), "ningún rojo repetido")
+
     def test_la_lectura_trazada_declarada_es_verde(self):
         # Atrapa: la lista declarada que no se aplica (todo lo no-ninja daría rojo).
         t = self.a.traza([("%s/tests/testdata/x.bin" % CPP_DIR, "test_foo")])

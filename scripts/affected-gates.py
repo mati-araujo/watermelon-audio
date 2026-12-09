@@ -670,6 +670,8 @@ def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False, sin_tra
             rojos.append(_rojo("falta la traza", "falta la traza de lecturas de la suite: --traza ARCHIVO "
                                "(o --sin-traza, explícito)", fuente="traza"))
     for fuente, por_carpeta in sorted(inv.items()):
+        if fuente == "traza-tests":  # subconjunto de `traza`: cruzarla repetiría cada rojo
+            continue
         for carpeta, rutas in sorted(por_carpeta.items()):
             for ruta in sorted(rutas):
                 regla, celdas, _ = regla_de(ruta)
