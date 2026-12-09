@@ -151,13 +151,32 @@ printf '  xcodebuild: OK\n'
 
 readonly APP="harness/iosApp/build/DerivedData/Build/Products/Debug-iphonesimulator/iosApp.app"
 
-# Un simulador ya booteado, o el primer iPhone disponible.
-device="$(xcrun simctl list devices booted -j 2>/dev/null \
-    | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next((x["udid"] for v in d.values() for x in v),""))' 2>/dev/null || true)"
+# AC-074.12 — QUE simulador se usa. El de WMA_SIMULATOR_UDID (el que crea scripts/gate.sh), y si esta y
+# no esta encendido es rojo: caer a otro seria tocar el de otra sesion. Sin la variable, en el CI
+# (CI=true) el runner no comparte simuladores y se toma el primero encendido, como siempre; en una
+# maquina de desarrollo el primero encendido puede ser de otra sesion, asi que no se toma ninguno.
+device=""
+if [[ -n "${WMA_SIMULATOR_UDID:-}" ]]; then
+    device="$(xcrun simctl list devices booted -j 2>/dev/null \
+        | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next((x["udid"] for v in d.values() for x in v if x["udid"]==sys.argv[1]),""))' \
+            "$WMA_SIMULATOR_UDID" 2>/dev/null || true)"
+    if [[ -z "$device" ]]; then
+        printf '\nFAIL — el simulador %s (WMA_SIMULATOR_UDID) no esta encendido.\n' "$WMA_SIMULATOR_UDID" >&2
+        exit 1
+    fi
+elif [[ "${CI:-}" == "true" ]]; then
+    device="$(xcrun simctl list devices booted -j 2>/dev/null \
+        | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next((x["udid"] for v in d.values() for x in v),""))' 2>/dev/null || true)"
+fi
 
 if [[ -z "$device" ]]; then
-    printf '  no hay simulador booteado — se saltea el chequeo de arranque.\n'
-    printf '    (booteá uno con `xcrun simctl boot <udid>` para que corra)\n'
+    if [[ -n "${WMA_SIMULATOR_UDID:-}" || "${CI:-}" == "true" ]]; then
+        printf '  no hay simulador booteado — se saltea el chequeo de arranque.\n'
+        printf '    (booteá uno con `xcrun simctl boot <udid>` para que corra)\n'
+    else
+        printf '  sin WMA_SIMULATOR_UDID no se toma ningun simulador: podria ser de otra sesion.\n'
+        printf '    Para verificar el arranque: WMA_SIMULATOR_UDID=<udid de un simulador encendido y tuyo> bash %s\n' "$0"
+    fi
     printf '\nOK — :harness construye en las dos plataformas, el framework trae el\n'
     printf '     motor, y el shell de Xcode compila. Arranque NO verificado.\n'
     exit 0
