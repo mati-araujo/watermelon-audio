@@ -115,6 +115,8 @@ LECTURAS_EN_CORRIDA = (
     ("audio/src/main/cpp/tests/**", _CPP_LINUX_Y_MACOS,
      "check-windows-not-run.py recorre todo tests/ (fuzz, hostjni, windows-not-run.txt) antes de compilar"),
     ("scripts/check-windows-not-run.py", _CPP_LINUX_Y_MACOS, "run-cpp-tests.sh lo corre antes de compilar"),
+    ("scripts/run-cpp-tests.sh", ("cpp-tests-macos",),
+     "bash lo lee al correrlo (el kernel lo registra según la carga; la regla «entradas de la suite» ya lo da)"),
     ("docs/tuner/accuracy_contract.md", _CPP_LINUX_Y_MACOS, "los tests de analysis"),
     ("scripts/jni-preinit-config.txt", ("build",),
      "PreInitConfigJniTest.kt (androidUnitTest) lo lee al correr; no es dato sólo de lints (D29)"),
