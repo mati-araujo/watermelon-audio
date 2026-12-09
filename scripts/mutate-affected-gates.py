@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+# ============================================================================
+# Los mutantes de affected-gates.py y touches-native.sh (REQ-074 S1, AC-074.13).
+#
+#   python3 scripts/mutate-affected-gates.py [--con-gradle]
+#
+# Copia el filtro, la vista, sus tests y el banco a un tmpdir por mutante,
+# aplica UNA sustitución textual y corre sólo el test que debe cazarla: tiene
+# que dar rojo. Antes de mutar corre todo sin mutar y exige verde (y cada test
+# nombrado por un mutante, para que un nombre mal escrito no cuente como «cae»).
+#   - si el ancla no está en el archivo: ERROR del corredor (rc 2), no «sobrevivió»
+#   - si un mutante sobrevive: lo nombra y sale rc 1
+# Sólo stdlib; no toca el repo. Lo corre el job `lints` (AC-074.14).
+#
+# `--con-gradle` agrega el mutante de D19, que SÍ toca el repo (un archivo, restaurado
+# en un `finally` y verificado con `git diff --quiet`) y necesita Gradle y los build
+# dirs de iOS: saca `**/*.md` del `exclude` de buildIosNativeLib y exige que
+# `--auditar ios` dé rojo nombrando un `.md` de cpp/. Opt-in: no corre en el job `lints`.
+# ============================================================================
+import concurrent.futures
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+ARCHIVOS = ("affected-gates.py", "touches-native.sh", "test-affected-gates.py",
+            "test-touches-native.sh", "affected-gates-banco.json")
+FILTRO, VISTA = "affected-gates.py", "touches-native.sh"
+SH = "test-touches-native.sh"
+TIMEOUT = 900
+
+# Tests de test-affected-gates.py que cazan cada familia de mutantes.
+CADA_RUTA = "TestTablaRutaCeldas.test_cada_ruta_da_sus_celdas_y_su_marca_nativa"
+BANCO = "TestBanco.test_las_celdas_de_cada_pr"
+RANGO = "TestCliRango."
+ARBOL = "TestCliArbol."
+
+
+def nunca(nombre):
+    """Un script que usan otras celdas, metido en la lista cerrada de lints."""
+    return ("lista cerrada de lints (D23)", "«%s» en la lista cerrada" % nombre, FILTRO,
+            [("LISTA_CERRADA = (\n", 'LISTA_CERRADA = (\n    "%s",\n' % nombre)], [CADA_RUTA])
+
+
+AUDITA = "TestAuditoria."
+LECTURAS = "TestTablaRutaCeldas.test_lo_que_se_lee_en_corrida_lo_da_la_tabla_para_cada_celda_que_declara"
+
+
+def audit(mutante, ancla, reemplazo, tests):
+    return ("auditoría contra inputs reales (AC-074.2)", mutante, FILTRO, [(ancla, reemplazo)],
+            [AUDITA + t for t in tests])
+
+
+# (guarda, mutante, archivo, [(ancla, reemplazo)], [tests que lo cazan])
+MUTANTES = [
+    ("merge-base y --no-renames", "sacar --no-renames", FILTRO,
+     [('"--no-renames", ', "")],
+     [RANGO + "test_un_rename_cuenta_los_dos_lados", ARBOL + "test_rename_en_el_indice_cuenta_los_dos_lados"]),
+    ("merge-base y --no-renames", "base con dos puntos (diff contra la base)", FILTRO,
+     [("*DIFF, mb, head_sha", "*DIFF, base_sha, head_sha")],
+     [RANGO + "test_el_rango_sale_del_merge_base_no_de_dos_puntos"]),
+    ("merge-base y --no-renames", "base con dos puntos en el árbol", FILTRO,
+     [("*DIFF, mb))", "*DIFF, base_sha))")],
+     [ARBOL + "test_cambio_sin_commitear_y_contra_el_merge_base"]),
+    ("release por version=", "version= comparada contra la base y no contra el merge-base", FILTRO,
+     [("_gradle_properties(cwd, mb, r), _gradle_properties(cwd, head_sha, r)",
+       "_gradle_properties(cwd, base_sha, r), _gradle_properties(cwd, head_sha, r)")],
+     [RANGO + "test_la_version_se_compara_contra_el_merge_base_y_no_contra_la_base"]),
+    ("release por version=", "version= del árbol comparada contra la base", FILTRO,
+     [("version_cambiada(_gradle_properties(top, mb, r), _leer_arbol(top, r))",
+       "version_cambiada(_gradle_properties(top, base_sha, r), _leer_arbol(top, r))")],
+     [ARBOL + "test_la_version_del_arbol_se_compara_contra_el_merge_base"]),
+    ("release por version=", "release no marcado", FILTRO,
+     [('"release": bool(version_cambiada)', '"release": False')],
+     ["TestTablaRutaCeldas.test_gradle_properties_con_version_cambiada_es_release"]),
+    ("--head", "ignorar --head", FILTRO,
+     [('a.head or "HEAD"', '"HEAD"')],
+     [RANGO + "test_head_explicito_es_el_que_se_mira"]),
+    ("tabla de reglas", "borrar la regla de commonMain (cae al default)", FILTRO,
+     [('"audio/src/commonMain/**"', '"audio/src/commonMain-borrada/**"')],
+     [CADA_RUTA]),  # el banco no lo caza: ningún PR del banco toca commonMain
+    ("tabla de reglas", "borrar la regla de la atestación (cae a .github/**)", FILTRO,
+     [('("atestación", (".github/local-gate.json",)', '("atestación", (".github/local-gate-borrada.json",)')],
+     [CADA_RUTA]),
+    ("default «todas»", "angostar el default a vacío", FILTRO,
+     [("\nDEFAULT = CELDAS\n", "\nDEFAULT = ()\n")],
+     ["TestTablaRutaCeldas.test_ruta_sin_regla_lo_dice_y_da_las_ocho",
+      "TestCliRutas.test_ruta_sin_regla_en_el_cli"]),
+    ("un solo script que corre", "romper el script (sintaxis)", FILTRO,
+     [("import argparse\n", "import argparse\nesto no es python (((\n")],
+     ["TestCliRutas.test_json_trae_el_contrato_completo"]),
+    ("exclusiones cerradas", "ios fuera de commonMain", FILTRO,
+     [('("audio/src/commonMain/**",), ("lints", "build", "ios")',
+       '("audio/src/commonMain/**",), ("lints", "build")')],
+     [CADA_RUTA, BANCO]),
+    ("exclusiones cerradas", "windows-cross fuera de cpp/**/tests/**", FILTRO,
+     [('tuple(c for c in CELDAS if c != "ios"), True',
+       'tuple(c for c in CELDAS if c not in ("ios", "windows-cross")), True')],
+     [CADA_RUTA]),
+    ("exclusiones cerradas", "windows-cross fuera de jvmSharedMain", FILTRO,
+     [('("lints", "build", "windows-cross", "ios"), False)', '("lints", "build", "ios"), False)')],
+     [CADA_RUTA]),
+    ("prosa", "prosa sin celdas (CLAUDE.md da [] en vez de [lints])", FILTRO,
+     [('("**/*.md", "docs/**", "LICENSE", ".gitignore"), ("lints",), False',
+       '("**/*.md", "docs/**", "LICENSE", ".gitignore"), (), False')],
+     [CADA_RUTA, BANCO]),
+    ("prosa", "accuracy_contract.md como prosa", FILTRO,
+     [('"docs/tuner/accuracy_contract.md"', '"docs/tuner/accuracy_contract.mdx"')],
+     [CADA_RUTA, "TestCliRutas.test_nativa_por_rutas"]),
+    ("prosa", "NOTICE como prosa", FILTRO,
+     [('"LICENSE", ".gitignore"', '"LICENSE", "NOTICE", ".gitignore"')],
+     [CADA_RUTA]),
+    ("CMake en cualquier profundidad", "regla de CMake sólo en la raíz (harness/x/CMakeLists.txt)", FILTRO,
+     [('"**/CMakeLists.txt"', '"CMakeLists.txt"')],
+     [CADA_RUTA]),
+    ("rango desde un subdirectorio", "el modo rango sin fijar el toplevel (ls-tree relativo al cwd)", FILTRO,
+     [("    cwd = _toplevel(cwd)  # `git ls-tree` es relativo al cwd: desde un subdirectorio no vería gradle.properties\n", "")],
+     [RANGO + "test_desde_un_subdirectorio_la_version_y_las_rutas_son_las_del_toplevel"]),
+    ("--rutas normalizadas (D24)", "sacar la validación de rutas no normalizadas", FILTRO,
+     [('if {"", ".", ".."} & set(r.split("/")):', "if False:")],
+     ["TestCliRutas.test_una_ruta_no_normalizada_es_error_de_uso"]),
+    ("lecturas en corrida = tabla", "volver a poner la entrada ancha cpp/*/tests/** (toma el README.md)", FILTRO,
+     [('("audio/src/main/cpp/*/tests/testdata/**", ', '("audio/src/main/cpp/*/tests/**", ')],
+     [LECTURAS]),
+    ("lecturas en corrida = tabla", "una entrada declara una celda que la tabla no da (accuracy_contract.md en las 8)", FILTRO,
+     [('("docs/tuner/accuracy_contract.md", _CPP_LINUX_Y_MACOS,', '("docs/tuner/accuracy_contract.md", CELDAS,')],
+     [LECTURAS]),
+    ("rango vacío ≠ salida inválida", "rango vacío tomado como «ninguna celda»", FILTRO,
+     [('    elif not entradas:\n        union.add("lints")', "    elif not entradas:\n        pass")],
+     ["TestTablaRutaCeldas.test_conjunto_vacio_es_solo_lints",
+      RANGO + "test_rango_vacio_no_es_salida_invalida"]),
+    ("indeterminado fail-closed", "indeterminado con rc 1 (se confunde con «no toca»)", FILTRO,
+     [("RC_INDETERMINADO = 3", "RC_INDETERMINADO = 1")],
+     ["TestIndeterminado.test_nativa_indeterminada_es_3_nunca_1", "TestIndeterminado.test_base_inexistente"]),
+    ("indeterminado fail-closed", "indeterminado con las celdas vacías", FILTRO,
+     [('"release": False, "celdas": list(CELDAS)', '"release": False, "celdas": []')],
+     ["TestIndeterminado.test_base_inexistente"]),
+    ("modo árbol", "modo árbol sin untracked", FILTRO,
+     [('nuevos = _nul(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))', "nuevos = []")],
+     [ARBOL + "test_untracked_no_ignorado_cuenta"]),
+    nunca("jni-preinit-config.txt"),  # D29: PreInitConfigJniTest.kt (celda build) lo lee al correr
+    ("release por version=", "version= leída con la primera ocurrencia (Properties se queda con la última)", FILTRO,
+     [("return (valores[-1] if valores else None), len(valores) > 1", "return (valores[0] if valores else None), len(valores) > 1")],
+     ["TestVersionCambiada.test_la_ultima_ocurrencia_gana_y_una_clave_duplicada_es_release"]),
+    ("release por version=", "clave version duplicada no fuerza release", FILTRO,
+     [("return dup1 or dup2 or v1 != v2", "return v1 != v2")],
+     ["TestVersionCambiada.test_la_ultima_ocurrencia_gana_y_una_clave_duplicada_es_release"]),
+    ("release por version=", "separador sólo `=` (no `:` ni blanco)", FILTRO,
+     [('linea[j] not in blancos + "=:"', 'linea[j] not in "="')],
+     ["TestVersionCambiada.test_se_parsea_como_java_util_properties"]),
+    ("release por version=", "sólo el gradle.properties de la raíz", FILTRO,
+     [('return ruta == "gradle.properties" or ruta.endswith("/gradle.properties")', 'return ruta == "gradle.properties"')],
+     [RANGO + "test_la_version_de_cualquier_gradle_properties_es_release",
+      ARBOL + "test_la_version_de_cualquier_gradle_properties_del_arbol_es_release"]),
+    ("release por version=", "la version del índice no se mira en modo árbol", FILTRO,
+     [("\n                 or version_cambiada(_gradle_properties(top, mb, r), _gradle_properties_indice(top, r))", "")],
+     [ARBOL + "test_una_version_staged_y_revertida_en_el_arbol_sigue_siendo_release"]),
+    ("modo árbol incluye el índice (D31)", "git diff sin --cached", FILTRO,
+     [('indice = _nul(_git(top, *DIFF, "--cached", mb))', "indice = []")],
+     [ARBOL + "test_un_cambio_staged_y_revertido_en_el_arbol_se_sigue_viendo"]),
+    ("salida humana escapada", "rutas impresas sin escapar", FILTRO,
+     [('para quien la lee con grep o sed."""\n', 'para quien la lee con grep o sed."""\n    return texto\n')],
+     [ARBOL + "test_la_salida_humana_no_deja_inyectar_lineas"]),
+    ("salida que no sale = rc 3", "la escritura de la salida no mapea su falla a rc 3", FILTRO,
+     [("except Exception as e:  # UnicodeEncodeError es ValueError; None.write es AttributeError", "except ZeroDivisionError as e:")],
+     [ARBOL + "test_una_salida_que_no_se_puede_escribir_es_3_nunca_0_ni_1"]),
+    ("salida que no sale = rc 3", "stdout cerrado (None.write es AttributeError): ni se mira ni se atrapa", FILTRO,
+     [("except Exception as e:  # UnicodeEncodeError es ValueError; None.write es AttributeError", "except (OSError, ValueError) as e:"),
+      ('        if sys.stdout is None:\n            raise OSError("stdout cerrado")\n', "")],
+     [ARBOL + "test_una_salida_que_no_se_puede_escribir_es_3_nunca_0_ni_1"]),
+    ("ninguna excepción sale con rc 0 o 1", "sin el handler de último nivel de main", FILTRO,
+     [("        return _main(argv)\n    except Exception:", "        return _main(argv)\n    except ZeroDivisionError:")],
+     [ARBOL + "test_una_excepcion_inesperada_es_3_nunca_0_ni_1"]),
+    ("properties como java.util.Properties", "líneas cortadas con splitlines() (también en \\x1c, \\x85, \\u2028)", FILTRO,
+     [(r'lineas = re.split(r"\r\n|\r|\n", texto)', "lineas = texto.splitlines()")],
+     ["TestVersionCambiada.test_solo_cortan_linea_cr_lf_y_crlf"]),
+    ("la huella incluye lo trackeado e ignorado (N2)", "índice temporal vacío (sin read-tree HEAD)", FILTRO,
+     [('_git(raiz, "read-tree", "HEAD", env=env)', "pass")],
+     [AUDITA + "test_la_huella_ve_un_trackeado_que_matchea_gitignore"]),
+    ("--trazar sella un árbol (D2)", "sin la guarda «el árbol cambió durante la corrida»", FILTRO,
+     [("    if despues != antes:\n", "    if False:\n")],
+     [AUDITA + "test_trazar_con_el_arbol_cambiado_durante_la_corrida_no_escribe_la_traza"]),
+    ("--trazar sella un árbol (D2)", "la traza graba otra huella que la del árbol", FILTRO,
+     [("% (TRAZA_VERSION, raiz, despues,", '% (TRAZA_VERSION, raiz, "0" * 40,')],
+     [AUDITA + "test_lo_que_escribe_trazar_lo_acepta_auditar"]),
+    ("--salida de --trazar fuera del árbol (N3)", "una --salida dentro de la raíz y no ignorada se acepta", FILTRO,
+     [("        motivo = _salida_invalida(raiz, a.salida)\n        if motivo:", "        motivo = _salida_invalida(raiz, a.salida)\n        if False:")],
+     [AUDITA + "test_una_salida_dentro_de_la_raiz_y_no_ignorada_es_de_uso"]),
+    ("--salida de --trazar fuera del árbol (N3)", "se rechaza también la --salida ignorada", FILTRO,
+     [("    if p.returncode == 0:\n        return None\n    return (", "    if False:\n        return None\n    return (")],
+     [AUDITA + "test_una_salida_ignorada_dentro_de_la_raiz_se_acepta"]),
+    ("la traza está atada al árbol", "no comparar la huella de la traza con el árbol actual", FILTRO,
+     [('if cab.get("arbol") != actual:', "if False:")],
+     [AUDITA + "test_la_traza_es_de_este_arbol"]),
+    nunca("check-windows-not-run.py"),
+    nunca("check-jni-symbols.py"),
+    nunca("jni_bridge_source.py"),
+    nunca("cpp_callgraph.py"),
+    nunca("check-release-flags.py"),
+    nunca("check-no-ui-in-library.sh"),
+    nunca("check-time-dependence.sh"),
+    nunca("smoke-device.sh"),
+    nunca("smoke-device-fixtures/g42-x/harness-smoke.txt"),
+    ("touches-native es una vista", "salida vacía del filtro tomada como «no toca» (rc 1)", VISTA,
+     [('*) indeterminado "salida del filtro vacia o invalida" ;;', "*) exit 1 ;;")],
+     [SH]),
+    ("touches-native es una vista", "indeterminado degradado a rc 1", VISTA,
+     [("exit 2; }", "exit 1; }")],
+     [SH]),
+    ("touches-native es una vista", "una regla propia que contradice al filtro (*.cmake → no toca)", VISTA,
+     [('exit "$RC"',
+       'if [ "$RC" -eq 0 ]; then\n    RC=1\n'
+       "    while IFS= read -r p; do case \"$p\" in *.cmake) ;; *) RC=0 ;; esac; done"
+       " < <(sed -n '/^toca código nativo/,$ s/^  //p' <<<\"$OUT\")\nfi\nexit \"$RC\"")],
+     [SH]),
+    audit("la auditoría ignora el rc de ninja",
+          'if rc != 0:\n                    rojos.append(_rojo("herramienta falló", "ninja', 'if False:\n                    rojos.append(_rojo("herramienta falló", "ninja',
+          ["test_rc_de_ninja_distinto_de_cero_es_rojo"]),
+    audit("la auditoría ignora el rc de Gradle",
+          'if rc != 0:\n            rojos.append(_rojo("herramienta falló", "gradle', 'if False:\n            rojos.append(_rojo("herramienta falló", "gradle',
+          ["test_rc_de_gradle_distinto_de_cero_es_rojo"]),
+    audit("sin mínimo por herramienta",
+          '        if n < minimo:\n            rojos.append(', '        if False:\n            rojos.append(',
+          ["test_por_debajo_del_minimo_es_rojo"]),
+    audit("sin mínimo por carpeta de build",
+          '            if n < minimo:\n                rojos.append(', '            if False:\n                rojos.append(',
+          ["test_por_debajo_del_minimo_es_rojo"]),
+    audit("inventario vacío = verde",
+          'if not crudas:\n                    rojos.append(_rojo("inventario vacío", "ninja', 'if False:\n                    rojos.append(_rojo("inventario vacío", "ninja',
+          ["test_inventario_vacio_es_rojo"]),
+    audit(".ninja_deps ausente = verde",
+          "if not os.path.isfile(deps) or os.path.getsize(deps) == 0:", "if False:",
+          ["test_ninja_deps_ausente_es_rojo"]),
+    audit("build dir esperado ausente = verde",
+          "if len(dirs) < min_dirs:", "if False:",
+          ["test_un_build_dir_esperado_ausente_es_rojo"]),
+    audit("no cruza con git ls-files (un generado bajo tests/ da falso rojo y cuenta para el mínimo)",
+          "(a_ruta_del_repo(raiz, d, c) for c in crudas) if r in rastreados}", "(a_ruta_del_repo(raiz, d, c) for c in crudas) if r}",
+          ["test_los_generados_no_cuentan_ni_dan_falso_rojo", "test_fuera_del_repo_no_cuenta"]),
+    audit("la auditoría no consulta la tabla (ruta excluida = verde)",
+          'if celda not in celdas:\n                    rojos.append(_rojo("ruta excluida', 'if False:\n                    rojos.append(_rojo("ruta excluida',
+          ["test_una_ruta_excluida_que_es_input_es_rojo_y_se_nombra", "test_un_input_de_gradle_excluido_es_rojo"]),
+    audit("tree_stamp sin exclusión (git lee todo el árbol)",
+          "if procs <= excluidos:", "if False:",
+          ["test_tree_stamp_queda_excluido_por_nombre"]),
+    audit("una lectura no declarada se acepta",
+          "if not any(r.fullmatch(rel) for r, _q in declaradas):", "if False:",
+          ["test_la_lectura_trazada_no_declarada_es_rojo"]),
+    audit("una traza de una corrida roja se acepta",
+          'if cab.get("rc") != "0":', "if False:",
+          ["test_la_traza_tiene_que_ser_valida"]),
+    audit("sin traza = verde (falta la traza no es rojo)",
+          'else:\n            rojos.append(_rojo("falta la traza"', 'else:\n            avisos.append(_rojo("falta la traza"',
+          ["test_sin_traza_es_rojo_salvo_opt_out_explicito"]),
+    audit("la traza no exige un mínimo de tests corridos (-R NadaCoincide da verde)",
+          "elif tests < minimo:", "elif False:",
+          ["test_la_traza_prueba_que_ctest_corrio_la_suite"]),
+    audit("la traza no exige lecturas de los ejecutables de test (sólo las de python)",
+          '"traza": 200, "traza-tests": 30}', '"traza": 200}',
+          ["test_la_traza_exige_lecturas_de_los_ejecutables_de_test"]),
+    audit("cmake, ctest, bash, sh, git y python cuentan como ejecutables de test",
+          "not in PROCESOS_QUE_NO_SON_DE_TEST", "not in ()",
+          ["test_la_traza_exige_lecturas_de_los_ejecutables_de_test"]),
+    audit("la traza acepta argumentos de filtro en el comando",
+          '    return tuple(t[:n]) == ENTRADA_DE_LA_SUITE and (\n        len(t) == n or (len(t) == n + 2 and t[n] == "--timeout" and t[n + 1].isdigit()))',
+          "    return tuple(t[:n]) == ENTRADA_DE_LA_SUITE",
+          ["test_la_traza_prueba_que_ctest_corrio_la_suite"]),
+    audit("una traza de ctest suelto se acepta (no es el punto de entrada real)",
+          'if not _comando_de_la_suite(cab.get("comando", "")):', "if False:",
+          ["test_la_traza_tiene_que_ser_valida"]),
+]
+
+
+class ErrorDelCorredor(Exception):
+    pass
+
+KTS = "build-logic/convention/src/main/kotlin/KmpNativeConventionPlugin.kt"
+D19 = ('exclude("**/*.md", "**/tests/**")', 'exclude("**/tests/**")')
+GUARDA_D19 = "inputs declarados = inputs reales (D19)"
+NOMBRE_D19 = "`**/*.md` de vuelta como input de buildIosNativeLib"
+
+
+def _auditar_ios(repo):
+    p = subprocess.run([sys.executable, os.path.join(AQUI, FILTRO), "--formato", "json", "--auditar", "ios",
+                        "--raiz", repo], cwd=repo, capture_output=True, text=True, timeout=1800)
+    try:
+        return p.returncode, json.loads(p.stdout), p.stdout + p.stderr
+    except ValueError:
+        raise ErrorDelCorredor("`--auditar ios` no dio un JSON (rc %d): %s" % (p.returncode, (p.stdout + p.stderr)[-800:]))
+
+
+def mutante_d19():
+    """Una fila (guarda, mutante, cae) sobre el repo REAL; el archivo vuelve a su lugar pase lo que pase."""
+    repo = os.path.dirname(AQUI)
+    ruta = os.path.join(repo, KTS)
+    rc, _, salida = _auditar_ios(repo)
+    if rc != 0:
+        raise ErrorDelCorredor("`--auditar ios` tiene que dar verde sin mutar (rc %d):\n%s" % (rc, salida[-1500:]))
+    with open(ruta, "rb") as f:
+        original = f.read()
+    texto = original.decode("utf-8")
+    if D19[0] not in texto:
+        raise ErrorDelCorredor("mutante D19: el ancla %r no está en %s" % (D19[0], KTS))
+    try:
+        with open(ruta, "wb") as f:
+            f.write(texto.replace(*D19).encode("utf-8"))
+        rc, d, salida = _auditar_ios(repo)
+    finally:
+        with open(ruta, "wb") as f:
+            f.write(original)
+    if subprocess.run(["git", "diff", "--quiet", "--", KTS], cwd=repo).returncode != 0:
+        raise ErrorDelCorredor("%s quedó distinto después del mutante D19: restauralo a mano" % KTS)
+    mds = sorted(x["ruta"] for x in d["rojos"] if x.get("ruta", "").endswith(".md")
+                 and x["ruta"].startswith("audio/src/main/cpp/") and x.get("fuente") == "gradle")
+    print("mutante D19: rc %d, %d rutas .md nombradas, p. ej. %s" % (rc, len(mds), mds[:2]))
+    return rc == 1 and bool(mds)
+
+
+
+def preparar(destino):
+    os.makedirs(destino)
+    for f in ARCHIVOS:
+        shutil.copy2(os.path.join(AQUI, f), os.path.join(destino, f))
+
+
+def correr(destino, test):
+    """rc, salida de un test dentro de `destino` (una copia de scripts/)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(AFFECTED_GATES=os.path.join(destino, FILTRO), AFFECTED_GATES_REPO=os.path.dirname(AQUI),
+               PYTHONDONTWRITEBYTECODE="1")
+    cmd = ["bash", SH] if test == SH else [sys.executable, "test-affected-gates.py"] + ([test] if test else [])
+    try:
+        p = subprocess.run(cmd, cwd=destino, env=env, capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ErrorDelCorredor("`%s` tardó más de %d s en %s" % (" ".join(cmd), TIMEOUT, destino))
+    return p.returncode, p.stdout + p.stderr
+
+
+def mutar(tmp, i, mutante):
+    guarda, nombre, archivo, sustituciones, tests = mutante
+    destino = os.path.join(tmp, "m%02d" % i, "scripts")
+    preparar(destino)
+    ruta = os.path.join(destino, archivo)
+    with open(ruta, encoding="utf-8") as f:
+        texto = f.read()
+    for ancla, reemplazo in sustituciones:
+        if ancla not in texto:
+            raise ErrorDelCorredor("mutante «%s»: el ancla %r no está en %s" % (nombre, ancla, archivo))
+        texto = texto.replace(ancla, reemplazo)
+    with open(ruta, "w", encoding="utf-8") as f:
+        f.write(texto)
+    caen = []
+    for t in tests:
+        rc, _ = correr(destino, t)
+        if rc != 0:
+            caen.append(t)
+    return caen
+
+
+def main(argv):
+    if argv not in ([], ["--con-gradle"]):
+        print("uso: mutate-affected-gates.py [--con-gradle]", file=sys.stderr)
+        return 2
+    tmp = tempfile.mkdtemp(prefix="wma-mutate-ag.")
+    try:
+        base = os.path.join(tmp, "base", "scripts")
+        preparar(base)
+        especificos = sorted({t for m in MUTANTES for t in m[4]})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            previos = list(ex.map(lambda t: (t, correr(base, t)), [None, SH] + especificos))
+        rojos = [(t, out) for t, (rc, out) in previos if rc != 0]
+        if rojos:
+            for t, out in rojos:
+                print("ROJO sin mutar: %s\n%s" % (t or "test-affected-gates.py", out[-1500:]), file=sys.stderr)
+            print("el corredor exige verde antes de mutar", file=sys.stderr)
+            return 2
+        print("sin mutar: test-affected-gates.py, %s y %d tests nombrados, verdes" % (SH, len(especificos)))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futuros = [ex.submit(mutar, tmp, i, m) for i, m in enumerate(MUTANTES)]
+            resultados = []
+            for m, fut in zip(MUTANTES, futuros):
+                try:
+                    resultados.append(fut.result())
+                except ErrorDelCorredor as e:
+                    print("ERROR del corredor: %s" % e, file=sys.stderr)
+                    return 2
+
+        print("\n| guarda | mutante | test que cae |\n|---|---|---|")
+        sobrevivientes = []
+        for (guarda, nombre, _, _, _), caen in zip(MUTANTES, resultados):
+            print("| %s | %s | %s |" % (guarda, nombre, ", ".join(caen) if caen else "NINGUNO (sobrevivió)"))
+            if not caen:
+                sobrevivientes.append(nombre)
+        total = len(MUTANTES)
+        if argv:
+            try:
+                cae = mutante_d19()
+            except ErrorDelCorredor as e:
+                print("ERROR del corredor: %s" % e, file=sys.stderr)
+                return 2
+            total += 1
+            print("| %s | %s | --auditar ios (rojo nombrando el .md) |" % (GUARDA_D19, NOMBRE_D19) if cae else
+                  "| %s | %s | NINGUNO (sobrevivió) |" % (GUARDA_D19, NOMBRE_D19))
+            if not cae:
+                sobrevivientes.append(NOMBRE_D19)
+        print("\n%d mutantes, %d rojos, %d sobrevivieron" % (
+            total, total - len(sobrevivientes), len(sobrevivientes)))
+        for nombre in sobrevivientes:
+            print("SOBREVIVIÓ: %s" % nombre, file=sys.stderr)
+        return 1 if sobrevivientes else 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

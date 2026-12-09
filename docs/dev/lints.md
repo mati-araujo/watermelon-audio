@@ -54,6 +54,36 @@ test (`test-touches-native.sh`) va en los guardrails porque un "no toca" falso s
 en silencio. La red de fondo es el CI, que corre ASan y TSan en todo PR con código. Cómo correrlos en esta
 máquina: [sanitizers.md](sanitizers.md).
 
+Es una **vista** de `affected-gates.py` (columna «nativa»), sin reglas de paths propias. Si el filtro falla, no
+hay `python3` o su salida no cierra, da 2, nunca 1.
+
+## Qué celdas afecta un cambio (REQ-074)
+
+`affected-gates.py` es la única tabla ruta → celdas del repo: las 8 celdas, la columna «nativa», la lista cerrada
+de lints y la de lecturas en corrida, ordenada por precedencia, en un solo archivo y sólo con stdlib. Hoy la
+consume `touches-native.sh`; todavía no decide qué corre `gate.sh` ni el CI.
+
+| modo | qué mira |
+|---|---|
+| `--base B [--head H]` | el rango desde el **merge-base**, con `--no-renames`; vacío → sólo `lints` |
+| `--arbol --base B` | árbol, índice y untracked (el de `touches-native`) |
+| `--rutas ...` | las rutas dadas |
+
+`--formato humano|json` y `--nativa` valen para los tres. Todo lo que no se puede decidir sale rc 3 con las 8
+celdas, y quien consume lo trata como «todas».
+
+**La auditoría** (`--auditar CELDA|todas [--traza ARCHIVO | --sin-traza] [--sin-gradle]`) contrasta la tabla con
+los inputs reales de `build`, `ios`, `cpp-tests-macos` y `windows-cross`: `ninja -t deps|inputs` de sus build
+dirs, los inputs que Gradle mismo resuelve y la traza de la suite bajo `sandbox-exec`, que produce
+`--trazar --salida T -- bash scripts/run-cpp-tests.sh`. Da rc 1 si una celda usa una ruta que la tabla le
+excluye. Falla cerrado (build dir o `.ninja_deps` ausente, inventario vacío o bajo el mínimo, traza de otro
+árbol) y el resumen dice qué **no** cubre.
+
+**Los tests.** `python3 scripts/test-affected-gates.py [Clase.test]` usa un banco de 32 PR reales
+(`affected-gates-banco.json`, sin red); `AFFECTED_GATES=<copia>` lo apunta a otro script. Tarda de 2 a 5 min con
+la máquina cargada. `mutate-affected-gates.py` corre cada mutante sobre una copia y exige rojo con el test que
+lo caza; si el ancla no está, es error del corredor.
+
 ## Tiempo real
 
 ### `check-rt-safety.py` (WD-1.1)

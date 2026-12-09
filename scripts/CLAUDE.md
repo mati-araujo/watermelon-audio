@@ -13,8 +13,20 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 
 - `run-cpp-tests.sh` con `SANITIZE` reusa `build-san/<config>` (borra sólo con `CLEAN=1` o si cambia la config).
   Si tocás eso, el CMakeLists de la suite o `gate.sh`: `bash scripts/test-sanitizer-builds.sh`.
-- `touches-native.sh [base]`: rc 0 toca, 1 no, 2 indeterminado = toca. Un "no toca" falso saltea los
-  sanitizers en silencio: su test va en los guardrails.
+- `touches-native.sh [base]`: rc 0 toca, 1 no, 2 indeterminado = toca. Es una vista de `affected-gates.py`, sin
+  reglas de paths propias. Un "no toca" falso saltea los sanitizers en silencio: su test va en los guardrails.
+
+## Qué celdas afecta un cambio
+
+- `affected-gates.py` es la ÚNICA tabla ruta → celdas del repo: una regla de rutas en otro lado es un bug, se
+  consulta el filtro. Ruta sin regla → las 8 celdas. rc 0 decidido, 3 indeterminado (= todas), 2 uso; con
+  `--nativa`, 0 toca, 1 no, 3 indeterminado.
+- `--auditar CELDA|todas` contrasta la tabla con los inputs reales; sin `--traza` es rojo salvo `--sin-traza`.
+  🔴 Una discrepancia no se acalla ensanchando la tabla: se decide. Lo que un test lee al correr y ninja no ve
+  va en `LECTURAS_EN_CORRIDA`.
+- Si tocás la tabla: `python3 scripts/test-affected-gates.py` y `python3 scripts/mutate-affected-gates.py`
+  (`--con-gradle` si tocás los inputs de Gradle). Su diff contra el banco es la revisión: no se ajusta una
+  expectativa a lo que da.
 
 ## Tiempo real y esperas
 

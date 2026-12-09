@@ -149,6 +149,111 @@ nuevo_repo
 OUT="$(bash "$SUT" no-existe-esta-ref 2>&1)"; RC=$?
 if [ "$RC" -eq 2 ]; then ok "base inexistente: rc 2 (indeterminado), nunca 1"; else ko "base inexistente (rc=$RC, esperaba 2)" "$OUT"; fi
 
+# ----------------------------------------------------------------------------
+# AC-074.15: touches-native.sh es una VISTA de scripts/affected-gates.py (columna
+# «nativa» de su tabla), no una lista propia. Estos ocho casos son los que la
+# lista vieja no daba, o daba por casualidad: cada uno es una ruta cuyo veredicto
+# lo fija la tabla del filtro. «Nativa» NO es «afecta a las celdas de Linux»:
+# .github/**, NOTICE, gradle, las rutas sin regla y los lints afectan a Linux en
+# el CI pero no pagan sanitizers locales.
+# ----------------------------------------------------------------------------
+
+# AC-074.15: un workflow no es nativo (afecta a todas las celdas en el CI, no paga sanitizers).
+nuevo_repo
+mkdir -p .github/workflows && echo x >.github/workflows/x.yml && git add -A && git commit -qm wf
+caso_no_toca "AC-074.15 .github/workflows/x.yml: no es nativo (rc 1)"
+
+# AC-074.15: gradle/** y *.kts tampoco.
+nuevo_repo
+mkdir -p gradle && echo x >gradle/libs.versions.toml && echo x >audio/build.gradle.kts && git add -A && git commit -qm gradle
+clasificar
+if [ "$RC" -eq 1 ] && grep -q 'no toca código nativo' <<<"$OUT" \
+    && grep -qF 'gradle/libs.versions.toml' <<<"$OUT" && grep -qF 'audio/build.gradle.kts' <<<"$OUT"; then
+    ok "AC-074.15 gradle/libs.versions.toml y un *.kts: no son nativos (rc 1), y los lista"
+else
+    ko "AC-074.15 gradle/libs.versions.toml y *.kts (rc=$RC, esperaba 1)" "$OUT"
+fi
+
+# AC-074.15: NOTICE viaja en el AAR pero no es nativo.
+nuevo_repo
+echo x >NOTICE && git add -A && git commit -qm notice
+caso_no_toca "AC-074.15 NOTICE: no es nativo (rc 1)"
+
+# AC-074.15: la prosa bajo audio/src/main/cpp no es nativa (la lista vieja decia «todo lo de cpp/»).
+nuevo_repo
+echo x >audio/src/main/cpp/CLAUDE.md && git add -A && git commit -qm prosa
+caso_no_toca "AC-074.15 audio/src/main/cpp/CLAUDE.md: prosa, no nativa (rc 1)"
+
+# AC-074.15: el contrato del afinador SI es nativo (lo leen los tests de analysis).
+nuevo_repo
+mkdir -p docs/tuner && echo x >docs/tuner/accuracy_contract.md && git add -A && git commit -qm contrato
+caso_toca "AC-074.15 docs/tuner/accuracy_contract.md: nativo (rc 0)" "docs/tuner/accuracy_contract.md"
+
+# AC-074.15: la atestacion sólo mueve `lints`: no es nativa.
+nuevo_repo
+mkdir -p .github && echo '{}' >.github/local-gate.json && git add -A && git commit -qm atesta
+caso_no_toca "AC-074.15 .github/local-gate.json: no es nativo (rc 1)"
+
+# AC-074.15: un lint de la lista cerrada afecta sólo a `lints`: no es nativo.
+nuevo_repo
+echo x >scripts/check-dep-pins.py && git add -A && git commit -qm lint
+caso_no_toca "AC-074.15 scripts/check-dep-pins.py (lista cerrada de lints): no es nativo (rc 1)"
+
+# AC-074.15: si el filtro no se puede ejecutar, el veredicto es «indeterminado» (rc 2) y
+# NUNCA «no toca» (rc 1): quien llama corre los sanitizers. Dos formas de no poder:
+# el filtro roto, y un PATH sin python3. Un script de Python con un error de sintaxis
+# sale con rc 1 por si solo: es justo la confusion que este caso vigila. Para poder
+# romper el filtro sin tocar el real, el caso corre una COPIA de touches-native.sh con
+# su affected-gates.py al lado (el script los resuelve por su propio directorio).
+nuevo_repo
+echo cambio >audio/src/main/cpp/dsp/a.cpp && git commit -qam "cpp (el filtro sano diria 0)"
+COPIA="$WORK/copia/scripts"
+rm -rf "$WORK/copia" && mkdir -p "$COPIA"
+cp "$REPO_ROOT/scripts/touches-native.sh" "$COPIA/touches-native.sh"
+FALLAS=""
+# a) sintaxis rota (python sale 1)
+printf 'esto no es python (((\n' >"$COPIA/affected-gates.py"
+OUT="$(bash "$COPIA/touches-native.sh" master 2>&1)"; RC=$?
+[ "$RC" -eq 2 ] || FALLAS="$FALLAS filtro-con-sintaxis-rota(rc=$RC)"
+# b) sale 1 sin decir nada: tampoco es un «no toca»
+printf 'import sys\nsys.exit(1)\n' >"$COPIA/affected-gates.py"
+OUT_B="$(bash "$COPIA/touches-native.sh" master 2>&1)"; RC_B=$?
+[ "$RC_B" -eq 2 ] || FALLAS="$FALLAS filtro-que-sale-1-mudo(rc=$RC_B)"
+# c) el filtro ausente
+rm -f "$COPIA/affected-gates.py"
+OUT_C="$(bash "$COPIA/touches-native.sh" master 2>&1)"; RC_C=$?
+[ "$RC_C" -eq 2 ] || FALLAS="$FALLAS filtro-ausente(rc=$RC_C)"
+if [ -z "$FALLAS" ]; then
+    ok "AC-074.15 filtro roto, mudo o ausente: rc 2 (indeterminado), nunca 1"
+else
+    ko "AC-074.15 filtro roto:$FALLAS (esperaba rc 2)" "$OUT
+$OUT_B
+$OUT_C"
+fi
+
+# AC-074.15 (sin python3): un PATH con todo lo que hay salvo python*. El repo es el mismo.
+rm -rf "$WORK/copia" && mkdir -p "$COPIA"
+cp "$REPO_ROOT/scripts/touches-native.sh" "$COPIA/touches-native.sh"
+[ -f "$REPO_ROOT/scripts/affected-gates.py" ] && cp "$REPO_ROOT/scripts/affected-gates.py" "$COPIA/affected-gates.py"
+SINPY="$WORK/sinpy"
+rm -rf "$SINPY" && mkdir -p "$SINPY"
+IFS=: read -ra DIRS_PATH <<<"$PATH"
+for dir in "${DIRS_PATH[@]}"; do
+    [ -d "$dir" ] || continue
+    for f in "$dir"/*; do
+        b="${f##*/}"
+        case "$b" in python*|Python*|pypy*) continue ;; esac
+        { [ -f "$f" ] && [ -x "$f" ] && [ ! -e "$SINPY/$b" ]; } && ln -s "$f" "$SINPY/$b"
+    done
+done
+BASH_ABS="$(command -v bash)"
+if PATH="$SINPY" command -v python3 >/dev/null 2>&1; then
+    ko "AC-074.15 sin python3 en el PATH (no se pudo armar un PATH sin python3: el caso no prueba nada)"
+else
+    OUT="$(PATH="$SINPY" "$BASH_ABS" "$COPIA/touches-native.sh" master 2>&1)"; RC=$?
+    if [ "$RC" -eq 2 ]; then ok "AC-074.15 sin python3 en el PATH: rc 2 (indeterminado), nunca 1"; else ko "AC-074.15 sin python3 en el PATH (rc=$RC, esperaba 2)" "$OUT"; fi
+fi
+
 cd "$REPO_ROOT" || exit 1
 printf '\n%d ok, %d fallos\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

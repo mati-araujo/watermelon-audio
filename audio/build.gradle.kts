@@ -166,6 +166,8 @@ val buildHostJniLib by tasks.registering(Exec::class) {
     inputs.files(
         fileTree(file("src/main/cpp")) {
             exclude("ios/build/**", "**/.deps/**", "**/build/**", "**/build-san/**")
+            // D19: la prosa no se compila; tests/ SÍ (hostjni y core/tests/support), queda.
+            exclude("**/*.md")
         }
     )
     // Y el script que la task EJECUTA. Sin esta línea, cambiarle las banderas sin
