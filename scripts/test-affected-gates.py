@@ -1679,6 +1679,26 @@ class TestAuditoria(unittest.TestCase):
                 self.assertFalse(os.path.exists(marca), "el comando no corre")
                 self.assertFalse(os.path.exists(os.path.join(self.a.d, salida)))
 
+    def test_una_salida_que_por_symlink_cae_dentro_de_la_raiz_es_de_uso(self):
+        # AC-074.2. Atrapa: resolver los symlinks sólo del directorio padre y sólo después de normalizar
+        # los `..` de forma léxica: `--salida` por un symlink (el archivo mismo, el padre, o un padre
+        # seguido de `..`) escribe dentro de la raíz y cambia la huella. Rc 2, sin correr el comando.
+        self.a.r.escribir("sub/x.txt")
+        os.symlink(os.path.join(self.a.d, "sub"), os.path.join(self.a.bin, "padre"))
+        os.symlink(os.path.join(self.a.d, "traza.txt"), os.path.join(self.a.bin, "archivo.txt"))
+        casos = (("el archivo es un symlink", os.path.join(self.a.bin, "archivo.txt")),
+                 ("el padre es un symlink", os.path.join(self.a.bin, "padre", "traza.txt")),
+                 ("un padre symlink y `..`", os.path.join(self.a.bin, "padre", "..", "traza.txt")))
+        for i, (nombre, salida) in enumerate(casos):
+            with self.subTest(caso=nombre):
+                marca = os.path.join(self.a.bin, "corrio%d" % i)
+                rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "touch", marca],
+                                          self.a.d)
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn("no está ignorada", err)
+                self.assertFalse(os.path.exists(marca), "el comando no corre")
+                self.assertFalse(os.path.exists(os.path.join(self.a.d, "traza.txt")))
+
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
     def test_una_salida_ignorada_dentro_de_la_raiz_se_acepta(self):
         # AC-074.2. Atrapa: rechazar toda --salida bajo la raíz (la ignorada no cambia la huella).

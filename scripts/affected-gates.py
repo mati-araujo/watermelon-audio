@@ -929,7 +929,7 @@ def _a_stderr(texto):
 
 def _salida_invalida(raiz, salida):
     """Una --salida dentro de la raíz y no ignorada cambia la huella del árbol que la traza sella."""
-    ruta = os.path.join(os.path.realpath(os.path.dirname(os.path.abspath(salida))), os.path.basename(salida))
+    ruta = os.path.realpath(salida)  # todo el camino, el archivo incluido: un symlink o un `..` tras un symlink escribe donde apunta
     if os.path.commonpath([raiz, ruta]) != raiz:
         return None
     p = subprocess.run(["git", "check-ignore", "-q", "--", os.path.relpath(ruta, raiz)], cwd=raiz, capture_output=True)
