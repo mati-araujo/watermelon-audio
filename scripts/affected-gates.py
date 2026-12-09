@@ -403,9 +403,9 @@ AUDITORIA = {
         "traza": False,
     },
     "cpp-tests-macos": {
-        # medido: 1 carpeta de 569 rutas; deps 534, inputs 319, traza 635 (2686 leídas, 737 sólo de git)
+        # medido: 1 carpeta de 569 rutas; deps 534, inputs 319, traza 295 en caliente, 630 en frío; el mínimo caza un sandbox que no hereda, ≈ 0
         "carpetas": (("suite de host", "audio/src/main/cpp/tests/build", 1, 300),),
-        "minimos": {"ninja-deps": 300, "ninja-inputs": 190, "traza": 300},
+        "minimos": {"ninja-deps": 300, "ninja-inputs": 190, "traza": 200},
         # medido: ctest corrió 2481 tests (2026-12-08); un comando que filtra o compila sin correr queda debajo
         "tests": 2000,
         "gradle": None,
