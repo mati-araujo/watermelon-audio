@@ -355,8 +355,17 @@ def calcular_rango(base, head, cwd="."):
     return clasificar(rutas, cambio, "rango", mb[:12])
 
 
+def _ocultos_al_indice(top):
+    """Rutas marcadas `skip-worktree` (`S`) o `assume-unchanged` (minúscula) en `git ls-files -v`."""
+    return [e[2:] for e in _nul(_git(top, "ls-files", "-v", "-z")) if e[:1] == "S" or e[:1].islower()]
+
+
 def calcular_arbol(base, cwd="."):
     top = _toplevel(cwd)
+    ocultos = _ocultos_al_indice(top)
+    if ocultos:
+        raise Indeterminado("%d archivos con skip-worktree o assume-unchanged (git diff no ve sus cambios), "
+                            "p. ej. %s" % (len(ocultos), esc(ocultos[0])))
     base_sha, head_sha = _commit(top, base), _commit(top, "HEAD")
     mb = _merge_base(top, base_sha, head_sha)
     # La unión del árbol, el índice y los untracked: superconjunto de lo que compila el gate (el árbol).

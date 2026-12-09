@@ -844,6 +844,21 @@ class TestCliArbol(unittest.TestCase):
         self.assertEqual(rutas_de(d), {CPP})
         self.assertEqual(d["celdas"], TODAS)
 
+    def test_un_archivo_oculto_al_indice_es_indeterminado_con_su_ruta(self):
+        # AC-074.1. Atrapa: un `skip-worktree` o `assume-unchanged` hace que `git diff` no vea el cambio
+        # (un C++ editado oculto daría «no toca» y se saltearían los sanitizers): el árbol no se puede
+        # decidir, rc 3 (también con --nativa) y el motivo nombra la ruta. El modo rango no mira el índice.
+        for bandera in ("--skip-worktree", "--assume-unchanged"):
+            with self.subTest(bandera=bandera):
+                self.setUp()
+                self.r.git("update-index", bandera, CPP)
+                self.r.escribir(CPP, "cambio oculto\n")
+                d = json_de(self, 3, ["--arbol", "--base", "master"], self.r.d)
+                self.assertEqual((d["estado"], d["modo"], d["celdas"]), ("indeterminado", "arbol", TODAS))
+                self.assertIn(CPP, d["motivo"])
+                self.assertEqual(correr_cli(["--nativa", "--arbol", "--base", "master"], self.r.d)[0], 3)
+                self.assertEqual(json_de(self, 0, ["--base", "master"], self.r.d)["estado"], "decidido")
+
     def test_untracked_no_ignorado_cuenta(self):
         # Atrapa: el mutante «modo árbol sin untracked».
         self.r.escribir("audio/src/main/cpp/dsp/nuevo.h")
