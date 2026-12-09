@@ -90,6 +90,13 @@ def correr_cli(args, cwd, env_extra=None):
     return p.returncode, p.stdout, p.stderr
 
 
+def correr_cli_sin_stdout(args, cwd):
+    """Como `... >&-`: el fd 1 cerrado de verdad, que deja sys.stdout en None (DEVNULL no lo reproduce)."""
+    p = subprocess.run(["sh", "-c", 'exec "$@" >&-', "sh", sys.executable, SCRIPT, *args], cwd=cwd, env=_env(),
+                       capture_output=True, text=True, timeout=120)
+    return p.returncode, p.stderr
+
+
 class Repo:
     """Un repo git descartable. `d` es el toplevel real (resuelto: en macOS /var es un link)."""
 
@@ -482,6 +489,18 @@ class TestVersionCambiada(unittest.TestCase):
         self.assertTrue(m.version_cambiada("x=1\n", "x=1\nversion=1\nversion=1\n"))
         self.assertTrue(m.version_cambiada("version=2.0.0\nversion=1.0.0\n", "version=2.0.0\n"))
         self.assertEqual(m._version_de("version=1\nndk.version=3\nversion=2\n"), ("2", True))
+
+    def test_solo_cortan_linea_cr_lf_y_crlf(self):
+        # AC-074.1. Atrapa: `str.splitlines()`, que también corta en \x1c, \x1d, \x1e, \x85, \x0b, \x0c y \u2028:
+        # java.util.Properties no, así que `a=1\x1cversion=2` es UNA propiedad (a = "1\x1cversion=2") y no hay `version`.
+        m = modulo()
+        for corte in ("\x1c", "\x1d", "\x1e", "\x85", "\x0b", "\u2028", "\u2029"):
+            with self.subTest(corte=repr(corte)):
+                self.assertEqual(m._propiedades("a=1%sversion=2\n" % corte), [("a", "1%sversion=2" % corte)])
+                self.assertEqual(m._version_de("a=1%sversion=2\n" % corte), (None, False))
+        for corte in ("\n", "\r", "\r\n"):
+            with self.subTest(corte=repr(corte)):
+                self.assertEqual(m._propiedades("a=1%sversion=2\n" % corte), [("a", "1"), ("version", "2")])
 
 
 # AC-074.1
@@ -957,6 +976,31 @@ class TestCliArbol(unittest.TestCase):
                 self.assertEqual(correr_cli(["--arbol", "--base", "master", *extra], self.r.d)[0],
                                  0, "sin la codificación rota, rc 0")
 
+        # AC-074.1. Atrapa: `--nativa ... >&-`: sys.stdout es None, `.write` lanza AttributeError, el
+        # traceback sale con rc 1 y touches-native.sh lo lee como «no toca código nativo».
+        for args in (["--nativa", "--rutas", "audio/src/main/cpp/dsp/x.cpp"],
+                     ["--nativa", "--rutas", "docs/x.md"],
+                     ["--rutas", "docs/x.md"],
+                     ["--formato", "json", "--rutas", "docs/x.md"],
+                     ["--nativa", "--arbol", "--base", "master"]):
+            with self.subTest(args=args):
+                rc, err = correr_cli_sin_stdout(args, self.r.d)
+                self.assertEqual(rc, 3, err)
+                self.assertIn("no se pudo escribir", err)
+                self.assertNotIn("Traceback", err)
+
+    def test_una_excepcion_inesperada_es_3_nunca_0_ni_1(self):
+        # AC-074.1. Atrapa: un fallo propio fuera de los try (aquí, la vista humana de las rutas)
+        # que termina con el rc 1 del traceback no atrapado.
+        codigo = ("import importlib.util, sys\n"
+                  "s = importlib.util.spec_from_file_location('ag', %r)\nm = importlib.util.module_from_spec(s)\n"
+                  "s.loader.exec_module(m)\n"
+                  "def roto(r): raise RuntimeError('boom')\nm.humano = roto\n"
+                  "sys.exit(m.main(['--rutas', 'docs/x.md']))\n" % SCRIPT)
+        p = subprocess.run([sys.executable, "-c", codigo], cwd=self.r.d, env=_env(), capture_output=True, text=True)
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertIn("RuntimeError", p.stderr)
+
     def test_nativa_en_el_arbol(self):
         base = ["--nativa", "--arbol", "--base", "master"]
         self.assertEqual(correr_cli(base, self.r.d)[0], 1)
@@ -1219,7 +1263,7 @@ class Auditoria:
             f.write(texto)
 
     def traza(self, extra=(), rc=0, comando="bash scripts/run-cpp-tests.sh", raiz=None, nombre="traza.txt",
-              tests="2481", arbol=True):
+              tests="2481", arbol=True, de_test=320):
         """`arbol`: True = la huella del árbol de ahora; None = sin la línea; un texto = esa huella."""
         ruta = os.path.join(self.bin, nombre)
         if arbol is True:
@@ -1231,8 +1275,8 @@ class Auditoria:
             f.write("# comando: %s\n# rc: %s\n" % (comando, rc))
             if tests is not None:
                 f.write("# tests: %s\n" % tests)
-            for r in self.cpps[:320]:
-                f.write("%s/%s\tc++\n" % (self.d, r))
+            for i, r in enumerate(self.cpps[:320]):  # `de_test` lecturas de un ejecutable de test, el resto del intérprete
+                f.write("%s/%s\t%s\n" % (self.d, r, "c++" if i < de_test else "Python"))
             for r, procs in extra:
                 f.write("%s/%s\t%s\n" % (self.d, r, procs))
         return ruta
@@ -1486,6 +1530,28 @@ class TestAuditoria(unittest.TestCase):
             with self.subTest(arbol=arbol):
                 self.rojo("cpp-tests-macos", "traza inválida", "--traza", self.a.traza(arbol=arbol, nombre="h%d.txt" % i))
 
+    def test_la_traza_exige_lecturas_de_los_ejecutables_de_test(self):
+        # AC-074.2. Atrapa: una traza cuyas 200+ lecturas son del intérprete de python (check-windows-not-run.py
+        # lee casi todo el árbol) aceptada como prueba de lo que LEEN LOS TESTS; sin ejecutables de test que
+        # lean, cualquier sandbox que no hereda a los hijos da verde.
+        for nombre, kw in (("sólo python", dict(de_test=0)), ("sólo un test", dict(de_test=1)),
+                           ("29", dict(de_test=29))):
+            with self.subTest(nombre):
+                d = self.rojo("cpp-tests-macos", "por debajo del mínimo", "--traza",
+                              self.a.traza(nombre="t%s.txt" % kw["de_test"], **kw))
+                self.assertIn("traza-tests", {x["fuente"] for x in d["rojos"] if x["tipo"] == "por debajo del mínimo"})
+        t = self.a.traza(nombre="ok.txt", de_test=30)
+        self.assertEqual(self.aud("cpp-tests-macos", "--traza", t)["rojos"], [])
+        # cmake, ctest, bash, sh, git y python3.x tampoco son tests (40 lecturas de ellos no alcanzan)...
+        extra = [("%s/f%03d.cpp" % (CPP_DIR, i), "cmake,ctest,bash,sh,git,python3.11") for i in range(40)]
+        d = self.rojo("cpp-tests-macos", "por debajo del mínimo", "--traza",
+                      self.a.traza(nombre="mix.txt", de_test=0, extra=extra))
+        self.assertIn("traza-tests", {x["fuente"] for x in d["rojos"]})
+        # ...y un ejecutable de test que comparte la lectura con git sí cuenta
+        extra = [("%s/f%03d.cpp" % (CPP_DIR, i), "git,core_tests") for i in range(30)]
+        self.assertEqual(self.aud("cpp-tests-macos", "--traza",
+                                  self.a.traza(nombre="mix2.txt", de_test=0, extra=extra))["rojos"], [])
+
     def test_declarada_y_no_trazada_es_aviso_no_rojo(self):
         # Atrapa: tratar un test salteado (su lectura no aparece) como rojo, o callarlo del todo.
         d = self.aud("cpp-tests-macos", "--traza", self.a.traza())
@@ -1553,6 +1619,82 @@ class TestAuditoria(unittest.TestCase):
                 self.assertEqual(rc, RC_TRAZA_SIN_LECTURAS, out + err)
                 self.assertIn(linea, out, "la salida del comando se ve, no se la come la traza")
                 self.assertEqual(modulo().leer_traza(salida)[0]["tests"], esperados)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_trazar_con_el_arbol_cambiado_durante_la_corrida_no_escribe_la_traza(self):
+        # AC-074.2. Atrapa: una traza escrita de un árbol que el comando mismo modificó (un test que
+        # escribe un trackeado): no sería de ningún árbol y `--auditar` la aceptaría con la huella de uno de los dos.
+        archivo = os.path.join(self.a.d, CPP_DIR, "f007.cpp")
+        salida = os.path.join(self.a.bin, "cambio.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "sh", "-c",
+                                   'cat "$0" >/dev/null; echo x >> "$0"', archivo], self.a.d)
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn("el árbol cambió durante la corrida", err)
+        self.assertFalse(os.path.exists(salida), "no se escribe la traza")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_lo_que_escribe_trazar_lo_acepta_auditar(self):
+        # AC-074.2. Atrapa: un `--trazar` que escribe una cabecera (huella, comando, rc, tests, raíz) que
+        # `--auditar` rechaza como inválida, o con una huella que no es la del árbol. La suite real es un
+        # script falso con el mismo nombre (el formato exige el comando exacto); la huella la fija el árbol
+        # ya con ese script commiteado, y no cambia entre `--trazar` y `--auditar`.
+        self.a.r.escribir("scripts/run-cpp-tests.sh", "#!/bin/bash\ncat \"%s\" >/dev/null\n"
+                          "echo '100%% tests passed, 0 tests failed out of 2481'\n" % os.path.join(self.a.d, self.a.cpps[0]))
+        self.a.r.commit("suite falsa")
+        salida = os.path.join(self.a.bin, "e2e.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "bash",
+                                   "scripts/run-cpp-tests.sh"], self.a.d)
+        self.assertEqual(rc, 0, out + err)
+        cab, _ = modulo().leer_traza(salida)
+        self.assertEqual(cab["arbol"], modulo().huella_arbol(self.a.d))
+        d = self.a.auditar("cpp-tests-macos", "--traza", salida, rc=1, test=self)
+        self.assertNotIn("traza inválida", self.a.tipos(d), d["rojos"])
+        self.assertEqual(d["celdas"][0]["tests"], 2481)
+
+    def test_una_salida_dentro_de_la_raiz_y_no_ignorada_es_de_uso(self):
+        # AC-074.2. Atrapa: `--salida` bajo la raíz sin ignorar: escribir la traza cambia el árbol (untracked)
+        # y la huella que la traza sella ya no es la de después. Rc 2, sin correr el comando.
+        for salida in ("traza.txt", "sub/traza.txt"):
+            with self.subTest(salida=salida):
+                marca = os.path.join(self.a.bin, "corrio-" + salida.replace("/", "_"))
+                rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", os.path.join(self.a.d, salida),
+                                           "--", "touch", marca], self.a.d)
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn("no está ignorada", err)
+                self.assertFalse(os.path.exists(marca), "el comando no corre")
+                self.assertFalse(os.path.exists(os.path.join(self.a.d, salida)))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_una_salida_ignorada_dentro_de_la_raiz_se_acepta(self):
+        # AC-074.2. Atrapa: rechazar toda --salida bajo la raíz (la ignorada no cambia la huella).
+        self.a.r.escribir(".gitignore", "traza-ignorada.txt\n")
+        self.a.r.commit("ignorar")
+        salida = os.path.join(self.a.d, "traza-ignorada.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "/bin/cat",
+                                   os.path.join(self.a.d, self.a.cpps[0])], self.a.d)
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(os.path.exists(salida))
+
+    def test_la_huella_ve_un_trackeado_que_matchea_gitignore(self):
+        # AC-074.2. Atrapa: la huella con un índice VACÍO: un trackeado que matchea .gitignore (`add -f`)
+        # no entra en `add -A` y cambiarlo no cambia la huella (una traza vieja pasaría por de este árbol).
+        r = Repo(self)
+        r.escribir(".gitignore", "*.dat\n")
+        r.escribir("a.txt")
+        r.escribir("forzado.dat", "uno\n")
+        r.git("add", "-A")
+        r.git("add", "-f", "forzado.dat")
+        r.git("commit", "-q", "-m", "c")
+        m = modulo()
+        h0 = m.huella_arbol(r.d)
+        self.assertEqual(h0, r.git("rev-parse", "HEAD^{tree}"), "el árbol limpio es el de HEAD")
+        r.escribir("forzado.dat", "dos\n")
+        self.assertNotEqual(m.huella_arbol(r.d), h0, "el trackeado ignorado cambió")
+        os.unlink(os.path.join(r.d, "forzado.dat"))
+        self.assertNotEqual(m.huella_arbol(r.d), h0, "y borrado también")
+        r.escribir("forzado.dat", "uno\n")
+        r.escribir("ignorado.dat", "x\n")
+        self.assertEqual(m.huella_arbol(r.d), h0, "lo ignorado y no trackeado no cuenta")
 
 
 if __name__ == "__main__":
