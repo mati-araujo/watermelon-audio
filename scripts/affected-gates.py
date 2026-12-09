@@ -202,7 +202,7 @@ def _propiedades(texto):
     """Como java.util.Properties: [(clave, valor)] en orden. Comentarios `#`/`!`, continuación con
     barra final impar, clave hasta el primer `=`, `:` o blanco sin escapar, un separador opcional."""
     blancos, logicas, i = " \t\f", [], 0
-    lineas = texto.splitlines()
+    lineas = re.split(r"\r\n|\r|\n", texto)  # splitlines() corta también en \x1c, \x85, \u2028...: Properties no
     while i < len(lineas):
         linea = lineas[i].lstrip(blancos)
         i += 1
@@ -330,11 +330,15 @@ def _leer_arbol(top, ruta="gradle.properties"):
 
 def huella_arbol(raiz):
     """El tree-id de todo lo que el árbol de trabajo tiene (contenido y modo de lo trackeado y de los
-    untracked no ignorados), con un índice temporal VACÍO: `add -A` lee el disco, no un índice previo
-    (que podría traer skip-worktree o contenido viejo), y el índice real no se toca."""
+    untracked no ignorados), con un índice temporal que parte de HEAD (como `tree_stamp` de
+    run-cpp-tests.sh): `add -A` lee el disco, no el índice real (que podría traer skip-worktree o
+    contenido viejo), y un trackeado que matchea .gitignore (`add -f`) no queda fuera."""
     tmp = tempfile.mkdtemp(prefix="wma-huella-")
     try:
         env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"))
+        if subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=raiz, env=env,
+                          capture_output=True).returncode == 0:
+            _git(raiz, "read-tree", "HEAD", env=env)
         _git(raiz, "add", "-A", env=env)
         return _git(raiz, "write-tree", env=env).strip()
     finally:
@@ -376,6 +380,7 @@ def calcular_arbol(base, cwd="."):
 # pudo mirar es rojo, nunca verde.
 # ---------------------------------------------------------------------------
 RC_ROJO = 1
+RC_USO = 2
 CELDAS_AUDITADAS = ("build", "ios", "cpp-tests-macos", "windows-cross")
 TRAZA_VERSION = "# wma-traza 1"
 ENTRADA_DE_LA_SUITE = ("bash", "scripts/run-cpp-tests.sh")
@@ -404,8 +409,10 @@ AUDITORIA = {
     },
     "cpp-tests-macos": {
         # medido: 1 carpeta de 569 rutas; deps 534, inputs 319, traza 295 en caliente, 630 en frío; el mínimo caza un sandbox que no hereda, ≈ 0
+        # traza-tests (lecturas de procesos que no son python, cmake, ctest, bash/sh ni git: los ejecutables de test):
+        # medido 64 de 332 en caliente (traza4; las otras 267 son de python: check-windows-not-run.py)
         "carpetas": (("suite de host", "audio/src/main/cpp/tests/build", 1, 300),),
-        "minimos": {"ninja-deps": 300, "ninja-inputs": 190, "traza": 200},
+        "minimos": {"ninja-deps": 300, "ninja-inputs": 190, "traza": 200, "traza-tests": 30},
         # medido: ctest corrió 2481 tests (2026-12-08); un comando que filtra o compila sin correr queda debajo
         "tests": 2000,
         "gradle": None,
@@ -430,6 +437,14 @@ NO_CUBRE = {
                         "lecturas fuera de la raíz del repo (p. ej. el .sf3 de NoisyPad)"),
     "windows-cross": ("lecturas en corrida: la celda sólo compila, no ejecuta", _IFDEF),
 }
+
+# Procesos de la traza que no son un ejecutable de test: el intérprete de python, cmake, ctest, bash/sh, git.
+PROCESOS_QUE_NO_SON_DE_TEST = ("python", "cmake", "ctest", "bash", "sh", "git")
+
+
+def _es_de_test(proceso):
+    return proceso.lower().rstrip("0123456789.") not in PROCESOS_QUE_NO_SON_DE_TEST
+
 
 # Lecturas de la traza que no son del test sino de quien sella el árbol.
 EXCLUIDAS_DE_LA_TRAZA = (
@@ -577,7 +592,7 @@ def auditar_traza(celda, raiz, rastreados, carpetas, conocidas, archivo):
     try:
         cab, lecturas = leer_traza(archivo)
     except ValueError as e:
-        return set(), [_rojo("inventario vacío", str(e), fuente="traza")], [], 0, None
+        return set(), [_rojo("inventario vacío", str(e), fuente="traza")], [], 0, None, set()
     rojos, avisos = [], []
     if cab.get("rc") != "0":
         rojos.append(_rojo("traza inválida", "la corrida trazada terminó con rc %s" % cab.get("rc"), fuente="traza"))
@@ -621,7 +636,7 @@ def auditar_traza(celda, raiz, rastreados, carpetas, conocidas, archivo):
     for r, quien in declaradas:
         if not any(r.fullmatch(x) for x in leidas):
             avisos.append("declarada y no trazada (¿un test salteado?): %s (%s)" % (r.pattern, quien))
-    return set(leidas), rojos, avisos, excluidas, tests
+    return set(leidas), rojos, avisos, excluidas, tests, {r for r, procs in leidas.items() if any(_es_de_test(p) for p in procs)}
 
 
 def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False, sin_traza=False):
@@ -634,11 +649,12 @@ def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False, sin_tra
     if spec["traza"]:
         if traza:
             conocidas = set().union(*(r for f in ("ninja-deps", "ninja-inputs") for r in inv.get(f, {}).values()))
-            leidas, r, a, excluidas, tests = auditar_traza(celda, raiz, rastreados, carpetas, conocidas, traza)
+            leidas, r, a, excluidas, tests, de_test = auditar_traza(celda, raiz, rastreados, carpetas, conocidas, traza)
             rojos += r
             tests_corridos = tests
             avisos += a
             inv["traza"] = {"lecturas de la suite": leidas}
+            inv["traza-tests"] = {"lecturas de los ejecutables de test": de_test}
         elif sin_traza:
             no_cubre.append("lo que los tests leen al correr (--sin-traza)")
         else:
@@ -655,7 +671,7 @@ def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False, sin_tra
                                        ruta=ruta, fuente=fuente, carpeta=carpeta))
     herramientas = {}
     for fuente, minimo in spec["minimos"].items():
-        if (fuente == "traza" and not traza) or (fuente == "gradle" and sin_gradle):
+        if (fuente in ("traza", "traza-tests") and not traza) or (fuente == "gradle" and sin_gradle):
             continue
         n = len(set().union(*inv.get(fuente, {}).values()))
         herramientas[fuente] = {"rutas": n, "minimo": minimo}
@@ -876,18 +892,42 @@ def _validar(p, a, comando):
 
 
 def _emitir(texto):
-    """Escribe la salida; False si no se pudo (stdout cerrado, codificación sin la ruta...)."""
+    """Escribe la salida; False si no se pudo (stdout cerrado: `>&-` deja sys.stdout en None;
+    codificación sin la ruta...)."""
     try:
+        if sys.stdout is None:
+            raise OSError("stdout cerrado")
         sys.stdout.write(texto)
         sys.stdout.flush()
-    except (OSError, ValueError) as e:  # UnicodeEncodeError es ValueError
-        print("affected-gates: no se pudo escribir la salida: %s" % e, file=sys.stderr)
+    except Exception as e:  # UnicodeEncodeError es ValueError; None.write es AttributeError
+        _a_stderr("affected-gates: no se pudo escribir la salida: %s" % e)
         try:  # sin esto, Python vuelve a volcar el buffer al salir y cambia el rc
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        except (OSError, ValueError):
+        except Exception:
             pass
         return False
     return True
+
+
+def _a_stderr(texto):
+    """A stderr si existe: con `2>&-` sería None, y avisar no puede cambiar el rc."""
+    try:
+        if sys.stderr is not None:
+            print(texto, file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _salida_invalida(raiz, salida):
+    """Una --salida dentro de la raíz y no ignorada cambia la huella del árbol que la traza sella."""
+    ruta = os.path.join(os.path.realpath(os.path.dirname(os.path.abspath(salida))), os.path.basename(salida))
+    if os.path.commonpath([raiz, ruta]) != raiz:
+        return None
+    p = subprocess.run(["git", "check-ignore", "-q", "--", os.path.relpath(ruta, raiz)], cwd=raiz, capture_output=True)
+    if p.returncode == 0:
+        return None
+    return ("--salida %s está dentro de la raíz del repo y no está ignorada: invalidaría su propia huella "
+            "(escribila fuera del repo o en una ruta ignorada)" % esc(salida))
 
 
 def _main_auditoria(a, comando):
@@ -897,6 +937,10 @@ def _main_auditoria(a, comando):
         print("affected-gates: no se pudo fijar la raíz: %s" % e, file=sys.stderr)
         return RC_ROJO
     if a.trazar:
+        motivo = _salida_invalida(raiz, a.salida)
+        if motivo:
+            _a_stderr("affected-gates: %s" % motivo)
+            return RC_USO
         try:
             return trazar(raiz, comando, a.salida)
         except (Indeterminado, OSError, ValueError) as e:
@@ -912,6 +956,19 @@ def _main_auditoria(a, comando):
 
 
 def main(argv=None):
+    """Ningún camino de salida por excepción termina en 0 o 1 (touches-native.sh lee el 1 como «no toca»)."""
+    try:
+        return _main(argv)
+    except Exception:
+        try:
+            if sys.stderr is not None:
+                traceback.print_exc()
+        except Exception:
+            pass
+        return RC_INDETERMINADO
+
+
+def _main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     comando = []
     if "--" in argv:
