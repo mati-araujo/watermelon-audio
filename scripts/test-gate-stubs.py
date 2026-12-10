@@ -628,7 +628,11 @@ class Clon:
           alterar-tras-commit después del `git commit`, otro commit cambia README.md
           lock-en-commit      antes de todo `git commit`, existe .git/index.lock
           commit-ajeno        antes de la primera lectura de HEAD con la atestación ya escrita (la del amend), otra
-                              terminal commitea: HEAD deja de ser el que probaron los gates"""
+                              terminal commitea: HEAD deja de ser el que probaron los gates
+          rama-ajena          lo mismo, pero otra terminal cambia de rama sobre el mismo commit
+          commit-ajeno-previo antes de la primera lectura de HEAD con el documento ya armado y todavía sin escribir (la
+                              ventana de `registrar`, también con --no-amend), otra terminal commitea
+          rama-ajena-previa   lo mismo, pero otra terminal cambia de rama"""
         real = shutil.which("git")
         _escribir(os.path.join(self.bin, "git"), """#!/bin/sh
 REAL=%s
@@ -636,6 +640,19 @@ E="$STUB_STATE"
 if [ "$1" = rev-parse ] && [ "$2" = HEAD ] && [ -f "$E/commit-ajeno" ] && [ ! -f "$E/commit-ajeno-hecho" ] \\
     && ! "$REAL" diff --quiet HEAD -- .github/local-gate.json; then
     : > "$E/commit-ajeno-hecho"; "$REAL" commit -q --allow-empty -m "commit ajeno"
+fi
+if [ "$1" = rev-parse ] && [ "$2" = HEAD ] && [ -f "$E/rama-ajena" ] && [ ! -f "$E/rama-ajena-hecho" ] \\
+    && ! "$REAL" diff --quiet HEAD -- .github/local-gate.json; then
+    : > "$E/rama-ajena-hecho"; "$REAL" checkout -q -b otra
+fi
+if [ "$1" = rev-parse ] && [ "$2" = HEAD ] && { [ -f "$E/commit-ajeno-previo" ] || [ -f "$E/rama-ajena-previa" ]; } \\
+    && [ ! -f "$E/previo-hecho" ] && "$REAL" diff --quiet HEAD -- .github/local-gate.json; then
+    for f in "$TMPDIR"/wma-gate-work.*/nuevo.json; do
+        if [ -s "$f" ]; then
+            : > "$E/previo-hecho"
+            if [ -f "$E/commit-ajeno-previo" ]; then "$REAL" commit -q --allow-empty -m "commit ajeno"; else "$REAL" checkout -q -b otra; fi
+        fi
+    done
 fi
 if [ "$1" = commit ] && [ -f "$E/ensuciar-indice" ]; then echo ajeno > ajeno.txt; "$REAL" add ajeno.txt; fi
 if [ "$1" = commit ] && [ -f "$E/lock-en-commit" ]; then : > .git/index.lock; fi
@@ -2275,6 +2292,47 @@ class TestCierreDeRevision(BaseAtestacion):
                 self.assertEqual("otra", c.sh("git symbolic-ref --short HEAD").stdout.strip())
                 self._no_toca_lo_ajeno(c, r, head, texto, "la rama de HEAD cambio MIENTRAS corrian los gates",
                                        c.sh("git show --name-only --format= %s" % head).stdout.split())
+
+    def test_un_commit_o_un_cambio_de_rama_mientras_registrar_trabaja_no_escribe_ni_con_no_amend_AC_074_4(self):
+        # AC-074.4 (D52). Bug: HEAD y la rama se leían antes de `registrar`, que tarda: lo que otra sesión hacía en esa
+        # ventana no era deriva y, con --no-amend (que no relee nada), la atestación se escribía igual. Y con deriva
+        # tampoco se imprimen las notas de `registrar` («campos viejos: escritos»): no se escribe nada.
+        for comportamiento, motivo in (("commit-ajeno-previo", "HEAD cambio MIENTRAS corrian los gates"),
+                                       ("rama-ajena-previa", "la rama de HEAD cambio MIENTRAS corrian los gates")):
+            for modo in (("--no-amend",), ("--afectados", "--no-amend"), ("--only", "build")):
+                with self.subTest(comportamiento=comportamiento, modo=modo):
+                    c = self.rama(HARNESS_NUEVO)
+                    if modo[0] == "--only":  # una completa verde antes: hay una entrada que un borrado indebido se llevaría
+                        self.assertEqual(0, c.correr().rc)
+                        c.plan("gradlew", "assembleDebug", "fail")
+                    c.git_falso(comportamiento)
+                    texto, head = c.texto_doc(), c.head()
+                    r = c.correr(*modo)
+                    self.assertTrue(os.path.exists(os.path.join(c.estado, "previo-hecho")), "el git falso no actuó en la ventana")
+                    if comportamiento == "commit-ajeno-previo":
+                        head, nombres = c.head(), []
+                        self.assertEqual("commit ajeno", c.sh("git log -1 --format=%s").stdout.strip())
+                    else:
+                        self.assertEqual("otra", c.sh("git symbolic-ref --short HEAD").stdout.strip())
+                        nombres = c.sh("git show --name-only --format= HEAD").stdout.split()
+                    self._no_toca_lo_ajeno(c, r, head, texto, motivo, nombres)
+                    self.assertNotIn("campos viejos:", r.salida, "imprimió las notas de `registrar` con deriva")
+                    self.assertNotIn("sin commitear", r.salida)
+
+    def test_un_cambio_de_rama_antes_del_amend_es_rojo_sin_enmendar_y_lo_dice_AC_074_4(self):
+        # AC-074.4 (D52). Bug: el amend sólo comparaba el sha de HEAD con el del re-chequeo: `git checkout -b otra` deja el
+        # mismo commit y el amend lo movía en una rama que no es la que probaron los gates.
+        c = self.clon()
+        c.git_falso("rama-ajena")
+        head = c.head()
+        r = c.correr()
+        self.assertNotEqual(0, r.rc, r.salida[-3000:])
+        self.assertTrue(os.path.exists(os.path.join(c.estado, "rama-ajena-hecho")), "el git falso no cambió de rama")
+        self.assertIn("la rama de HEAD cambio desde el re-chequeo", r.salida)
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertNotIn("commiteada en", r.salida)
+        self.assertNotIn("va a saltear", r.salida)
+        self.assertEqual(head, c.head(), "enmendó en la otra rama")
 
     def test_con_HEAD_suelto_la_corrida_atesta_y_enmienda_y_pasar_de_rama_a_suelto_es_deriva_AC_074_4(self):
         # AC-074.4 (D52). Bug: leer la rama con `git symbolic-ref` sin distinguir «suelto» de «no se pudo leer», o

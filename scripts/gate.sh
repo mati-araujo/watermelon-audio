@@ -1122,12 +1122,15 @@ armar_corrida() {
 # lo que otro tenga en el indice no viaja a un commit que ya probo otra cosa. Cualquier falla es rojo, y lo que
 # no se commiteo no se dice commiteado.
 enmendar() {
-    local antes ahora tocados motivo=""
+    local antes ahora tocados motivo="" rama
     antes="$(git rev-parse HEAD 2>/dev/null)"
+    rama="$(rama_de_head)"
     if [ -z "$antes" ] || [ -z "$HEAD_T" ]; then
         motivo="no se pudo leer HEAD antes de enmendar"
     elif [ "$antes" != "$HEAD_T" ]; then
         motivo="HEAD cambio desde el re-chequeo (era ${HEAD_T:0:12}, ahora ${antes:0:12}): otro commit entro en el medio y no se lo enmienda"
+    elif [ "$rama" != "$REF_T" ]; then
+        motivo="la rama de HEAD cambio desde el re-chequeo (era ${REF_T#refs/heads/}, ahora ${rama#refs/heads/}): no se enmienda una rama que no es la que se probo"
     elif ! git add -- "$ATTESTATION"; then
         motivo="git add $ATTESTATION fallo: la atestacion quedo escrita y sin commitear"
     elif ! git commit --amend --no-edit --quiet --only -- "$ATTESTATION"; then
@@ -1178,8 +1181,8 @@ deriva_de_head() {
 }
 
 AMENDADO=0       # 1: la atestacion esta commiteada en HEAD (el CI la ve)
-HEAD_T=""        # HEAD en el re-chequeo; si es el de arranque, el amend enmienda ese commit y no uno ajeno
-REF_T=""         # la rama de HEAD en el re-chequeo
+HEAD_T=""        # HEAD justo antes de escribir; si es el de arranque, el amend enmienda ese commit y no uno ajeno
+REF_T=""         # la rama de HEAD en ese mismo instante
 ATT_OK=0         # 1: el documento en disco es el que sale de esta corrida
 ATT_MOTIVO=""    # por que no se atesto
 DRIFT=""
@@ -1218,8 +1221,6 @@ atestar() {
     # no quedo atestado.
     local DIGEST DIRT HIDDEN
     DIGEST="$(python3 scripts/gate-digest.py)"
-    HEAD_T="$(git rev-parse HEAD 2>/dev/null)"
-    REF_T="$(rama_de_head)"
     DIRT="$(git status --porcelain --untracked-files=normal)"
     HIDDEN="$(hidden_changes)"
     [ -n "$HIDDEN" ] && DIRT="$DIRT${DIRT:+$'\n'}$HIDDEN"
@@ -1250,12 +1251,13 @@ atestar() {
     local reg_rc
     python3 scripts/gate-attestation.py registrar --corrida "$WORK_DIR/corrida.json" > "$WORK_DIR/nuevo.json" 2> "$WORK_DIR/registrar.err"
     reg_rc=$?
-    sed 's/^/  /' "$WORK_DIR/registrar.err"
     if [ "$reg_rc" -eq 1 ]; then
+        sed 's/^/  /' "$WORK_DIR/registrar.err"
         DRIFT="el digest de una celda cambio MIENTRAS corrian los gates"
         ATT_MOTIVO="$DRIFT"
         return 0
     elif [ "$reg_rc" -ne 0 ]; then
+        sed 's/^/  /' "$WORK_DIR/registrar.err"
         ATT_MOTIVO="registrar fallo (rc=$reg_rc): no se escribio nada"
         printf '  %s\n' "$ATT_MOTIVO" >&2
         RC=1
@@ -1263,9 +1265,15 @@ atestar() {
         return 0
     fi
 
-    # Despues de `registrar`, que dice primero la deriva de un digest; antes de escribir, que es lo que importa.
+    # Despues de `registrar`, que dice primero la deriva de un digest, y JUSTO antes de escribir (tambien con
+    # `--no-amend`): HEAD y la rama se leen aca y no al empezar a atestar, porque `registrar` tarda y es una ventana
+    # en la que otra sesion puede commitear o cambiar de rama. Si hay deriva no se imprimen sus notas: hablan de lo
+    # que se iba a escribir («escritos», «quitado») y no se escribe nada.
+    HEAD_T="$(git rev-parse HEAD 2>/dev/null)"
+    REF_T="$(rama_de_head)"
     DRIFT="$(deriva_de_head)"
     if [ -n "$DRIFT" ]; then informar_deriva; return 0; fi
+    sed 's/^/  /' "$WORK_DIR/registrar.err"
 
     if [ -f "$ATTESTATION" ] && cmp -s "$WORK_DIR/nuevo.json" "$ATTESTATION"; then
         ATT_OK=1
