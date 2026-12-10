@@ -443,6 +443,7 @@ NO_CUBRE = {
     "ios": ("lo que lee el simulador al correr los tests (CoreSimulator lanza el proceso: el sandbox no hereda)", _IFDEF),
     "cpp-tests-macos": ("los tests salteados (sus lecturas no se observan)",
                         "lecturas de procesos que el sandbox no hereda",
+                        "lecturas que `log stream` puede perder sin avisar (medido: 392 a 400 de 400 en procesos cortos)",
                         "la lectura que bash hace de su propio script y de los .sh que ejecuta (el kernel no la registra)",
                         "lecturas fuera de la raíz del repo (p. ej. el .sf3 de NoisyPad)"),
     "windows-cross": ("lecturas en corrida: la celda sólo compila, no ejecuta", _IFDEF),
@@ -811,6 +812,14 @@ def _matar(proc, espera=5.0):
             return
 
 
+def _es_centinela(lectura, pids, raiz):
+    """¿Esta lectura del stream es la de una centinela? Sólo si coinciden el pid de una lanzada, el proceso `head` y la
+    ruta `.git` de la raíz: un pid solo no alcanza, que el sistema los reutiliza."""
+    nombre, pid, ruta = lectura
+    punto_git = os.path.join(raiz, ".git")
+    return pid in pids and nombre == "head" and ruta in (punto_git, os.path.realpath(punto_git))
+
+
 def _esperar_centinela(raiz, ruta_perfil, archivo, stream, que):
     """Lee `.git` bajo el mismo perfil, una y otra vez, hasta ver alguna de esas lecturas en el stream:
     el stream tarda en estar listo y no avisa cuándo lo está. Devuelve los pids de las centinelas lanzadas."""
@@ -823,7 +832,7 @@ def _esperar_centinela(raiz, ruta_perfil, archivo, stream, que):
         pids.add(c.pid)
         c.wait()
         time.sleep(0.3)
-        if pids & {pid for _n, pid, _r in _lecturas_del_stream(archivo)[0]}:
+        if any(_es_centinela(l, pids, raiz) for l in _lecturas_del_stream(archivo)[0]):
             return pids
     raise Indeterminado("sin la centinela de %s en `log stream` tras %g s: no se sabe si el stream ve las lecturas"
                         % (que, CENTINELA_LIMITE))
@@ -888,7 +897,7 @@ def trazar(raiz, comando, salida):
     corridos = m[-1] if m else "?"
     lecturas = {}
     for nombre, pid, ruta in vistas:
-        if pid not in centinelas:
+        if not _es_centinela((nombre, pid, ruta), centinelas, raiz):
             lecturas.setdefault(ruta, set()).add(nombre)
     with open(salida, "w", encoding="utf-8") as f:
         f.write("%s\n# raiz: %s\n# arbol: %s\n# comando: %s\n# rc: %d\n# tests: %s\n"
