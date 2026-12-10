@@ -2264,6 +2264,8 @@ class TestCierreDeRevision(BaseAtestacion):
             for nombre, accion, nombres in casos:
                 with self.subTest(modo=modo, commit=nombre):
                     c = self.rama(HARNESS_NUEVO)
+                    if modo == "--only":  # parte de una completa verde: así hay una entrada que un borrado indebido se llevaría
+                        self.assertEqual(0, c.correr().rc)
                     texto = c.texto_doc()
                     if modo == "--only":  # rojo: es el único camino de --only que escribe (borra su entrada)
                         c.plan("gradlew", "compileKotlinDesktop", "sh:" + accion)
@@ -2282,6 +2284,8 @@ class TestCierreDeRevision(BaseAtestacion):
         for modo in ("completa", "--afectados", "--only"):
             with self.subTest(modo=modo):
                 c = self.rama(HARNESS_NUEVO)
+                if modo == "--only":  # parte de una completa verde: así hay una entrada que un borrado indebido se llevaría
+                    self.assertEqual(0, c.correr().rc)
                 texto, head = c.texto_doc(), c.head()
                 if modo == "--only":
                     c.plan("gradlew", "compileKotlinDesktop", "sh:git checkout -q -b otra")
