@@ -330,6 +330,20 @@ def _escribir(ruta, texto, modo=0o755):
     os.chmod(ruta, modo)
 
 
+def _leer(ruta):
+    with open(ruta) as f:
+        return f.read()
+
+
+def _json(ruta):
+    return json.loads(_leer(ruta))
+
+
+def _guardar(ruta, dato):
+    with open(ruta, "w") as f:
+        json.dump(dato, f)
+
+
 _BASE = []
 
 
@@ -369,6 +383,12 @@ def base():
     return clon
 
 
+def _como_desde_una_terminal():
+    # Quien nos lanzó en segundo plano dejó SIGINT ignorado y un shell no puede atrapar lo que hereda
+    # ignorado; con Ctrl-C en una terminal no pasa. El caso prueba lo de la terminal.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 class Resultado:
     def __init__(self, rc, salida):
         self.rc, self.salida = rc, salida
@@ -404,29 +424,29 @@ class Clon:
     # --- el plan y el estado
     def plan(self, clave, contiene, *acciones):
         ruta = os.path.join(self.estado, "plan.json")
-        reglas = json.load(open(ruta))
+        reglas = _json(ruta)
         reglas.append({"clave": clave, "contiene": contiene, "acciones": list(acciones)})
-        json.dump(reglas, open(ruta, "w"))
+        _guardar(ruta, reglas)
 
     def sims(self):
-        return json.load(open(os.path.join(self.estado, "estado.json")))["sims"]
+        return _json(os.path.join(self.estado, "estado.json"))["sims"]
 
     def creados(self):
-        return json.load(open(os.path.join(self.estado, "estado.json")))["creados"]
+        return _json(os.path.join(self.estado, "estado.json"))["creados"]
 
     def agregar_sim(self, nombre, estado):
         ruta = os.path.join(self.estado, "estado.json")
-        st = json.load(open(ruta))
+        st = _json(ruta)
         u = "%08X-0000-4000-8000-%012X" % (len(st["sims"]) + 1, len(st["sims"]) + 1)
         st["sims"].append({"udid": u, "name": nombre, "state": estado})
-        json.dump(st, open(ruta, "w"))
+        _guardar(ruta, st)
         return u
 
     def llamadas(self, clave=None):
         ruta = os.path.join(self.estado, "llamadas.jsonl")
         if not os.path.exists(ruta):
             return []
-        todas = [json.loads(l) for l in open(ruta) if l.strip()]
+        todas = [json.loads(l) for l in _leer(ruta).splitlines() if l.strip()]
         return [l for l in todas if clave is None or l["clave"] == clave]
 
     def simctl(self):
@@ -434,7 +454,7 @@ class Clon:
 
     def colgados(self):
         ruta = os.path.join(self.estado, "colgados.pids")
-        return [int(x) for x in open(ruta).read().split()] if os.path.exists(ruta) else []
+        return [int(x) for x in _leer(ruta).split()] if os.path.exists(ruta) else []
 
     def hay_colgados(self):
         return bool(self.colgados()) and bool(self.creados())
@@ -449,14 +469,14 @@ class Clon:
     def techos(self, simctl=None, paso=None, global_=None):
         """Commitea un gate.sh con los techos (constantes) bajados; verifica que se aplicó."""
         ruta = os.path.join(self.raiz, "scripts/gate.sh")
-        texto = open(ruta).read()
+        texto = _leer(ruta)
         for nombre, valor in (("SIMCTL_TIMEOUT", simctl), ("SIM_STEP_TIMEOUT", paso), ("GLOBAL_TIMEOUT", global_)):
             if valor is None:
                 continue
             texto, n = re.subn(r"(?m)^%s=\d+" % nombre, "%s=%d" % (nombre, valor), texto)
             if n != 1:
                 raise RuntimeError("no se encontró la constante %s en gate.sh" % nombre)
-        open(ruta, "w").write(texto)
+        _escribir(ruta, texto, 0o755)
         git("commit", "--quiet", "-am", "techos bajados", cwd=self.raiz)
 
     # --- correr
@@ -474,14 +494,15 @@ class Clon:
     def iniciar(self, *args, bash="bash", script="scripts/gate.sh", env=None):
         # A un archivo y no a un pipe: un hijo que sobreviva retendría el pipe y colgaría el test.
         self.salida_ruta = os.path.join(self.dir, "salida-%d.txt" % len(self.procesos))
-        p = subprocess.Popen([bash, script] + list(args), cwd=self.raiz, env=env or self.env(),
-                             stdout=open(self.salida_ruta, "w"), stderr=subprocess.STDOUT,
-                             start_new_session=True)
+        with open(self.salida_ruta, "w") as salida:
+            p = subprocess.Popen([bash, script] + list(args), cwd=self.raiz, env=env or self.env(),
+                                 stdout=salida, stderr=subprocess.STDOUT, start_new_session=True,
+                                 preexec_fn=_como_desde_una_terminal)
         self.procesos.append(p)
         return p
 
     def salida_de(self, p):
-        return open(self.salida_ruta).read()
+        return _leer(self.salida_ruta)
 
     def correr(self, *args, bash="bash", script="scripts/gate.sh", env=None, timeout=420):
         p = self.iniciar(*args, bash=bash, script=script, env=env)
@@ -563,7 +584,7 @@ class TestCorridaVerde(Base):
         self.assertIn("GATE VERDE", self.r.salida)
         self.assertNotIn("SIN atestacion", self.r.salida)
         self.assertNotEqual(self.head0, self.c.head(), "no commiteó la atestación")
-        doc = json.load(open(os.path.join(self.c.raiz, ".github/local-gate.json")))
+        doc = _json(os.path.join(self.c.raiz, ".github/local-gate.json"))
         self.assertEqual(sorted(CELDAS), sorted(doc["gates"]))
 
     def test_simulador_propio_en_verde_AC_074_12(self):
@@ -908,10 +929,10 @@ class TestEstaticos(unittest.TestCase):
     def test_gate_y_harness_no_apagan_ni_matan_simuladores_ajenos_AC_074_12(self):
         for rel in ("scripts/gate.sh", "scripts/build-harness.sh"):
             with self.subTest(archivo=rel):
-                self.assertEqual([], prohibidos(open(os.path.join(FUENTE, rel)).read()))
+                self.assertEqual([], prohibidos(_leer(os.path.join(FUENTE, rel))))
 
     def test_gradle_toma_el_device_de_una_propiedad_AC_074_12(self):
-        kts = open(os.path.join(FUENTE, "audio/build.gradle.kts")).read()
+        kts = _leer(os.path.join(FUENTE, "audio/build.gradle.kts"))
         self.assertIn('providers.gradleProperty("wma.simulatorUdid")', kts)
         self.assertRegex(kts, r"KotlinNativeSimulatorTest")
         self.assertRegex(kts, r"device\.set\(")
