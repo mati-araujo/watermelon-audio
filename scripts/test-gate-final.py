@@ -184,8 +184,8 @@ class TestSalidas(Entorno):
             "no json": ("{no", 0), "lista": ("[]", 0), "estado raro": (con(estado="quizá"), 0),
             "indeterminado": (con(estado="indeterminado"), 0), "sin celdas": (sin("celdas"), 0),
             "celdas null": (con(celdas=None), 0), "celdas texto": (con(celdas="lints"), 0),
-            "celda desconocida": (con(celdas=["lints", "mac"]), 0),
-            "celda repetida": (con(celdas=["lints", "build", "build"]), 0),
+            "celda desconocida": (con(celdas=["lints", "mac"], rutas=[]), 0),
+            "celda repetida": (con(celdas=["lints", "build", "build"], rutas=[]), 0),
             "sin lints": (con(celdas=["build"], rutas=[]), 0),
             "celda no texto": (con(celdas=["lints", 3]), 0),
             "celda mayúscula": (con(celdas=["lints", "Build"]), 0),
@@ -292,7 +292,7 @@ class TestSanear(unittest.TestCase):
     HOSTILES = ["a\nb", "a\rb", "a\tb", "\x1b[31mx", "a b", "a b", "a‮b", "a⁦b",
                 "a\x85b", "a\x9bb", "a\x00b", "a|b", "<script>x</script>", "a&amp;b", "[l](http://e.com)",
                 "![i](http://e.com/x.png)", "@usuario", "@org/equipo", "::error::x", "::set-output name=a::b",
-                "##[warning]x", "a  b   c", "`código`", "*negrita*", "~~x~~", "a\\b", "a\udcffb", "z" * 10000, "", "   "]
+                "##[warning]x", "#123 cierra", "a  b   c", "`código`", "*negrita*", "~~x~~", "a\\b", "a\udcffb", "z" * 10000, "", "   "]
 
     def test_una_sola_linea_y_sin_nada_activo_AC_074_8(self):
         # AC-074.8: una única función cubre todo texto ajeno; cada clase de inyección tiene su caso.
@@ -304,7 +304,7 @@ class TestSanear(unittest.TestCase):
                 self.assertEqual(s, " ".join(s.split()) if s.strip() else s)
                 self.assertLessEqual(len(s), 200)
                 for malo in ("\n", "\r", "|", "<", ">", "&", "@", "::", "##[", "[", "]", "(", ")", "`",
-                             "*", "~", "\\", "!", " ", " ", "‮", "⁦", "\x1b", "\x85", "\x9b", "\x00"):
+                             "*", "~", "\\", "!", "#", " ", " ", "‮", "⁦", "\x1b", "\x85", "\x9b", "\x00"):
                     self.assertNotIn(malo, s)
 
     def test_lo_inocente_se_lee_AC_074_8(self):
@@ -570,6 +570,13 @@ class TestNucleo(unittest.TestCase):
         self.assertEqual(celda(ev, "build")["estado"], "atestada")
         self.assertFalse(ev["bloquea"])
 
+    def test_atestado_viejo_solo_vale_si_es_true_AC_074_6(self):
+        # AC-074.6: el output llega como texto «true»; el núcleo sólo acepta el booleano verdadero.
+        salidas = {c: "true" for c in OCHO}
+        salidas.update(filtro="decidido", release="false", code="true")
+        ev = GF.evaluar("success", salidas, {c: "success" for c in OCHO}, {"build": "false"}, {}, "pull_request")
+        self.assertEqual(celda(ev, "build")["estado"], "corrida")
+
     def test_atestado_viejo_se_ignora_fuera_de_los_tres_jobs_AC_074_6(self):
         # AC-074.6: sólo build, ios y cpp-tests-macos traen el output; en otra celda no puede quitar una corrida.
         ev = caso(viejos=["cpp-tests", "windows-cross"])
@@ -674,6 +681,8 @@ class TestVeredictoCli(Entorno):
         if needs is not None:
             env["NEEDS_JSON"] = needs
         r = os.path.join(self.tmp, "resumen.md")
+        if os.path.exists(r):
+            os.remove(r)
         args = ["veredicto"] + (["--resumen", r] if resumen else []) + list(extra_args)
         rc, out, err = self.correr(args, env)
         return rc, out, err, (leer(r) if os.path.exists(r) else "")
@@ -688,8 +697,8 @@ class TestVeredictoCli(Entorno):
         self.assertIn("habría pasado", md)
         self.assertNotIn("habría bloqueado", md)
         self.assertEqual(out.strip(), md.strip())
-        self.assertRegex(md.lower(), r"informativo")
-        self.assertRegex(md.lower(), r"sombra")
+        self.assertRegex(md.splitlines()[0].lower(), r"informativo")
+        self.assertRegex(md.splitlines()[0].lower(), r"sombra")
         self.assertNotIn("pass", md.lower())
 
     def test_resumen_con_la_tabla_de_las_ocho_AC_074_7(self):
@@ -852,7 +861,7 @@ class TestVeredictoCli(Entorno):
 
     def test_resumen_se_agrega_AC_074_7(self):
         # AC-074.7: el archivo de resumen es compartido; se agrega, no se pisa.
-        r = self.escribir("resumen.md", "previo\n")
+        r = self.escribir("compartido.md", "previo\n")
         rc, out, _, md = self.veredicto(self.needs(), resumen=False, extra_args=["--resumen", r])
         t = leer(r)
         self.assertTrue(t.startswith("previo\n"))
@@ -876,7 +885,6 @@ class TestVeredictoCli(Entorno):
         # AC-074.6: sólo rc 1 es «no vigente»; un rc 3 que imprime lo mismo es «no se pudo leer».
         _, _, _, md = self.veredicto(self.needs(res={"ios": "skipped"}), att={"ios": [3, "no vigente: x"]})
         self.assertIn("no se pudo leer", [l for l in md.splitlines() if l.startswith("| ios ")][0])
-        os.remove(os.path.join(self.tmp, "resumen.md"))
         _, _, _, md = self.veredicto(self.needs(res={"ios": "skipped"}), att={"ios": [1, "no vigente: x"]})
         self.assertNotIn("no se pudo leer", [l for l in md.splitlines() if l.startswith("| ios ")][0])
 
@@ -900,8 +908,8 @@ class TestVeredictoCli(Entorno):
 
     def test_subcomando_desconocido_es_rc_2_AC_074_7(self):
         # AC-074.7: el uso mal formado no se confunde con un veredicto.
-        rc, _, _ = self.correr(["nada"])
-        self.assertEqual(rc, 2)
+        self.assertEqual(self.correr(["nada"])[0], 2)
+        self.assertEqual(self.correr([])[0], 2)
 
 
 class TestCeldas(unittest.TestCase):
