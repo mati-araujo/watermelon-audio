@@ -1612,5 +1612,75 @@ def setUpModule():
     base()
 
 
+# ---------------------------------------------------------------------------
+# Sin argumentos corre todo EN PARALELO: cada caso es un gate entero en stubs (decenas de segundos con la
+# máquina cargada) y no comparten nada, así que se reparten en procesos. Con argumentos (o GATE_STUBS_SERIE=1)
+# corre esos casos en este proceso, como siempre; el corredor de mutantes pasa nombres. Las clases con un
+# estado compartido de clase (setUpClass) van enteras al mismo proceso.
+# ---------------------------------------------------------------------------
+PESADOS = ("senal", "ctrl_c", "term_", "hup_", "timeout", "reintento", "coresimulator")
+
+
+def _ids():
+    ids = []
+
+    def recorrer(suite):
+        for x in suite:
+            if isinstance(x, unittest.TestSuite):
+                recorrer(x)
+            else:
+                ids.append(x.id())
+    recorrer(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))
+    return [i.split(".", 1)[1] for i in ids]
+
+
+def _repartir(ids, n):
+    """Los casos en n grupos de peso parecido (los más pesados primero, siempre al grupo más liviano)."""
+    entero = [c for c in sorted({i.split(".")[0] for i in ids}) if "setUpClass" in vars(globals()[c])]
+    unidades = {}
+    for i in ids:
+        clase = i.split(".")[0]
+        clave = clase if clase in entero else i
+        unidades.setdefault(clave, []).append(i)
+
+    def peso(clave):
+        if clave in entero:
+            return 4
+        return 3 if any(p in clave for p in PESADOS) else (0.2 if clave.startswith(("TestEstaticos", "TestBuildHarness")) else 1)
+    grupos = [[0, []] for _ in range(n)]
+    for clave in sorted(unidades, key=lambda k: -peso(k) * len(unidades[k])):
+        g = min(grupos, key=lambda x: x[0])
+        g[0] += peso(clave) * len(unidades[clave])
+        g[1].extend(unidades[clave])
+    return [g[1] for g in grupos if g[1]]
+
+
+def main(argv):
+    if argv or os.environ.get("GATE_STUBS_SERIE"):
+        unittest.main(verbosity=2, argv=[sys.argv[0]] + argv)
+        return 0
+    ids = _ids()
+    trabajadores = int(os.environ.get("GATE_STUBS_TRABAJADORES") or min(6, os.cpu_count() or 1))
+    grupos = _repartir(ids, max(1, trabajadores))
+    t0 = time.time()
+    tmp = tempfile.mkdtemp(prefix="wma-gate-stubs-run.")
+    try:
+        procesos = []
+        for k, grupo in enumerate(grupos):
+            salida = open(os.path.join(tmp, "grupo-%d.txt" % k), "w")
+            procesos.append((subprocess.Popen([sys.executable, os.path.abspath(__file__)] + grupo, stdout=salida,
+                                              stderr=subprocess.STDOUT, env=dict(os.environ, GATE_STUBS_SERIE="1")), salida))
+        rcs = []
+        for k, (p, salida) in enumerate(procesos):
+            rcs.append(p.wait())
+            salida.close()
+            texto = _leer(os.path.join(tmp, "grupo-%d.txt" % k))
+            sys.stdout.write(texto if rcs[-1] != 0 else "\n".join(l for l in texto.splitlines() if l.endswith(" ok")) + "\n")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("\nRan %d tests in %.3fs (%d procesos)\n\n%s" % (len(ids), time.time() - t0, len(grupos), "OK" if not any(rcs) else "FAILED"))
+    return 1 if any(rcs) else 0
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    sys.exit(main(sys.argv[1:]))
