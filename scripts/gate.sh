@@ -1000,7 +1000,7 @@ atestar() {
             if [ -n "$DIGEST_T0" ] && [ -n "$DIGEST" ] && [ "$DIGEST" != "$DIGEST_T0" ]; then
                 printf '    al arrancar : %s\n    ahora       : %s\n' "$DIGEST_T0" "$DIGEST"
             fi
-            [ -n "$DIRT" ] && git status --short
+            [ -n "$DIRT" ] && { git status --short; [ -n "$HIDDEN" ] && printf '%s\n' "$HIDDEN"; }
         fi
         return 0
     fi
