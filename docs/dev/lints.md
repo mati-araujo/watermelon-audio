@@ -190,6 +190,15 @@ dirs, los inputs que Gradle mismo resuelve y la traza de la suite bajo `sandbox-
 excluye. Falla cerrado (build dir o `.ninja_deps` ausente, inventario vacío o bajo el mínimo, traza de otro
 árbol) y el resumen dice qué **no** cubre.
 
+Las lecturas las junta un `log stream` abierto **antes** del comando, no un `log show` después: `log show`
+entrega los reportes del sandbox con minutos de retraso y perdía casi todos (0 a 5 de 29; con 400 procesos
+cortos, 89 a 225), mientras que el stream los ve a los 2 s. Una lectura centinela (`head` sobre `.git`, bajo el
+mismo perfil, repetida hasta verla) confirma que el stream ve antes de arrancar la suite, y otra después
+confirma que ya entregó todo lo del comando; las centinelas no cuentan como lecturas de la celda. Sin
+centinela dentro del límite, con el stream muerto antes que el comando o con su aviso de mensajes perdidos, no
+hay traza (rc 1, con el motivo). `log stream` muere siempre, también con TERM, INT o HUP; un KILL directo a
+`affected-gates.py` lo deja huérfano, y por eso `gate.sh` mata a los descendientes del paso.
+
 **Los tests.** `python3 scripts/test-affected-gates.py [Clase.test]` usa un banco de 32 PR reales
 (`affected-gates-banco.json`, sin red); `AFFECTED_GATES=<copia>` lo apunta a otro script. Tarda de 2 a 5 min con
 la máquina cargada. `mutate-affected-gates.py` corre cada mutante sobre una copia y exige rojo con el test que
