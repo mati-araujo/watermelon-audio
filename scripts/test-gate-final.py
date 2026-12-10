@@ -34,6 +34,11 @@ CON_VIEJO = ["build", "ios", "cpp-tests-macos"]
 BLOQUEAN = ("fallo", "cancelada", "falta", "no se sabe")
 
 
+def leer(ruta):
+    with open(ruta, encoding="utf-8") as f:
+        return f.read()
+
+
 def cargar():
     spec = importlib.util.spec_from_file_location("gate_final", SCRIPT)
     m = importlib.util.module_from_spec(spec)
@@ -109,7 +114,7 @@ class Entorno(unittest.TestCase):
     def llamadas(self):
         if not os.path.exists(self.log):
             return []
-        return open(self.log).read().splitlines()
+        return leer(self.log).splitlines()
 
 
 def filtro_json(celdas=("lints",), rutas=(), **extra):
@@ -208,7 +213,8 @@ class TestSalidas(Entorno):
         # AC-074.8: un motivo o una ruta hostil jamás llega a $GITHUB_OUTPUT.
         hostil = "::set-output name=x::1\n##[error]x\nbuild=false"
         texto = filtro_json(["lints"], [(hostil, ["lints"])], motivo=hostil)
-        for t, rc in ((texto, 0), (filtro_json(["lints"], motivo=hostil, estado=hostil), 0), (texto, 3)):
+        for t, rc in ((texto, 0), (filtro_json(["lints"], motivo=hostil, estado=hostil), 0), (texto, 3),
+                      (filtro_json(["lints"], motivo=hostil, estado="indeterminado"), 0)):
             _, out, err = self.salidas(t, rc)
             patron = re.compile(r"^(%s|filtro|release)=(true|false|decidido|indeterminado|invalido)$" % "|".join(OCHO))
             for linea in out.splitlines():
@@ -220,7 +226,7 @@ class TestSalidas(Entorno):
         # AC-074.1: el resumen deja ver por qué cada celda corre.
         r = os.path.join(self.tmp, "r.md")
         self.salidas(filtro_json(["lints", "build"], [("harness/app.kt", ["build"])]), resumen=r)
-        t = open(r).read()
+        t = leer(r)
         self.assertIn("harness/app.kt", t)
         self.assertIn("build", t)
 
@@ -229,7 +235,7 @@ class TestSalidas(Entorno):
         rutas = [("dir/f%03d.kt" % i, ["build"]) for i in range(130)]
         r = os.path.join(self.tmp, "r.md")
         self.salidas(filtro_json(["lints", "build"], rutas), resumen=r)
-        t = open(r).read()
+        t = leer(r)
         self.assertIn("f099.kt", t)
         self.assertNotIn("f100.kt", t)
         self.assertRegex(t, r"y 30 m[aá]s")
@@ -238,7 +244,7 @@ class TestSalidas(Entorno):
         # AC-074.1: el archivo de resumen es compartido por todos los pasos del job.
         r = self.escribir("r.md", "previo\n")
         self.salidas(filtro_json(["lints"]), resumen=r)
-        t = open(r).read()
+        t = leer(r)
         self.assertTrue(t.startswith("previo\n"))
         self.assertGreater(len(t), 8)
 
@@ -246,7 +252,7 @@ class TestSalidas(Entorno):
         # AC-074.1: si el filtro no decide, el resumen lo dice en vez de quedar mudo.
         r = os.path.join(self.tmp, "r.md")
         self.salidas("{no", resumen=r)
-        self.assertRegex(open(r).read().lower(), r"todas")
+        self.assertRegex(leer(r).lower(), r"todas")
 
     def test_rutas_hostiles_no_rompen_el_resumen_AC_074_8(self):
         # AC-074.8: las rutas son datos hostiles: sin cerrar la tabla, sin HTML, enlaces, menciones ni comandos.
@@ -256,7 +262,7 @@ class TestSalidas(Entorno):
         r = os.path.join(self.tmp, "r.md")
         rc, out, err = self.salidas(filtro_json(["lints"], rutas), resumen=r)
         self.assertEqual(rc, 0, err)
-        t = open(r, encoding="utf-8").read()
+        t = leer(r)
         filas = [l for l in t.splitlines() if l.startswith("| ") and "---" not in l][1:]
         self.assertEqual(len(filas), len(hostiles))
         for f in filas:
@@ -265,6 +271,15 @@ class TestSalidas(Entorno):
         for malo in ("<", ">", "@", "::", "##[", "](", "\x1b", " ", "‮", "\x9b"):
             self.assertNotIn(malo, t)
         self.assertNotRegex(t, "[\ud800-\udfff]")
+
+    def test_resumen_del_filtro_indeterminado_sanea_su_motivo_AC_074_8(self):
+        # AC-074.8: el motivo que trae el filtro es texto ajeno también en el resumen.
+        r = os.path.join(self.tmp, "r.md")
+        self.salidas(filtro_json(["lints"], motivo="x\n::error::pwn @alguien <b>", estado="indeterminado"), resumen=r)
+        t = leer(r)
+        for malo in ("::", "@", "<b>"):
+            self.assertNotIn(malo, t)
+        self.assertEqual(len(t.splitlines()), 3)
 
     def test_resumen_que_no_se_puede_escribir_es_rc_3_AC_074_7(self):
         # AC-074.7: un error propio nunca queda verde: el YAML cae a «todas».
@@ -277,7 +292,7 @@ class TestSanear(unittest.TestCase):
     HOSTILES = ["a\nb", "a\rb", "a\tb", "\x1b[31mx", "a b", "a b", "a‮b", "a⁦b",
                 "a\x85b", "a\x9bb", "a\x00b", "a|b", "<script>x</script>", "a&amp;b", "[l](http://e.com)",
                 "![i](http://e.com/x.png)", "@usuario", "@org/equipo", "::error::x", "::set-output name=a::b",
-                "##[warning]x", "`código`", "*negrita*", "~~x~~", "a\\b", "a\udcffb", "z" * 10000, "", "   "]
+                "##[warning]x", "a  b   c", "`código`", "*negrita*", "~~x~~", "a\\b", "a\udcffb", "z" * 10000, "", "   "]
 
     def test_una_sola_linea_y_sin_nada_activo_AC_074_8(self):
         # AC-074.8: una única función cubre todo texto ajeno; cada clase de inyección tiene su caso.
@@ -661,7 +676,7 @@ class TestVeredictoCli(Entorno):
         r = os.path.join(self.tmp, "resumen.md")
         args = ["veredicto"] + (["--resumen", r] if resumen else []) + list(extra_args)
         rc, out, err = self.correr(args, env)
-        return rc, out, err, (open(r, encoding="utf-8").read() if os.path.exists(r) else "")
+        return rc, out, err, (leer(r) if os.path.exists(r) else "")
 
     def vigentes(self, *celdas):
         return {c: [0, "vigente: la prueba cubre el árbol"] for c in celdas}
@@ -706,6 +721,7 @@ class TestVeredictoCli(Entorno):
         self.assertEqual(rc, 1)
         self.assertIn("windows-cross", md)
         self.assertRegex(md.lower(), r"contradicci")
+        self.assertRegex(md, r"(?i)contradicci[oó]n con el filtro:\*\* windows-cross")
 
     def test_error_propio_es_rc_3_y_nunca_verde_AC_074_7(self):
         # AC-074.7: sin necesidades legibles no hay veredicto; rc 3 con mensaje en stderr.
@@ -838,7 +854,7 @@ class TestVeredictoCli(Entorno):
         # AC-074.7: el archivo de resumen es compartido; se agrega, no se pisa.
         r = self.escribir("resumen.md", "previo\n")
         rc, out, _, md = self.veredicto(self.needs(), resumen=False, extra_args=["--resumen", r])
-        t = open(r, encoding="utf-8").read()
+        t = leer(r)
         self.assertTrue(t.startswith("previo\n"))
         self.assertIn("habría pasado", t)
 
@@ -847,6 +863,39 @@ class TestVeredictoCli(Entorno):
         rc, out, err, md = self.veredicto("{no")
         self.assertEqual(rc, 3)
         self.assertNotIn("habría pasado", out + err + md)
+
+    def test_atestado_viejo_de_punta_a_punta_AC_074_6(self):
+        # AC-074.6: el output atestado_viejo de un job success lo vuelve «sin prueba» si no hay vigente.
+        _, _, _, md = self.veredicto(self.needs(viejos=["build", "ios"]), att=self.vigentes("ios"))
+        fila = lambda c: [l for l in md.splitlines() if l.startswith("| %s " % c)][0]
+        self.assertIn("falta", fila("build"))
+        self.assertIn("atestada", fila("ios"))
+        self.assertIn("habría bloqueado", md)
+
+    def test_la_nota_de_atestacion_distingue_no_vigente_de_ilegible_AC_074_6(self):
+        # AC-074.6: sólo rc 1 es «no vigente»; un rc 3 que imprime lo mismo es «no se pudo leer».
+        _, _, _, md = self.veredicto(self.needs(res={"ios": "skipped"}), att={"ios": [3, "no vigente: x"]})
+        self.assertIn("no se pudo leer", [l for l in md.splitlines() if l.startswith("| ios ")][0])
+        _, _, _, md = self.veredicto(self.needs(res={"ios": "skipped"}), att={"ios": [1, "no vigente: x"]})
+        self.assertNotIn("no se pudo leer", [l for l in md.splitlines() if l.startswith("| ios ")][0])
+
+    def test_el_resumen_dice_en_push_que_la_atestacion_no_cuenta_AC_074_7(self):
+        # AC-074.7: aun con todo verde, un push avisa que la atestación no cuenta.
+        _, _, _, md = self.veredicto(self.needs(), evento="push")
+        self.assertIn("no cuenta en push", md)
+
+    def test_columna_afectada_AC_074_7(self):
+        # AC-074.7: la tabla dice qué celdas afectaba el filtro.
+        _, _, _, md = self.veredicto(self.needs(afectadas=["build"]))
+        self.assertRegex([l for l in md.splitlines() if l.startswith("| cpp-tests ")][0], r"\| no \|")
+        self.assertRegex([l for l in md.splitlines() if l.startswith("| build ")][0], r"\| sí \|")
+
+    def test_evento_y_changes_hostiles_van_saneados_AC_074_8(self):
+        # AC-074.8: github.event_name y el resultado de changes también son texto ajeno para este script.
+        h = "x\n::error::pwn @alguien"
+        rc, out, err, md = self.veredicto(self.needs(changes=h), evento=h)
+        for malo in ("::", "@alguien"):
+            self.assertNotIn(malo, md + out + err)
 
     def test_subcomando_desconocido_es_rc_2_AC_074_7(self):
         # AC-074.7: el uso mal formado no se confunde con un veredicto.
