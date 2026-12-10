@@ -191,28 +191,35 @@ fi
 # contra el arbol pusheado y los dos coinciden. Lo que no coincide es lo que los
 # gates realmente ejecutaron.
 #
-# `gate.sh` chequea que el arbol este limpio ANTES de correr los gates y computa
-# el digest DESPUES. Entre las dos cosas hay entre 2 y 25 minutos, y todo lo que
+# `gate.sh` chequea que el arbol este limpio ANTES de correr los gates y arma la
+# atestacion DESPUES. Entre las dos cosas hay entre 2 y 25 minutos, y todo lo que
 # entre al indice en esa ventana se atesta sin haber corrido por ningun gate.
 # Auditado el 2026-08-05 sobre 12 PRs: nunca se disparo. El arreglo es
-# re-chequear digest y arbol antes de emitir la atestacion.
+# re-chequear digest y arbol antes de escribir la atestacion.
+#
+# Desde REQ-074 S2 la escritura la hace `gate-attestation.py registrar` (una sola
+# implementacion; el heredoc de Python de gate.sh desaparecio), asi que el guardian
+# busca esa llamada como el punto de no retorno. Sigue vigilando lo mismo:
+# el digest de arranque, su comparacion con el final y el re-chequeo del arbol,
+# todo ANTES de escribir.
 #
 # ALCANCE, literal, igual que el guardian de arriba: esto detecta que alguien
 # BORRE el re-chequeo, y nada mas. No prueba que la ventana este cerrada —eso
-# solo se ve corriendo el gate con una mutacion en el medio—. Un verde aca es
-# "nadie saco la pieza", no "el esquema anda".
-printf '\n== gate.sh no atesta lo que los gates no corrieron ==\n'
-if python3 - <<'PY' > "$WORK/toctou.log" 2>&1
+# solo se ve corriendo el gate con una mutacion en el medio, que es lo que hace
+# test-gate-stubs.py—. Un verde aca es "nadie saco la pieza", no "el esquema anda".
+# Para que el guardian no sea decorativo, abajo se lo corre sobre copias de gate.sh a las
+# que se les saca cada pieza y tiene que ponerse rojo con cada una.
+cat > "$WORK/guardian-toctou.py" <<'PY'
 import sys
 
-text = open("scripts/gate.sh", encoding="utf-8").read()
-lines = text.splitlines()
+ruta = sys.argv[1]
+lines = [ln for ln in open(ruta, encoding="utf-8").read().splitlines() if not ln.lstrip().startswith("#")]
 
 def first(pred, desc):
     for i, ln in enumerate(lines):
         if pred(ln):
             return i
-    sys.exit(f"no se encontro {desc} en scripts/gate.sh")
+    sys.exit(f"no se encontro {desc} en {ruta}")
 
 # El digest de arranque tiene que existir y salir de gate-digest.py: sin el, no
 # hay contra que comparar y el re-chequeo de abajo seria decorativo.
@@ -221,12 +228,16 @@ t0 = first(
     "la captura del digest de arranque (`DIGEST_T0=...gate-digest.py`)",
 )
 
-# El punto de no retorno: la linea que escribe la atestacion. Todo chequeo tiene
-# que estar ANTES; uno posterior no evita nada.
+# El punto de no retorno: la linea que arma el documento que se escribe. Todo
+# chequeo tiene que estar ANTES; uno posterior no evita nada.
 write = first(
-    lambda ln: 'python3 - "$ATTESTATION"' in ln,
-    "la escritura de la atestacion (`python3 - \"$ATTESTATION\"`)",
+    lambda ln: "gate-attestation.py registrar" in ln,
+    "la escritura de la atestacion (`gate-attestation.py registrar`)",
 )
+if any('python3 - "$ATTESTATION"' in ln for ln in lines):
+    sys.exit("gate.sh volvio a escribir la atestacion con un heredoc de Python: tiene que haber una sola implementacion")
+if t0 > write:
+    sys.exit("la captura del digest de arranque quedo DESPUES de escribir la atestacion")
 
 cmp_ = [i for i, ln in enumerate(lines) if '"$DIGEST_T0"' in ln and '"$DIGEST"' in ln]
 if not cmp_:
@@ -249,6 +260,8 @@ if not any(t0 < i < write for i in dirt):
 
 print(f"re-chequeo presente: digest en linea {min(cmp_) + 1}, arbol antes de la linea {write + 1}")
 PY
+printf '\n== gate.sh no atesta lo que los gates no corrieron ==\n'
+if python3 "$WORK/guardian-toctou.py" scripts/gate.sh > "$WORK/toctou.log" 2>&1
 then
     printf '  ok    %s\n' "$(cat "$WORK/toctou.log")"
     PASS=$(( PASS + 1 ))
@@ -257,6 +270,33 @@ else
     sed 's/^/        /' "$WORK/toctou.log"
     FAIL=$(( FAIL + 1 ))
 fi
+
+# El guardian tiene que saber fallar: a cada copia le falta una pieza del re-chequeo.
+guardian_rojo() {  # guardian_rojo <nombre> <motivo esperado> <awk programa>
+    local name="$1" reason="$2" prog="$3"
+    local copia="$WORK/gate-sin-$name.sh"
+    awk "$prog" scripts/gate.sh > "$copia"
+    if cmp -s "$copia" scripts/gate.sh; then
+        printf '  FALLO guardian sin %s — la mutacion no cambio gate.sh (ancla perdida)\n' "$name"
+        FAIL=$(( FAIL + 1 ))
+        return
+    fi
+    if python3 "$WORK/guardian-toctou.py" "$copia" > "$WORK/guardian-$name.log" 2>&1; then
+        printf '  FALLO guardian sin %s — el guardian siguio verde\n' "$name"
+        FAIL=$(( FAIL + 1 ))
+    elif ! grep -qF "$reason" "$WORK/guardian-$name.log"; then
+        printf '  FALLO guardian sin %s — se puso rojo por otro motivo (esperaba "%s"): %s\n' "$name" "$reason" "$(head -1 "$WORK/guardian-$name.log")"
+        FAIL=$(( FAIL + 1 ))
+    else
+        printf '  ok    guardian rojo sin %s\n' "$name"
+        PASS=$(( PASS + 1 ))
+    fi
+}
+guardian_rojo la-captura-de-arranque "no se encontro la captura del digest de arranque" '!/DIGEST_T0="\$\(python3 scripts\/gate-digest.py/'
+guardian_rojo la-comparacion "ya no compara el digest de arranque" '!(index($0, "\"$DIGEST_T0\"") && index($0, "\"$DIGEST\""))'
+guardian_rojo el-recheck-del-arbol "el re-chequeo del arbol no esta entre" '!/DIRT="\$\(git status --porcelain/'
+guardian_rojo el-orden "la comparacion de digests quedo DESPUES" '{ print } /DIGEST_T0="\$\(python3 scripts\/gate-digest.py/ { print "python3 scripts/gate-attestation.py registrar --corrida x" }'
+guardian_rojo la-implementacion-unica "volvio a escribir la atestacion con un heredoc" '{ print } /^atestar\(\) \{/ { print "    python3 - \"$ATTESTATION\" <<PY" }'
 
 # La paridad ci.yml ⇄ gate.sh, que es de lo que cuelga que la atestacion
 # signifique algo. `gate.sh` promete correr en local lo que el CI iba a correr en
@@ -341,13 +381,25 @@ fi
 # `xcrun` falso que lleva el estado de sus simuladores (AC-074.2 y AC-074.12): el simulador propio y por
 # UDID, borrado por todos los caminos de salida, la auditoria de cada celda, el arbol limpio con skip-worktree.
 # Es un test unittest aparte (scripts/test-gate-stubs.py) porque arma su propio clon; aca se lo invoca.
-printf '\n== gate.sh en stubs (simulador propio, auditoria por celda, arbol limpio) ==\n'
+printf '\n== gate.sh en stubs (--afectados, --estado, resolver, simulador propio, auditoria, arbol limpio) ==\n'
 if python3 "$REPO_ROOT/scripts/test-gate-stubs.py" > "$WORK/gate-stubs.log" 2>&1; then
     printf '  ok    %s\n' "$(grep -E '^Ran [0-9]+ tests' "$WORK/gate-stubs.log" | head -1)"
     PASS=$(( PASS + 1 ))
 else
     printf '  FALLO test-gate-stubs.py\n'
     tail -n 60 "$WORK/gate-stubs.log" | sed 's/^/        /'
+    FAIL=$(( FAIL + 1 ))
+fi
+
+# El modulo que arma la atestacion por celda (digest, sello, plan, estado, resolutor): su test usa repos git
+# descartables y el filtro real. Sin toolchain; sólo git y python3.
+printf '\n== gate-attestation.py (digest, sello, plan, estado, resolutor) ==\n'
+if python3 "$REPO_ROOT/scripts/test-gate-attestation.py" > "$WORK/gate-attestation.log" 2>&1; then
+    printf '  ok    %s\n' "$(grep -E '^Ran [0-9]+ tests' "$WORK/gate-attestation.log" | head -1)"
+    PASS=$(( PASS + 1 ))
+else
+    printf '  FALLO test-gate-attestation.py\n'
+    tail -n 60 "$WORK/gate-attestation.log" | sed 's/^/        /'
     FAIL=$(( FAIL + 1 ))
 fi
 
