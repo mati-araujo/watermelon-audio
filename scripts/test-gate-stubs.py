@@ -25,7 +25,7 @@
 #   p = c.iniciar("--only", "ios")   # sin esperar: para mandarle una señal a mitad de un paso
 #   c.esperar(c.hay_colgados)        # espera a que un stub quede colgado en su acción "hang"
 #   c.git_falso("ensuciar-indice")   # un `git` delante del real (ver sus comportamientos: amend, lock del índice)
-#   c.awk_que_se_cuelga_con_simulador()   # una llamada en primer plano que ningún trap interrumpe, dentro del techo
+#   c.date_que_se_cuelga_con_simulador()   # una llamada en primer plano que ningún trap interrumpe, dentro del techo
 #
 # Una acción del plan es "ok", "fail", "rc:N", "hang" (se cuelga hasta que lo maten y anota su
 # pid) o "sh:COMANDO" (corre el comando en el clon y sale 0); la última se repite. Sólo para `xcrun simctl create`:
@@ -620,15 +620,14 @@ exec "$REAL" "$@"
         for nombre in comportamientos:
             _escribir(os.path.join(self.estado, nombre), "", 0o644)
 
-    def awk_que_se_cuelga_con_simulador(self):
-        """Un `awk` delante del real que, con el simulador propio ya creado, se cuelga al leer el plan de la corrida: una
-        llamada en primer plano (`$(...)`) de gate.sh que ningún trap puede interrumpir, DENTRO del techo global."""
-        _escribir(os.path.join(self.bin, "awk"), """#!/bin/sh
-case "$*" in *plan.tsv*)
-    if grep -q '"creados": \\["' "$STUB_STATE/estado.json"; then echo $$ >> "$STUB_STATE/colgados.pids"; exec sleep 100000; fi ;;
-esac
+    def date_que_se_cuelga_con_simulador(self):
+        """Un `date` delante del real que, con el simulador propio ya creado, se cuelga: el `$(date +%s)` con que `step`
+        arranca el primer paso con simulador es una llamada en primer plano de gate.sh que ningún trap puede
+        interrumpir, y está pocos segundos después del arranque (dentro del techo global, sin depender de la carga)."""
+        _escribir(os.path.join(self.bin, "date"), """#!/bin/sh
+if grep -q '"creados": \\["' "$STUB_STATE/estado.json"; then echo $$ >> "$STUB_STATE/colgados.pids"; exec sleep 100000; fi
 exec %s "$@"
-""" % shlex.quote(shutil.which("awk")))
+""" % shlex.quote(shutil.which("date")))
 
     def caros(self):
         """Los pasos caros que corrieron (`gradlew --version` es observar el toolchain, no una celda)."""
@@ -1860,11 +1859,11 @@ class TestCierreDeRevision(BaseAtestacion):
                 self._create_con_señal(bash, "tarde:2")
 
     def test_un_create_que_vence_el_techo_no_deja_el_simulador_AC_074_12(self):
-        for accion in ("crea-y-cuelga", "tarde:4"):
+        for accion in ("crea-y-cuelga", "tarde:7"):  # como `coresimulator_colgado`: techo de 5 s, y el create tardío cae después
             for bash in BASHES:
                 with self.subTest(accion=accion, bash=bash):
                     c = self.clon()
-                    c.techos(simctl=2)
+                    c.techos(simctl=5)
                     c.plan("xcrun simctl create", "", accion)
                     r = c.correr("--only", "ios", bash=bash)
                     self.assertNotEqual(0, r.rc)
@@ -1933,10 +1932,10 @@ class TestCierreDeRevision(BaseAtestacion):
                     self.assertFalse(vivo(pid))
 
     def test_si_el_TERM_del_techo_no_alcanza_se_escala_y_el_simulador_se_borra_AC_074_12(self):
-        c = self.rama(HARNESS_NUEVO)
+        c = self.clon()
         c.techos(global_=40)
-        c.awk_que_se_cuelga_con_simulador()
-        p = c.iniciar("--afectados")
+        c.date_que_se_cuelga_con_simulador()
+        p = c.iniciar("--only", "ios")
         c.esperar(lambda: bool(c.colgados()), timeout=170)
         try:
             rc = p.wait(timeout=170)
