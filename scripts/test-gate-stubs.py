@@ -1469,7 +1469,8 @@ class TestUso(BaseAtestacion):
         c = self.clon()
         r = c.correr("-h")
         self.assertEqual(0, r.rc)
-        for modo in ("--afectados", "--estado", "--resolver-atestacion", "--only", "--no-amend", "--with-sanitizers"):
+        for modo in ("gate.sh --afectados [base]", "gate.sh --estado [base]", "gate.sh --resolver-atestacion",
+                     "gate.sh --only ios", "gate.sh --with-sanitizers", "gate.sh --no-amend"):
             self.assertIn(modo, r.salida)
         self.assertNotIn("set -uo", r.salida)
 
@@ -1532,6 +1533,7 @@ class TestResolver(BaseAtestacion):
         antes = (c.sh("git ls-files -u").stdout, c.texto_doc(), c.sh("git status --porcelain").stdout)
         r = c.correr("--resolver-atestacion")
         self.assertNotEqual(0, r.rc)
+        self.assertIn("quedan otros archivos en conflicto", r.salida)
         self.assertIn("README.md", r.salida)
         self.assertEqual(antes, (c.sh("git ls-files -u").stdout, c.texto_doc(), c.sh("git status --porcelain").stdout))
 
