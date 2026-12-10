@@ -1416,8 +1416,8 @@ class TestSalteados(unittest.TestCase):
         with open(os.path.join(cpp, "analysis", "tests", "test_latch_instrument.cpp"), encoding="utf-8") as f:
             latch = f.read()
         self.assertIn('std::string("sin corpus grabado (")', latch)
-        self.assertIn('"sin material del spec-test', open(os.path.join(cpp, "core", "tests", "test_sf_spec_conformance.cpp"),
-                                                          encoding="utf-8").read())
+        with open(os.path.join(cpp, "core", "tests", "test_sf_spec_conformance.cpp"), encoding="utf-8") as f:
+            self.assertIn('"sin material del spec-test', f.read())
 
 
 class TestSf3(unittest.TestCase):
