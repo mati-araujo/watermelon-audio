@@ -1278,10 +1278,17 @@ class Auditoria:
         return dirs
 
     @staticmethod
-    def registrar(d, nombres, fuera=()):
+    def registrar(d, nombres, fuera=(), pre_test=False, de_otro=()):
         """Lo que `ctest --show-only=json-v1` va a decir en `d`: un test por ejecutable de `nombres` (en `d`) y
-        uno por cada comando de `fuera` (rutas absolutas)."""
-        cmds = [[os.path.join(d, n), "--gtest_filter=Suite.Caso"] for n in nombres] + [[c, "-P", "x.cmake"] for c in fuera]
+        uno por cada comando de `fuera` (rutas absolutas). Con `pre_test`, la forma real de
+        `gtest_discover_tests` en PRE_TEST: `cmake -D TEST_EXECUTABLE=<ruta> ... -P LaunchTest.cmake`; `de_otro`
+        son ejecutables de fuera del build dir registrados de esa forma."""
+        if pre_test:
+            cmds = [["/usr/bin/cmake", "-D", "TEST_EXECUTABLE=%s" % e, "-D", "TEST_EXECUTOR=", "-D", "TEST_FILTER=S.C",
+                     "-P", "LaunchTest.cmake"] for e in [os.path.join(d, n) for n in nombres] + list(de_otro)]
+            cmds += [[c, "-P", "x.cmake"] for c in fuera]
+        else:
+            cmds = [[os.path.join(d, n), "--gtest_filter=Suite.Caso"] for n in nombres] + [[c, "-P", "x.cmake"] for c in fuera]
         with open(os.path.join(d, "fake-ctest.json"), "w", encoding="utf-8") as f:
             json.dump({"kind": "ctestInfo", "tests": [{"name": "t%d" % i, "command": c} for i, c in enumerate(cmds)]}, f)
 
@@ -1639,6 +1646,18 @@ class TestAuditoria(unittest.TestCase):
                 romper()
                 d = self.rojo("cpp-tests-macos", tipo, "--traza", t)
                 self.assertIn("traza-tests", {x.get("fuente") for x in d["rojos"] if x["tipo"] == tipo}, d["rojos"])
+
+    def test_ctest_con_gtest_discover_tests_pre_test_registra_los_ejecutables_en_test_executable(self):
+        # AC-074.2. Atrapa: leer sólo `command[0]` (con CMake 4.4 y `gtest_discover_tests` en PRE_TEST es
+        # `cmake -D TEST_EXECUTABLE=<ruta> ... -P`): el inventario sale vacío y la auditoría real queda roja.
+        d0 = self.a.dirs["cpp-tests-macos"][0]
+        self.a.registrar(d0, EJECUTABLES_DE_TEST, pre_test=True)
+        t = self.a.traza()
+        self.assertEqual(self.aud("cpp-tests-macos", "--traza", t)["rojos"], [])
+        # un TEST_EXECUTABLE de fuera del build dir no es de la celda: sin ninguno propio, rojo
+        self.a.registrar(d0, (), pre_test=True, de_otro=("/usr/bin/clang++",))
+        d = self.rojo("cpp-tests-macos", "inventario vacío", "--traza", t)
+        self.assertIn("traza-tests", {x.get("fuente") for x in d["rojos"]})
 
     def escribir(self, d, nombre, texto):
         with open(os.path.join(d, nombre), "w", encoding="utf-8") as f:

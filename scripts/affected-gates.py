@@ -451,6 +451,15 @@ NO_CUBRE = {
 MAXCOMLEN = 16
 
 
+def _ejecutable_del_comando(comando):
+    """El ejecutable de test de un `command` de ctest: `command[0]` si es directo, o el `TEST_EXECUTABLE=` del
+    `cmake -D ... -P` que `gtest_discover_tests` (PRE_TEST) registra. Otra forma no es un ejecutable: None."""
+    for a in comando:
+        if isinstance(a, str) and a.startswith("TEST_EXECUTABLE="):
+            return a[len("TEST_EXECUTABLE="):]
+    return comando[0]
+
+
 def ejecutables_de_test(carpetas, raiz):
     """({nombres}, rojos): los ejecutables que ctest registra dentro de los build dirs de la celda
     (`ctest --show-only=json-v1`: la lista no se desactualiza sola al sumar un target de test)."""
@@ -461,7 +470,7 @@ def ejecutables_de_test(carpetas, raiz):
         try:
             if rc != 0:
                 raise ValueError("salió con %s: %s" % (rc, err.strip()[:200]))
-            comandos = [t["command"][0] for t in json.loads(out)["tests"] if t.get("command")]
+            comandos = [_ejecutable_del_comando(t["command"]) for t in json.loads(out)["tests"] if t.get("command")]
         except (ValueError, KeyError, TypeError, IndexError) as e:
             rojos.append(_rojo("herramienta falló", "ctest --show-only=json-v1 no dio los tests: %s" % e,
                                carpeta=rel, fuente="traza-tests"))
