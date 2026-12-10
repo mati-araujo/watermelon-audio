@@ -8,6 +8,7 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - Todo baseline es un TRINQUETE en las dos direcciones (deuda nueva o entrada que ya no se reproduce = rojo).
   Se redeclara con su comando y **su diff es la revisión**. Nunca agregues una entrada para acallar un rojo.
 - `.github/local-gate.json` lo escribe `gate.sh` y nadie más. Verificador: `bash scripts/test-attestation.sh`.
+  Cómo se atesta por celda: «La atestación por celda» más abajo.
 
 ## Sanitizers y nativo
 
@@ -27,6 +28,32 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - Si tocás la tabla: `python3 scripts/test-affected-gates.py` y `python3 scripts/mutate-affected-gates.py`
   (`--con-gradle` si tocás los inputs de Gradle). Su diff contra el banco es la revisión: no se ajusta una
   expectativa a lo que da.
+
+## La atestación por celda (REQ-074)
+
+- `gate.sh` atesta **por celda** (`build`, `ios`, `cpp-tests-macos`, `windows-cross`) en el bloque `celdas` de
+  `.github/local-gate.json`. Una sola implementación: `gate-attestation.py` (digest, plan, `registrar`, estado,
+  resolutor). Nada edita el JSON a mano: `gate.sh` lo escribe con tmp + `mv` lo que `registrar` emite.
+- `bash scripts/gate.sh --afectados [base]` (default `origin/master`): árbol limpio; guardrails siempre, y después las
+  celdas afectadas, no vigentes, que esta máquina puede correr. Un rojo no frena a las demás (rc 1 al final).
+  Sin herramienta: «no corrido: falta X» (rc 0 acá, rc 1 en la completa). Pin propio distinto: corre y no se atesta.
+- `gate.sh` a secas corre las cuatro sin mirar la vigencia. Toda corrida que no es `--only` atesta lo que dio verde,
+  aunque otra celda o los guardrails den rojo; la celda roja borra su entrada. Con deriva (digest, índice, árbol u
+  ocultos) no escribe nada.
+- `digest`, `gates` y `versions` (los que lee el CI) sólo los mueve una corrida con guardrails y las cuatro celdas
+  verdes y todos los pins al día. Una corrida parcial los deja byte a byte.
+- `--only X` no atesta ni enmienda. Si X da rojo con el árbol limpio y sin deriva, borra su entrada vigente y lo dice.
+- `gate.sh --estado [base]`: una línea por cada una de las 8 celdas. No corre nada, no escribe, no exige árbol limpio.
+- Un merge que conflictúa **sólo** en `local-gate.json`: `bash scripts/gate.sh --resolver-atestacion`, que deja el
+  archivo en el índice (conserva de cada lado lo que prueba el árbol resultante), y después `git commit`.
+  Nunca «tomar un lado» ni editar los marcadores. Con otro conflicto, o sin merge, se niega y no toca nada.
+- El simulador es propio: `gate.sh` crea el suyo sólo si corre `ios`, lo usa por UDID y lo borra al salir por
+  cualquier camino. Nunca `shutdown all`, `killall` ni `pkill` sobre simuladores.
+- Si tocás `gate.sh`, `gate-attestation.py` o `build-harness.sh`: `bash scripts/test-attestation.sh` (corre
+  también `test-gate-attestation.py` y `test-gate-stubs.py`, en un clon con los pasos caros en stubs) y los
+  mutantes `python3 scripts/mutate-gate.py` y `python3 scripts/mutate-gate-attestation.py`: 0 sobrevivientes.
+  Tardan: `test-attestation.sh` ~4 min, `mutate-gate-attestation.py` ~1 min, `mutate-gate.py` ~14 min (con la
+  máquina cargada, el doble); el detalle, en `docs/dev/lints.md`.
 
 ## Tiempo real y esperas
 
