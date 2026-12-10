@@ -28,6 +28,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1834,8 +1835,10 @@ while True:
         while not os.path.exists(listo) and p.poll() is None and time.monotonic() < fin:
             time.sleep(0.1)
         self.assertTrue(os.path.exists(listo), "la corrida no arrancó")
-        vivos = lambda: [l for l in subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True).stdout.splitlines()
+        vivos = lambda: [l for l in subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout.splitlines()
                          if "log stream" in l and self.a.d in l]
+        # si el código está roto, el huérfano que deja este test no sobrevive al test (por pid, el de su raíz única)
+        self.addCleanup(lambda: [os.kill(int(l.split()[0]), signal.SIGKILL) for l in vivos()])
         self.assertEqual(len(vivos()), 1, "el stream está abierto durante la corrida")
         p.terminate()
         p.communicate(timeout=60)

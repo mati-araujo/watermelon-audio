@@ -1,23 +1,23 @@
 {
   "_comment": "Prueba de que el gate local corrio sobre ESTE contenido. La escribe scripts/gate.sh y nadie mas; el CI la verifica con scripts/verify-attestation.sh. Editarla a mano fabrica una prueba falsa.",
   "schema": 1,
-  "digest": "83f7645026d77ef7e95a6ce3accdd77cb4212e50fb1f2ff78343a4f624ddbd36",
+  "digest": "0ff43780ad576887f4ddb8c26e7c461ad7e186b311d3d4e3dbe3308b62050da4",
   "gates": {
     "cpp-tests-macos": {
       "status": "pass",
-      "seconds": 282
+      "seconds": 192
     },
     "ios": {
       "status": "pass",
-      "seconds": 117
+      "seconds": 140
     },
     "build": {
       "status": "pass",
-      "seconds": 338
+      "seconds": 169
     },
     "windows-cross": {
       "status": "pass",
-      "seconds": 11
+      "seconds": 13
     }
   },
   "versions": {
@@ -30,7 +30,77 @@
     "launcher_jvm": "17.0.19",
     "mingw_w64_gcc": "16.2.0"
   },
-  "total_seconds": 904,
-  "created_utc": "2026-12-09T21:15:11Z",
-  "head": "c1cd69ac9176fe1589483af9e59951d7a052405c"
+  "total_seconds": 598,
+  "created_utc": "2026-12-10T07:55:58Z",
+  "head": "9fcfff7ff0a11fa0a80ceb1a0ff02fa143fd2ca3",
+  "celdas": {
+    "build": {
+      "estado": "pass",
+      "digest": "fb116e1d833028cc3c6c7f1a8d2b3e06684ce2bfd70b5dcda127e24f3f16c4a9",
+      "versiones": {
+        "xcode": "26.6 (17F113)",
+        "clang": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+        "cmake": "4.4.1",
+        "ninja": "1.13.2",
+        "launcher_jvm": "17.0.19"
+      },
+      "segundos": 169,
+      "creada_utc": "2026-12-10T07:55:58Z",
+      "head": "9fcfff7ff0a11fa0a80ceb1a0ff02fa143fd2ca3",
+      "sello": "3eee0afce38a5770db4c1284f7473c41cd88e0be37909e892b13ffa99953c015"
+    },
+    "ios": {
+      "estado": "pass",
+      "digest": "463e527777f0f91173a18e88aab69dc65f6662984d0b593979baf2248db73a16",
+      "versiones": {
+        "xcode": "26.6 (17F113)",
+        "clang": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+        "ios_sdk": "26.5",
+        "simulator_runtime": "26.5",
+        "cmake": "4.4.1",
+        "ninja": "1.13.2",
+        "launcher_jvm": "17.0.19"
+      },
+      "segundos": 140,
+      "creada_utc": "2026-12-10T07:55:58Z",
+      "head": "9fcfff7ff0a11fa0a80ceb1a0ff02fa143fd2ca3",
+      "sello": "b73f79d474d59b18ca975e5e4953202ef098491dd347338e1685da7872ec479d"
+    },
+    "cpp-tests-macos": {
+      "estado": "pass",
+      "digest": "78407ed16f8782ba86d2b44677c8a2844f1f3fa6e1915e33b8e82cf29d117ba3",
+      "versiones": {
+        "xcode": "26.6 (17F113)",
+        "clang": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+        "cmake": "4.4.1",
+        "ninja": "1.13.2"
+      },
+      "segundos": 192,
+      "creada_utc": "2026-12-10T07:55:58Z",
+      "head": "9fcfff7ff0a11fa0a80ceb1a0ff02fa143fd2ca3",
+      "tests": 2481,
+      "salteados_por_recurso": 28,
+      "salteados_otros": 11,
+      "sf3": {
+        "sha256": "0b1eb5b0365b4854f89069329e547a848c70fa9fd844e8b8d8c40d6fbaccca7a",
+        "origen": "WMA_GENERALUSER_SF3"
+      },
+      "sello": "f1dfd4647a27f96f826a824e4a6e89c9767e52a6af07a7f170acd7f2b2540068"
+    },
+    "windows-cross": {
+      "estado": "pass",
+      "digest": "ee331cf2681d0d2bdce107907a5db1187934432b55cacd81ebb9525eda6eca67",
+      "versiones": {
+        "xcode": "26.6 (17F113)",
+        "clang": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+        "cmake": "4.4.1",
+        "ninja": "1.13.2",
+        "mingw_w64_gcc": "16.2.0"
+      },
+      "segundos": 13,
+      "creada_utc": "2026-12-10T07:55:58Z",
+      "head": "9fcfff7ff0a11fa0a80ceb1a0ff02fa143fd2ca3",
+      "sello": "ecfcdf3dc67feedfdedc3090f99ff72c76a0b1c84034713d9442534173b3c324"
+    }
+  }
 }
