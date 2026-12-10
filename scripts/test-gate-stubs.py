@@ -444,6 +444,16 @@ def documento_de_partida(clon):
             "versions": pins, "total_seconds": 4, "created_utc": "2026-01-01T00:00:00Z", "head": "0" * 40}
 
 
+def clonar(origen, clon):
+    """Un clon parado en una rama. El checkout de un PR en el CI tiene el HEAD suelto y ninguna rama, y su clon lo hereda:
+    los casos que cambian de rama, o la sueltan, necesitan partir de una."""
+    try:
+        git("clone", "--quiet", "--no-hardlinks", "--depth", "1", "file://" + origen, clon)
+    except RuntimeError:
+        git("clone", "--quiet", "--no-hardlinks", "file://" + origen, clon)
+    git("checkout", "--quiet", "-B", "de-partida", cwd=clon)
+
+
 _BASE = []
 
 
@@ -454,10 +464,7 @@ def base():
     raiz = tempfile.mkdtemp(prefix="wma-gate-base.")
     atexit.register(shutil.rmtree, raiz, True)
     clon = os.path.join(raiz, "repo")
-    try:
-        git("clone", "--quiet", "--no-hardlinks", "--depth", "1", "file://" + REPO, clon)
-    except RuntimeError:
-        git("clone", "--quiet", "--no-hardlinks", "file://" + REPO, clon)
+    clonar(REPO, clon)
     for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false"),
                  ("core.hooksPath", "/dev/null")):
         git("config", k, v, cwd=clon)
@@ -1913,10 +1920,7 @@ class TestChequeoReal(unittest.TestCase):
         raiz = tempfile.mkdtemp(prefix="wma-dep-pins.")
         self.addCleanup(shutil.rmtree, raiz, True)
         clon = os.path.join(raiz, "repo")
-        try:
-            git("clone", "--quiet", "--no-hardlinks", "--depth", "1", "file://" + REPO, clon)
-        except RuntimeError:
-            git("clone", "--quiet", "--no-hardlinks", "file://" + REPO, clon)
+        clonar(REPO, clon)
         for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")):
             git("config", k, v, cwd=clon)
         for rel in BAJO_PRUEBA:
@@ -2777,6 +2781,21 @@ class TestPartida(unittest.TestCase):
         sin = documento_de_partida(self.clon_con(viejo))
         self.assertEqual(viejo, con)
         self.assertEqual(viejo, sin)
+
+    def test_la_base_queda_en_una_rama_aunque_el_repo_este_suelto_y_sin_ramas_AC_074_4(self):
+        # AC-074.4. Bug: heredar el HEAD suelto del checkout del CI. Con una rama en el mismo commit `git clone` la
+        # adivina, así que en una máquina de desarrollo no se veía: hay que borrarlas todas.
+        raiz = tempfile.mkdtemp(prefix="wma-suelto.")
+        self.addCleanup(shutil.rmtree, raiz, True)
+        origen, clon = os.path.join(raiz, "origen"), os.path.join(raiz, "clon")
+        git("init", "--quiet", "-b", "unica", origen)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+            "commit", "--quiet", "--allow-empty", "-m", "x", cwd=origen)
+        git("checkout", "--quiet", "--detach", cwd=origen)
+        git("branch", "--quiet", "-D", "unica", cwd=origen)
+        clonar(origen, clon)
+        p = subprocess.run(["git", "symbolic-ref", "-q", "--short", "HEAD"], cwd=clon, capture_output=True, text=True)
+        self.assertEqual((0, "de-partida"), (p.returncode, p.stdout.strip()))
 
 
 class TestEstaticos(unittest.TestCase):
