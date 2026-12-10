@@ -469,9 +469,10 @@ def base():
 
 
 def _como_desde_una_terminal():
-    # Quien nos lanzó en segundo plano dejó SIGINT ignorado y un shell no puede atrapar lo que hereda
-    # ignorado; con Ctrl-C en una terminal no pasa. El caso prueba lo de la terminal.
+    # Quien nos lanzó en segundo plano dejó SIGINT ignorado (y con `nohup`, SIGHUP) y un shell no puede atrapar lo
+    # que hereda ignorado; con Ctrl-C o al cerrar la terminal no pasa. El caso prueba lo de la terminal.
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
 
 
 class Resultado:
@@ -1723,30 +1724,36 @@ class TestChequeoReal(unittest.TestCase):
 
 
 class TestEspera(unittest.TestCase):
-    """Punto 7: la espera de un paso no depende de un único `wait` (bash 3.2 pierde la señal que cae antes de él)."""
+    """Punto 7: la espera de un paso sondea y no depende de un único `wait` (bash 3.2 pierde la señal que cae antes de él)."""
 
     def correr_bash(self, bash, cuerpo, timeout=60):
         d = tempfile.mkdtemp(prefix="wma-espera.")
         self.addCleanup(shutil.rmtree, d, True)
         ruta = os.path.join(d, "espera.sh")
-        _escribir(ruta, funcion_de_gate("esperar_pid") + funcion_de_gate("iniciar_tic") + cuerpo)
+        _escribir(ruta, funcion_de_gate("esperar_pid") + cuerpo)
         return subprocess.run([bash, ruta], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
 
-    def test_un_paso_largo_sobrevive_a_las_interrupciones_y_devuelve_su_rc_AC_074_12(self):
+    def test_un_paso_largo_devuelve_su_rc_AC_074_12(self):
         for bash in BASHES:
             with self.subTest(bash=bash):
-                p = self.correr_bash(bash, 'iniciar_tic $$\nusr1=0\ntrap \'usr1=$((usr1+1))\' USR1\n'
-                                           '( sleep 4; exit 7 ) &\nesperar_pid $!; rc=$?\necho "rc=$rc usr1=$usr1"\n')
-                m = re.search(r"rc=(\d+) usr1=(\d+)", p.stdout)
+                p = self.correr_bash(bash, '( sleep 3; exit 7 ) &\nesperar_pid $!; rc=$?\necho "rc=$rc"\n')
+                self.assertIn("rc=7", p.stdout, p.stdout + p.stderr)
+
+    def test_la_espera_sondea_en_vez_de_bloquear_en_un_wait_AC_074_12(self):
+        # Un `sleep` por sondeo: con un único `wait` bloqueante (el que pierde la señal en bash 3.2) no hay ninguno.
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                p = self.correr_bash(bash, 'n=0\nsleep() { n=$((n+1)); command sleep "$@"; }\n'
+                                           '( command sleep 1; exit 0 ) &\nesperar_pid $!; rc=$?\necho "rc=$rc n=$n"\n')
+                m = re.search(r"rc=(\d+) n=(\d+)", p.stdout)
                 self.assertIsNotNone(m, p.stdout + p.stderr)
-                self.assertEqual(7, int(m.group(1)), "la espera volvió con otro rc que el del paso: " + p.stdout)
-                self.assertGreaterEqual(int(m.group(2)), 2, "el tic no despertó al wait cada segundo")
+                self.assertGreaterEqual(int(m.group(2)), 3, "la espera no sondea: " + p.stdout)
 
     def test_un_paso_corto_no_paga_latencia_AC_074_12(self):
         for bash in BASHES:
             with self.subTest(bash=bash):
                 t0 = time.time()
-                p = self.correr_bash(bash, 'iniciar_tic $$\nfor i in 1 2 3 4 5 6 7 8 9 10; do ( exit 3 ) & esperar_pid $!; rc=$?; done\necho "rc=$rc"\n')
+                p = self.correr_bash(bash, 'for i in 1 2 3 4 5 6 7 8 9 10; do ( exit 3 ) & esperar_pid $!; rc=$?; done\necho "rc=$rc"\n')
                 self.assertIn("rc=3", p.stdout)
                 self.assertLess(time.time() - t0, 5, "diez pasos instantáneos tardaron más de 5 s")
 
@@ -1754,9 +1761,8 @@ class TestEspera(unittest.TestCase):
         d = tempfile.mkdtemp(prefix="wma-rafaga.")
         self.addCleanup(shutil.rmtree, d, True)
         ruta = os.path.join(d, "rafaga.sh")
-        _escribir(ruta, funcion_de_gate("esperar_pid") + funcion_de_gate("iniciar_tic") + """
+        _escribir(ruta, funcion_de_gate("esperar_pid") + """
 trap 'kill $(jobs -p) 2>/dev/null; exit 143' TERM
-iniciar_tic $$
 echo START
 sleep 30 &
 esperar_pid $!

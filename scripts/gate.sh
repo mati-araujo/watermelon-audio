@@ -280,23 +280,19 @@ trap 'on_signal HUP 129' HUP
 
 say() { printf '\n\033[1m=== %s\033[0m\n' "$*"; }
 
-# Espera a `$1` y devuelve su rc, sin depender de UN `wait`: en bash 3.2 una señal que cae entre el fork y el
-# `wait` no lo interrumpe (el handler ya corrio) y su trap queda diferido hasta que el hijo termine —medido:
-# ~1 de cada 1000 INT/TERM mandados apenas arranca el paso—. El tic de USR1 (`iniciar_tic`) despierta al `wait`
-# cada segundo; con el hijo vivo se vuelve a esperar, y con el hijo muerto `wait` vuelve en el acto.
+# Espera a `$1` y devuelve su rc, SONDEANDO y no con un `wait` que bloquea: en bash 3.2 una señal que cae entre el
+# fork y el `wait` no lo interrumpe (su handler ya corrio) y el trap queda diferido hasta que el hijo termine
+# —medido: ~1 de cada 1000 INT/TERM mandados apenas arranca el paso—. Entre un sondeo y otro el trap corre en cuanto
+# vuelve el `sleep`, asi que una señal espera como mucho `0,2 s`; los primeros sondeos son cortos para que un paso
+# instantaneo no pague eso. `wait` sólo recoge el rc de un hijo que ya termino.
 esperar_pid() {
-    local pid="$1" rc
-    while :; do
-        wait "$pid"; rc=$?
-        kill -0 "$pid" 2>/dev/null || return "$rc"
+    local pid="$1" paso
+    for paso in 0.01 0.01 0.02 0.05 0.1; do
+        kill -0 "$pid" 2>/dev/null || { wait "$pid"; return $?; }
+        sleep "$paso"
     done
-}
-
-# Un USR1 por segundo a la shell `$1`, hasta que muera. El trap `:` es lo que convierte la señal en un despertar
-# del `wait` en vez de la muerte de la shell. Todo a /dev/null: no retiene el stdout de quien pipea el gate.
-iniciar_tic() {
-    trap ':' USR1
-    ( while kill -0 "$1" 2>/dev/null; do sleep 1; kill -USR1 "$1" 2>/dev/null; done ) >/dev/null 2>&1 &
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+    wait "$pid"
 }
 
 # Una llamada a `simctl` que produce salida, a un archivo (`$1`) y SIN `$(...)`: la sustitucion corre en una subshell
@@ -953,7 +949,6 @@ run_cell() {
     return 0
 }
 
-iniciar_tic $$
 start_heartbeat
 
 # El techo global. Si el gate entero se pasa de 45 min, algo se colgo de una
