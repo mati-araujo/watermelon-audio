@@ -54,6 +54,11 @@ def audit(mutante, ancla, reemplazo, tests):
             [AUDITA + t for t in tests])
 
 
+def stream(mutante, ancla, reemplazo, tests):
+    return ("--trazar ve las lecturas con `log stream` (D49)", mutante, FILTRO, [(ancla, reemplazo)],
+            [AUDITA + t for t in tests])
+
+
 # (guarda, mutante, archivo, [(ancla, reemplazo)], [tests que lo cazan])
 MUTANTES = [
     ("merge-base y --no-renames", "sacar --no-renames", FILTRO,
@@ -303,6 +308,34 @@ MUTANTES = [
     audit("una traza de ctest suelto se acepta (no es el punto de entrada real)",
           'if not _comando_de_la_suite(cab.get("comando", "")):', "if False:",
           ["test_la_traza_tiene_que_ser_valida"]),
+    stream("la suite arranca sin la centinela de apertura",
+           'centinelas = _esperar_centinela(raiz, ruta_perfil, ruta_log, stream, "apertura")', "centinelas = set()",
+           ["test_sin_centinela_de_apertura_no_hay_traza"]),
+    stream("la centinela se da por vista sin mirar el stream",
+           "if pids & {pid for _n, pid, _r in _lecturas_del_stream(archivo)[0]}:", "if True:",
+           ["test_sin_centinela_de_apertura_no_hay_traza"]),
+    stream("el stream se cierra sin la centinela de cierre",
+           'centinelas |= _esperar_centinela(raiz, ruta_perfil, ruta_log, stream, "cierre")', "centinelas |= set()",
+           ["test_sin_centinela_de_cierre_no_hay_traza"]),
+    stream("un stream muerto antes que el comando da traza",
+           'if stream.poll() is not None:\n            raise Indeterminado("`log stream` terminó con %d antes que el comando',
+           'if False:\n            raise Indeterminado("`log stream` terminó con %d antes que el comando',
+           ["test_un_stream_muerto_a_mitad_de_la_corrida_no_da_traza"]),
+    stream("el aviso de mensajes perdidos se ignora",
+           "if AVISO_DE_PERDIDAS in texto:", "if False:",
+           ["test_un_aviso_de_mensajes_perdidos_no_da_traza"]),
+    stream("el `log stream` sobrevive a un TERM (el finally no lo mata)",
+           "        _matar(proc)\n        _matar(stream)\n        if proc is not None", "        _matar(proc)\n        if proc is not None",
+           ["test_ningun_log_stream_queda_vivo_despues_de_un_term"]),
+    stream("el TERM no pasa por el finally (sin handler)",
+           "            signal.signal(s, _terminar)", "            pass",
+           ["test_ningun_log_stream_queda_vivo_despues_de_un_term"]),
+    stream("las centinelas cuentan como lecturas de la celda",
+           "if pid not in centinelas:", "if True:",
+           ["test_las_centinelas_no_cuentan_como_lectura_de_la_celda"]),
+    stream("`log show` en vez de `log stream`",
+           '[LOG_BIN, "stream",', '[LOG_BIN, "show",',
+           ["test_muchos_procesos_cortos_con_una_lectura_cada_uno_se_ven_casi_todos"]),
 ]
 
 

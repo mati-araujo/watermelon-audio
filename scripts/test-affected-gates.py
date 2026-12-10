@@ -22,13 +22,16 @@
 #   - AC-074.13 : el banco de PR reales (scripts/affected-gates-banco.json).
 # ============================================================================
 import ast
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -1716,6 +1719,127 @@ class TestAuditoria(unittest.TestCase):
         self.assertEqual(cab["rc"], "0")
         self.assertIn("cat", lecturas.get(archivo, set()), sorted(lecturas)[:5])
         self.assertEqual(cab["tests"], "?", "sin el resumen de ctest la cuenta es ilegible, no 0")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_las_centinelas_no_cuentan_como_lectura_de_la_celda(self):
+        # AC-074.2. Atrapa: la lectura de apertura o de cierre (un `head` sobre `.git`) anotada en la traza
+        # como si la hubiera hecho la suite: la celda parecería leer `.git` y la auditoría la juzgaría.
+        archivo = os.path.join(self.a.d, CPP_DIR, "f007.cpp")
+        salida = os.path.join(self.a.bin, "centinelas.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "/bin/cat", archivo], self.a.d)
+        self.assertEqual(rc, 0, out + err)
+        _, lecturas = modulo().leer_traza(salida)
+        self.assertEqual([r for r, quienes in lecturas.items() if "head" in quienes], [], sorted(lecturas))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_muchos_procesos_cortos_con_una_lectura_cada_uno_se_ven_casi_todos(self):
+        # AC-074.2. Atrapa: la traza que pierde la lectura de un proceso que termina enseguida (`log show`
+        # entrega los reportes del sandbox con minutos de retraso: veía 0 a 5 de 29). Medido con `log stream`
+        # abierto antes: 392 a 400 de 400 y 199 de 200 (tres veces). Con 200 el umbral es 180 (90 %): holgado contra lo medido (98 a
+        # 100 %) y lejos de lo que ve `log show` (menos del 25 %), así que no depende del azar de un proceso.
+        n, minimo = 200, 180
+        for i in range(n):
+            self.a.r.escribir("lecturas/f%03d.txt" % i, "x\n")
+        self.a.r.commit("lecturas")
+        archivos = [os.path.join(self.a.d, "lecturas", "f%03d.txt" % i) for i in range(n)]
+        salida = os.path.join(self.a.bin, "muchos.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "bash", "-c",
+                                   'for f in "${@:2}"; do /bin/cat "$f" >/dev/null; done', "bash", *archivos], self.a.d)
+        self.assertEqual(rc, 0, out + err)
+        _, lecturas = modulo().leer_traza(salida)
+        vistas = sum(1 for a in archivos if "cat" in lecturas.get(a, set()))
+        self.assertGreaterEqual(vistas, minimo, "se vieron %d de %d lecturas" % (vistas, n))
+
+    # Un `log` falso: reenvía el `log stream` real y se porta distinto según el modo. Se inyecta cambiando
+    # LOG_BIN del módulo cargado (nada en producción lo lee del entorno).
+    LOG_FALSO = """#!/usr/bin/env python3
+import os, signal, subprocess, sys, threading, time
+modo, marca = %r, %r
+p = subprocess.Popen(["/usr/bin/log"] + sys.argv[1:], stdout=subprocess.PIPE, text=True)
+signal.signal(signal.SIGTERM, lambda *a: (p.kill(), os._exit(0)))
+if modo == "perdidas":
+    print("=== Messages dropped during live streaming (use `log show` to see what they were)", flush=True)
+def reenviar():
+    for l in p.stdout:
+        if modo == "mudo" or (modo == "sin-cierre" and os.path.exists(marca)):
+            continue
+        print(l, end="", flush=True)
+threading.Thread(target=reenviar, daemon=True).start()
+while True:
+    if modo == "muere" and os.path.exists(marca):
+        p.kill()
+        os._exit(1)
+    time.sleep(0.05)
+"""
+
+    def _trazar_con_log_falso(self, modo, comando):
+        m = modulo()
+        marca = os.path.join(self.a.bin, "marca-" + modo)
+        falso = os.path.join(self.a.bin, "log-" + modo)
+        with open(falso, "w") as f:
+            f.write(self.LOG_FALSO % (modo, marca))
+        os.chmod(falso, 0o755)
+        viejos = (m.LOG_BIN, m.CENTINELA_LIMITE)
+        m.LOG_BIN, m.CENTINELA_LIMITE = falso, 3.0
+        self.addCleanup(lambda: (setattr(m, "LOG_BIN", viejos[0]), setattr(m, "CENTINELA_LIMITE", viejos[1])))
+        salida = os.path.join(self.a.bin, "falso-%s.txt" % modo)
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                m.trazar(self.a.d, [c.replace("MARCA", marca) for c in comando], salida)
+            except m.Indeterminado as e:
+                return str(e), salida
+        return None, salida
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_sin_centinela_de_apertura_no_hay_traza(self):
+        # AC-074.2. Atrapa: arrancar la suite sin saber si el stream ya ve las lecturas (un stream que
+        # nunca vio nada daría una traza vacía o parcial tomada por completa).
+        motivo, salida = self._trazar_con_log_falso("mudo", ["/usr/bin/true"])
+        self.assertIn("centinela de apertura", motivo or "")
+        self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_sin_centinela_de_cierre_no_hay_traza(self):
+        # AC-074.2. Atrapa: cerrar el stream apenas termina el comando, sin saber si ya entregó todo lo suyo.
+        motivo, salida = self._trazar_con_log_falso("sin-cierre", ["/usr/bin/touch", "MARCA"])
+        self.assertIn("centinela de cierre", motivo or "")
+        self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_un_stream_muerto_a_mitad_de_la_corrida_no_da_traza(self):
+        # AC-074.2. Atrapa: un `log stream` que murió con el comando andando y una traza escrita igual con
+        # lo que alcanzó a ver.
+        motivo, salida = self._trazar_con_log_falso("muere", ["/bin/sh", "-c", "touch MARCA; sleep 1"])
+        self.assertIn("antes que el comando", motivo or "")
+        self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_un_aviso_de_mensajes_perdidos_no_da_traza(self):
+        # AC-074.2. Atrapa: ignorar el aviso de `log stream` (\"Messages dropped during live streaming\"): faltan
+        # lecturas y la auditoría las tomaría por inexistentes.
+        motivo, salida = self._trazar_con_log_falso("perdidas", ["/usr/bin/true"])
+        self.assertIn("mensajes perdidos", motivo or "")
+        self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_ningun_log_stream_queda_vivo_despues_de_un_term(self):
+        # AC-074.2. Atrapa: un `log stream` huérfano cuando `gate.sh` (o quien sea) corta `--trazar` con TERM
+        # en mitad de la corrida: queda vivo, leyendo el log del sistema, sin dueño.
+        listo = os.path.join(self.a.bin, "listo")
+        p = subprocess.Popen([sys.executable, SCRIPT, "--trazar", "--raiz", self.a.d, "--salida",
+                              os.path.join(self.a.bin, "term.txt"), "--", "/bin/sh", "-c", 'touch "$0"; exec sleep 60', listo],
+                             cwd=self.a.d, env=_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        fin = time.monotonic() + 60
+        while not os.path.exists(listo) and p.poll() is None and time.monotonic() < fin:
+            time.sleep(0.1)
+        self.assertTrue(os.path.exists(listo), "la corrida no arrancó")
+        vivos = lambda: [l for l in subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True).stdout.splitlines()
+                         if "log stream" in l and self.a.d in l]
+        self.assertEqual(len(vivos()), 1, "el stream está abierto durante la corrida")
+        p.terminate()
+        p.communicate(timeout=60)
+        self.assertEqual(vivos(), [], "ningún `log stream` queda vivo")
 
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
     def test_trazar_registra_cuantos_tests_corrio_ctest(self):
