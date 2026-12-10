@@ -420,7 +420,7 @@ AUDITORIA = {
     "cpp-tests-macos": {
         # medido: 1 carpeta de 569 rutas; deps 534, inputs 319, traza 295 en caliente, 630 en frío; el mínimo caza un sandbox que no hereda, ≈ 0
         # traza-tests (lecturas de los ejecutables que ctest registra en el build dir):
-        # medido 64 de 332 en caliente (traza4; las otras 267 son de python: check-windows-not-run.py)
+        # medido 65 de 334 en caliente con `log stream` (2026-12-10; el resto lo leen python, cmake, ctest, ninja y git)
         "carpetas": (("suite de host", "audio/src/main/cpp/tests/build", 1, 300),),
         "minimos": {"ninja-deps": 300, "ninja-inputs": 190, "traza": 200, "traza-tests": 30},
         # medido: ctest corrió 2481 tests (2026-12-08); un comando que filtra o compila sin correr queda debajo
