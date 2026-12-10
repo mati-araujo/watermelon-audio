@@ -337,6 +337,20 @@ else
     FAIL=$(( FAIL + 1 ))
 fi
 
+# El emisor de verdad, corrido: gate.sh y build-harness.sh en un clon con los pasos caros en stubs y un
+# `xcrun` falso que lleva el estado de sus simuladores (AC-074.2 y AC-074.12): el simulador propio y por
+# UDID, borrado por todos los caminos de salida, la auditoria de cada celda, el arbol limpio con skip-worktree.
+# Es un test unittest aparte (scripts/test-gate-stubs.py) porque arma su propio clon; aca se lo invoca.
+printf '\n== gate.sh en stubs (simulador propio, auditoria por celda, arbol limpio) ==\n'
+if python3 "$REPO_ROOT/scripts/test-gate-stubs.py" > "$WORK/gate-stubs.log" 2>&1; then
+    printf '  ok    %s\n' "$(grep -E '^Ran [0-9]+ tests' "$WORK/gate-stubs.log" | head -1)"
+    PASS=$(( PASS + 1 ))
+else
+    printf '  FALLO test-gate-stubs.py\n'
+    tail -n 60 "$WORK/gate-stubs.log" | sed 's/^/        /'
+    FAIL=$(( FAIL + 1 ))
+fi
+
 printf '\n== caso positivo ==\n'
 for gate in ios build cpp-tests-macos; do
     expect true "$(verify "$BASE" "$gate")" "atestacion valida, gate $gate" "$(logpath "$BASE" "$gate")"
