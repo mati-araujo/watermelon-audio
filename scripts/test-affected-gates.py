@@ -1732,6 +1732,30 @@ class TestAuditoria(unittest.TestCase):
         _, lecturas = modulo().leer_traza(salida)
         self.assertEqual([r for r, quienes in lecturas.items() if "head" in quienes], [], sorted(lecturas))
 
+    def test_una_centinela_se_descarta_solo_si_coinciden_pid_proceso_y_ruta(self):
+        # AC-074.2. Atrapa: descartar por pid solo (el sistema reutiliza pids: una lectura REAL de la suite con el
+        # pid de una centinela ya terminada se perdería de la traza) o por nombre o ruta solos.
+        m = modulo()
+        raiz = os.path.realpath(self.a.d)
+        git = os.path.join(raiz, ".git")
+        casos = [("la centinela", ("head", 11, git), True),
+                 ("otro pid", ("head", 12, git), False),
+                 ("otro proceso con su pid", ("cat", 11, git), False),
+                 ("otra ruta con su pid y proceso", ("head", 11, os.path.join(raiz, "src", "a.cpp")), False),
+                 ("dentro de .git, no .git", ("head", 11, os.path.join(git, "config")), False),
+                 ("un .git de otra raíz", ("head", 11, os.path.join(os.path.dirname(raiz), "otra", ".git")), False)]
+        for nombre, lectura, esperado in casos:
+            with self.subTest(caso=nombre):
+                self.assertEqual(esperado, m._es_centinela(lectura, {11}, raiz))
+
+    def test_el_resumen_dice_que_log_stream_puede_perder_lecturas_sin_avisar(self):
+        # AC-074.2. Atrapa: un verde de la traza que calla que `log stream` pierde alguna lectura sin avisar
+        # (medido: 392 a 400 de 400): parece más fuerte de lo que es.
+        d = self.aud("cpp-tests-macos", "--traza", self.a.traza())
+        por = " | ".join(d["celdas"][0]["no_cubre"])
+        self.assertIn("log stream", por)
+        self.assertIn("sin avisar", por)
+
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
     def test_muchos_procesos_cortos_con_una_lectura_cada_uno_se_ven_casi_todos(self):
         # AC-074.2. Atrapa: la traza que pierde la lectura de un proceso que termina enseguida (`log show`
