@@ -19,6 +19,11 @@
 # El archivo es de quien corre el gate; el repo no lo lee (MINI-056 D3).
 # GATE_TIMINGS_DATE / GATE_TIMINGS_SHA, opcionales, fijan esas dos columnas.
 #
+# EL SIMULADOR ES PROPIO (AC-074.12). Cuando corre `ios`, este script crea el suyo (`wma-gate-<pid>-...`),
+# lo usa por UDID —Gradle y build-harness.sh incluidos— y lo apaga y borra al salir por cualquier camino
+# (verde, rojo, Ctrl-C, TERM, HUP, techo global). No apaga ni mata nada que no haya creado: otras
+# sesiones comparten esta maquina. Cada celda termina con `affected-gates.py --auditar` (AC-074.2).
+#
 # LO QUE NO CORRE, y por que: los tres jobs de ubuntu (`cpp-tests`,
 # `cpp-tests-asan`, `cpp-tests-tsan`) NUNCA se atestan y siempre corren en el
 # CI. Suman 695 s de runner, corren en paralelo y jamas estan en el camino
@@ -90,8 +95,20 @@ esac
 START_EPOCH="$(date +%s)"
 STEP_FILE="$(mktemp "${TMPDIR:-/tmp}/wma-gate.XXXXXX")"
 HEARTBEAT_PID=""
-SIM_UDID=""
 FAILED_STEP=""
+LAST_RC=0
+STEP_LIMIT=""
+CLEANING=0
+LOG_DIR="${TMPDIR:-/tmp}"
+TRAZA_DIR=""
+
+# El simulador PROPIO (AC-074.12). El gate no toca ninguno que no haya creado el: otras sesiones
+# comparten esta maquina y sus simuladores no son nuestros. El nombre lleva el pid y algo unico para
+# que una corrida muerta que dejo el suyo se pueda reconocer (y nombrar, nunca borrar) despues.
+SIM_DEVICE_TYPE="com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
+SIM_NAME="wma-gate-$$-$(date +%s)-$RANDOM"
+SIM_SEQ=0
+SIM_UDID=""
 
 # Un archivo por gate con "label<TAB>segundos<TAB>rc".
 RESULTS="$(mktemp "${TMPDIR:-/tmp}/wma-gate-results.XXXXXX")"
@@ -108,11 +125,58 @@ else
     [ -n "$(git status --porcelain --untracked-files=normal 2>/dev/null)" ] && TIMINGS_SHA="$TIMINGS_SHA+sucio"
 fi
 
+# Los descendientes de un pid, los mas hondos primero. Sale de `ps` y no de `jobs` porque el paso
+# que cuelga es un nieto (gradle, xcrun, el stub) y `kill` sobre la subshell no lo alcanza.
+descendants() {
+    ps -A -o pid= -o ppid= 2>/dev/null | awk -v root="$1" '
+        function walk(p,   n, a, i) { n = split(kid[p], a, " "); for (i = 1; i <= n; i++) { walk(a[i]); print a[i] } }
+        { kid[$2] = kid[$2] " " $1 }
+        END { walk(root) }'
+}
+
+# Mata SOLO lo que arranco esta corrida. TERM primero, KILL a lo que siga vivo un segundo despues.
+kill_descendants() {
+    local pids
+    pids="$(descendants $$)"
+    [ -n "$pids" ] || return 0
+    local p i=0 vivos=1
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null
+    while [ "$vivos" -eq 1 ] && [ "$i" -lt 10 ]; do
+        vivos=0
+        for p in $pids; do kill -0 "$p" 2>/dev/null && vivos=1; done
+        [ "$vivos" -eq 1 ] && sleep 0.2
+        i=$(( i + 1 ))
+    done
+    # shellcheck disable=SC2086
+    [ "$vivos" -eq 1 ] && kill -9 $pids 2>/dev/null
+    return 0
+}
+
+# Sale por cualquier camino (verde, rojo, INT, TERM, HUP, techo global): mata lo que arranco y borra
+# su simulador. Un `kill -9` al gate no pasa por aca; eso lo nombra la corrida siguiente (huerfanos).
 cleanup() {
-    [ -n "$HEARTBEAT_PID" ] && kill "$HEARTBEAT_PID" 2>/dev/null
+    local rc=$?
+    CLEANING=1
+    kill_descendants
+    HEARTBEAT_PID=""
+    delete_own_sim
     rm -f "$STEP_FILE" "$RESULTS"
+    [ -n "$TRAZA_DIR" ] && rm -rf "$TRAZA_DIR"
+    exit "$rc"
 }
 trap cleanup EXIT
+
+# Un trap sólo corre cuando el comando en curso termina, salvo que el script este en `wait`:
+# por eso cada paso va en segundo plano (ver `step`).
+on_signal() {
+    [ "$CLEANING" -eq 1 ] && return 0
+    printf '\n!! señal %s — abortando, matando los pasos y borrando el simulador propio\n' "$1" >&2
+    exit "$2"
+}
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal HUP 129' HUP
 
 say() { printf '\n\033[1m=== %s\033[0m\n' "$*"; }
 
@@ -165,7 +229,9 @@ run_with_timeout() {
             sleep 1
             waited=$(( waited + 1 ))
         done
-        kill -9 "$pid" 2>/dev/null
+        # El paso puede ser una funcion (corre en una subshell): matar sólo su pid dejaba a su hijo vivo.
+        # shellcheck disable=SC2046
+        kill -9 $(descendants "$pid") "$pid" 2>/dev/null
     ) &
     local watcher=$!
     wait "$pid" 2>/dev/null
@@ -183,13 +249,18 @@ step() {
     local gate="$1" label="$2"; shift 2
     printf '%s / %s' "$gate" "$label" > "$STEP_FILE"
     printf '  → %-24s ' "$label"
-    local t0 t1 rc
+    local t0 t1 rc pid log="$LOG_DIR/wma-gate-${gate}-${label}.log"
     t0="$(date +%s)"
+    # En segundo plano y con `wait`: un trap (INT, TERM, HUP, el techo global) corre en el acto,
+    # no cuando el paso se digne a terminar. Y el paso queda como descendiente que cleanup mata.
     if [ -n "${GATE_VERBOSE:-}" ]; then
-        "$@"; rc=$?
+        "$@" &
     else
-        "$@" > "/tmp/wma-gate-${gate}-${label}.log" 2>&1; rc=$?
+        "$@" > "$log" 2>&1 &
     fi
+    pid=$!
+    wait "$pid"; rc=$?
+    LAST_RC="$rc"
     t1="$(date +%s)"
     printf '%s\t%s\t%s\n' "$gate:$label" "$(( t1 - t0 ))" "$rc" >> "$RESULTS"
     if [ -n "${GATE_TIMINGS_FILE:-}" ]; then
@@ -200,10 +271,11 @@ step() {
         printf 'ok  %ss\n' "$(( t1 - t0 ))"
     else
         printf 'FALLO (rc=%s, %ss)\n' "$rc" "$(( t1 - t0 ))"
-        printf '     log: /tmp/wma-gate-%s-%s.log\n' "$gate" "$label"
+        printf '     log: %s\n' "$log"
         # La cola del log: en un contenedor /tmp muere con el, y el motivo del rojo con el.
-        [ -z "${GATE_VERBOSE:-}" ] && tail -n 25 "/tmp/wma-gate-${gate}-${label}.log" | sed 's/^/     | /'
-        [ "$rc" -eq 124 ] && printf '     (venció el timeout de %ss)\n' "$SIMCTL_TIMEOUT"
+        [ -z "${GATE_VERBOSE:-}" ] && tail -n 25 "$log" | sed 's/^/     | /'
+        # El techo que vencio es el del paso (sim_step lo fija), no el de simctl.
+        [ "$rc" -eq 124 ] && [ -n "$STEP_LIMIT" ] && printf '     (venció el timeout de %ss)\n' "$STEP_LIMIT"
         FAILED_STEP="$gate:$label"
         return 1
     fi
@@ -212,6 +284,13 @@ step() {
 # --- precondiciones --------------------------------------------------------
 
 say "precondiciones"
+
+# D48 — `git status` no ve un archivo con skip-worktree (S) ni assume-unchanged (minuscula en
+# `ls-files -v`): el digest sale del indice y lo compilado sale del arbol, y con uno de esos dos
+# marcados pueden ser contenidos distintos. Para toda corrida que atesta, cuenta como arbol sucio.
+hidden_changes() {
+    git ls-files -v | awk '/^[a-zS] / { print "  " $0 }'
+}
 
 if [ -z "$ONLY" ] && [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
     cat >&2 <<'EOF'
@@ -224,6 +303,17 @@ distinto de lo que se pushea: commitea (o stashea) y volve a correr.
 Para iterar sin atestar: bash scripts/gate.sh --only <gate>
 EOF
     git status --short >&2
+    exit 1
+fi
+
+if [ -z "$ONLY" ] && [ -n "$(hidden_changes)" ]; then
+    cat >&2 <<'EOF'
+Hay archivos con skip-worktree o assume-unchanged: `git status` no los ve, y cuentan como
+arbol sucio. El digest sale del INDICE y los gates compilan el ARBOL; con un archivo asi
+marcado pueden ser dos contenidos distintos y la atestacion firmaria uno que no se probo.
+Desmarcalos (git update-index --no-skip-worktree / --no-assume-unchanged <archivo>) y volve a correr:
+EOF
+    hidden_changes >&2
     exit 1
 fi
 
@@ -291,29 +381,91 @@ else
 EOF
 fi
 
-# Higiene de simulador. CoreSimulator acumula estado ENTRE SESIONES en una
-# maquina de desarrollo, cosa que un runner del CI nunca sufre porque arranca
-# limpio siempre. Sin esto, tres operaciones de simctl seguidas se colgaron.
-sim_hygiene() {
-    say "higiene de simulador"
-    pkill -f 'simctl spawn' 2>/dev/null
-    simctl shutdown all >/dev/null 2>&1
-    printf '  simuladores apagados\n'
+# El simulador propio (AC-074.12, D38). CoreSimulator acumula estado ENTRE SESIONES en una maquina de
+# desarrollo, cosa que un runner del CI nunca sufre: sin higiene, tres operaciones de simctl seguidas
+# se colgaron. La cura ya no es apagar todo: este gate crea SU simulador, lo usa por UDID y lo borra al
+# salir. Lo unico que hace sin UDID propio es LEER (`simctl list`) y crear.
+
+# Un simulador `wma-gate-*` de una corrida muerta (un SIGKILL no pasa por el trap): se NOMBRA con su
+# comando de borrado y no se borra, porque borrar por nombre es tocar un UDID que no es de esta corrida.
+# Si el pid del nombre sigue vivo es otra sesion corriendo su gate: no es un huerfano.
+sim_orphans() {
+    local name udid pid found=0 listado
+    listado="$(simctl list devices -j 2>/dev/null | python3 -c '
+import json, re, sys
+for devs in json.load(sys.stdin)["devices"].values():
+    for d in devs:
+        if re.match(r"wma-gate-\d+-", d["name"]):
+            print(d["name"] + "\t" + d["udid"])' 2>/dev/null)"
+    while IFS="$(printf '\t')" read -r name udid; do
+        [ -n "$udid" ] || continue
+        pid="${name#wma-gate-}"; pid="${pid%%-*}"
+        kill -0 "$pid" 2>/dev/null && continue
+        [ "$found" -eq 0 ] && say "simuladores huerfanos de corridas muertas (no se borran)"
+        found=1
+        printf '  %s (%s)\n    para borrarlo: xcrun simctl delete %s\n' "$name" "$udid" "$udid"
+    done <<<"$listado"
 }
 
-boot_simulator() {
-    SIM_UDID="$(xcrun simctl list devices available -j 2>/dev/null | python3 -c '
-import json,sys
-d=json.load(sys.stdin)["devices"]
-print(next((x["udid"] for v in d.values() for x in v if "iPhone" in x["name"]), ""))')"
+# El runtime iOS del pin si esta instalado; si no, el mas nuevo observado (el gate corre igual, sin atestar).
+sim_runtime_id() {
+    simctl list runtimes -j 2>/dev/null | python3 -c '
+import json, sys
+pin = json.load(open(sys.argv[1])).get("simulator_runtime", "")
+rs = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS" and r["isAvailable"]]
+rs.sort(key=lambda r: [int(x) for x in r["version"].split(".")])
+elegidos = [r for r in rs if r["version"] == pin] or rs[-1:]
+print(elegidos[0]["identifier"] if elegidos else "")' "$PINS" 2>/dev/null
+}
+
+sim_colgado() {
+    cat >&2 <<EOF
+
+  CoreSimulator no responde.
+  El gate NO lo reinicia: eso apagaria los simuladores de TODAS las sesiones de esta maquina,
+  y esa decision es de quien la corre. Si estas seguro de que ninguna otra sesion los usa:
+
+    killall -9 com.apple.CoreSimulator.CoreSimulatorService
+
+  y volve a correr el gate. (El simulador propio, $SIM_NAME, se borra solo al salir.)
+EOF
+}
+
+# Crea, enciende y deja listo el simulador propio. SIM_UDID queda con el UDID.
+new_simulator() {
+    local runtime
+    SIM_SEQ=$(( SIM_SEQ + 1 ))
+    runtime="$(sim_runtime_id)"
+    if [ -z "$runtime" ]; then
+        printf '  no hay ningun runtime de iOS disponible en este Xcode\n' >&2
+        return 1
+    fi
+    SIM_UDID="$(simctl create "$SIM_NAME-$SIM_SEQ" "$SIM_DEVICE_TYPE" "$runtime" 2>/dev/null | tail -n 1)"
     if [ -z "$SIM_UDID" ]; then
-        printf '  no hay ningun iPhone disponible en este Xcode\n' >&2
+        printf '  no se pudo crear el simulador propio (%s, %s)\n' "$SIM_DEVICE_TYPE" "$runtime" >&2
+        sim_colgado
         return 1
     fi
     simctl boot "$SIM_UDID" >/dev/null 2>&1
-    simctl bootstatus "$SIM_UDID" -b >/dev/null 2>&1 || return 1
-    export SIM_UDID
-    printf '  simulador listo: %s\n' "$SIM_UDID"
+    if ! simctl bootstatus "$SIM_UDID" -b >/dev/null 2>&1; then
+        printf '  el simulador propio %s no termino de encender\n' "$SIM_UDID" >&2
+        sim_colgado
+        return 1
+    fi
+    printf '  simulador propio listo: %s\n' "$SIM_UDID"
+}
+
+delete_own_sim() {
+    [ -n "$SIM_UDID" ] || return 0
+    local udid="$SIM_UDID"
+    simctl shutdown "$udid" >/dev/null 2>&1
+    if simctl delete "$udid" >/dev/null 2>&1; then
+        SIM_UDID=""
+        return 0
+    fi
+    printf '\n  no se pudo borrar el simulador propio. Para borrarlo a mano: xcrun simctl delete %s\n' "$udid" >&2
+    SIM_UDID=""
+    return 1
 }
 
 # --- los gates -------------------------------------------------------------
@@ -418,9 +570,17 @@ gate_guardrails() {
     step guardrails artifact-diff-self python3 scripts/diff-published-artifact.py --self-test || return 1
 }
 
+# AC-074.2 (D39) — cada celda termina auditada: sus exclusiones contra lo que de verdad lee. Todo rc != 0
+# es rojo (D34: 1 es «rojo», 2 es uso y 3 es «no se pudo»; ninguno vale como verde).
+run_audit() { python3 scripts/affected-gates.py --auditar "$@"; }
+
 gate_cpp_tests_macos() {
     say "cpp-tests-macos — la suite bajo Apple clang + libc++"
-    step cpp-tests-macos suite    bash scripts/run-cpp-tests.sh || return 1
+    # La suite corre UNA vez, bajo --trazar, y esa traza es la que se audita. La traza va FUERA del repo
+    # y nada la toca entre que termina la suite y la auditoria: si el arbol cambia, la huella la invalida.
+    TRAZA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wma-gate-traza.XXXXXX")"
+    step cpp-tests-macos suite    python3 scripts/affected-gates.py --trazar --salida "$TRAZA_DIR/suite.traza" -- bash scripts/run-cpp-tests.sh || return 1
+    step cpp-tests-macos audit    run_audit cpp-tests-macos --traza "$TRAZA_DIR/suite.traza" || return 1
 }
 
 gate_windows_cross() {
@@ -432,6 +592,7 @@ gate_windows_cross() {
     step windows-cross objects    python3 scripts/windows-cross/check.py || return 1
     # AC-061.5: la DLL Release (-O3, -Werror, -static), con sus exports e imports verificados.
     step windows-cross dll        python3 scripts/windows-cross/check.py --dll || return 1
+    step windows-cross audit      run_audit windows-cross || return 1
 }
 
 gate_ios() {
@@ -448,8 +609,12 @@ gate_ios() {
 
     step ios compile-kotlin       ./gradlew :audio:compileKotlinIosArm64 :audio:compileKotlinIosSimulatorArm64 || return 1
 
-    boot_simulator || return 1
-    sim_step ios sim-test         ./gradlew :audio:iosSimulatorArm64Test || return 1
+    # AC-074.12 — el source set COMPARTIDO iosMain: ni este gate ni el CI lo compilaban, y es lo que
+    # compila un consumidor KMP con targets iOS. Los compile de arriba son por target.
+    step ios compile-iosmain      ./gradlew :audio:compileIosMainKotlinMetadata || return 1
+
+    new_simulator || return 1
+    sim_step ios sim-test         sim_test_cmd || return 1
 
     # EL XCFRAMEWORK NO VA ACA, y es deliberado (2026-08-05). En `ci.yml` sus dos
     # pasos corren SOLO fuera de `pull_request`, asi que el gate tampoco los
@@ -477,27 +642,40 @@ gate_ios() {
     #
     # `scripts/test-attestation.sh` tiene el guardian de paridad: si el paso
     # vuelve al camino de PR de ci.yml sin volver aca, falla.
-    sim_step ios harness          bash scripts/build-harness.sh --ios-only || return 1
+    sim_step ios harness          harness_cmd || return 1
+
+    step ios audit                run_audit ios || return 1
 }
 
-# Un paso que toca el simulador: con techo de tiempo, y con UN reintento despues
-# de resetear CoreSimulator. El reintento no es optimismo — es la unica cura
-# medida: con CoreSimulator podrido las operaciones cuelgan indefinidamente, y
-# despues de `shutdown all` + matar el servicio el boot entero pasa a tardar
-# 15,8 s. Un solo reintento: si vuelve a colgarse, el gate es rojo y el CI corre
-# entero, que es el default seguro.
+# Los pasos que tocan el simulador leen SIM_UDID al ARRANCAR (no al definirse): el reintento los vuelve a
+# correr con el simulador nuevo. El UDID viaja como argumento (Gradle) y como variable de ese solo comando
+# (el harness), nunca exportado: lo demas que corre el gate no tiene que verlo.
+sim_test_cmd() { ./gradlew :audio:iosSimulatorArm64Test "-Pwma.simulatorUdid=$SIM_UDID"; }
+harness_cmd()  { WMA_SIMULATOR_UDID="$SIM_UDID" bash scripts/build-harness.sh --ios-only; }
+
+# Un paso que toca el simulador: con techo de tiempo, y con UN reintento sobre un simulador NUEVO. El
+# reintento no es optimismo: con CoreSimulator podrido las operaciones cuelgan indefinidamente y un
+# simulador recien creado sale del mal estado del anterior. Ya no se resetea el servicio (apagaria los
+# simuladores de otras sesiones): se borra el propio y se crea otro. Un solo reintento: si vuelve a
+# colgarse, el gate es rojo y el CI corre entero, que es el default seguro.
 sim_step() {
     local gate="$1" label="$2"; shift 2
+    STEP_LIMIT="$SIM_STEP_TIMEOUT"
     if step "$gate" "$label" run_with_timeout "$SIM_STEP_TIMEOUT" "$@"; then
+        STEP_LIMIT=""
         return 0
     fi
-    printf '     el paso toca el simulador y no cerro — resetenado CoreSimulator y reintentando UNA vez\n'
-    pkill -f 'simctl (launch|install|terminate|spawn)' 2>/dev/null
-    simctl shutdown all >/dev/null 2>&1
-    killall -9 com.apple.CoreSimulator.CoreSimulatorService >/dev/null 2>&1
-    sleep 5
-    boot_simulator || return 1
+    printf '     el paso toca el simulador y no cerro — borrando el simulador propio y reintentando UNA vez con otro\n'
+    delete_own_sim
+    if ! new_simulator; then
+        STEP_LIMIT=""
+        return 1
+    fi
     step "$gate" "$label-retry" run_with_timeout "$SIM_STEP_TIMEOUT" "$@"
+    local rc=$?
+    [ "$rc" -ne 0 ] && [ "$LAST_RC" -eq 124 ] && sim_colgado
+    STEP_LIMIT=""
+    return "$rc"
 }
 
 gate_build() {
@@ -534,6 +712,8 @@ gate_build() {
     # assemble-release. El --self-test primero.
     step build release-flags-self python3 scripts/check-release-flags.py --self-test || return 1
     step build release-flags      python3 scripts/check-release-flags.py || return 1
+
+    step build audit              run_audit build || return 1
 }
 
 gate_sanitizers() {
@@ -556,12 +736,15 @@ start_heartbeat
 # dejaba el huerfano de 45 min sosteniendo el stdout del gate. Y `>/dev/null`
 # porque no escribe una sola linea a stdout —su aviso va a stderr—, asi que
 # ademas le sacamos la posibilidad estructural de retener el pipe.
-( nap "$GLOBAL_TIMEOUT"; printf '\n!! el gate supero el techo global de %ss — abortando\n' "$GLOBAL_TIMEOUT" >&2; kill -9 $$ 2>/dev/null ) >/dev/null &
+#
+# Manda TERM, no `kill -9`: un SIGKILL se salta el trap y deja el simulador propio vivo y los pasos
+# huerfanos. Con TERM el trap mata a los descendientes, borra el simulador y sale con rc != 0.
+( nap "$GLOBAL_TIMEOUT"; printf '\n!! el gate supero el techo global de %ss — abortando\n' "$GLOBAL_TIMEOUT" >&2; kill -TERM $$ 2>/dev/null ) >/dev/null &
 GLOBAL_WATCHER=$!
 
-# Higiene de simulador sólo si el gate la necesita: windows-cross corre en un contenedor.
+# Los huerfanos de corridas muertas, sólo si el gate va a usar simulador: windows-cross corre en un contenedor.
 if [ -z "$ONLY" ] || [ "$ONLY" = "ios" ]; then
-    sim_hygiene
+    sim_orphans
 fi
 
 RC=0
@@ -639,6 +822,8 @@ say "atestacion"
 # existiera el camino rapido.
 DIGEST="$(python3 scripts/gate-digest.py)"
 DIRT="$(git status --porcelain --untracked-files=normal)"
+HIDDEN="$(hidden_changes)"
+[ -n "$HIDDEN" ] && DIRT="$DIRT${DIRT:+$'\n'}$HIDDEN"
 
 DRIFT=""
 if [ -z "$DIGEST_T0" ]; then
@@ -657,7 +842,7 @@ if [ -n "$DRIFT" ]; then
         printf '  al arrancar : %s\n' "$DIGEST_T0" >&2
         printf '  ahora       : %s\n' "$DIGEST" >&2
     fi
-    [ -n "$DIRT" ] && git status --short >&2
+    [ -n "$DIRT" ] && { git status --short >&2; [ -n "$HIDDEN" ] && printf '%s\n' "$HIDDEN" >&2; }
     cat >&2 <<'EOF'
 
 Los gates corrieron sobre el contenido que habia al arrancar, asi que atestar el
