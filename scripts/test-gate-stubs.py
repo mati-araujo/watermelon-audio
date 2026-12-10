@@ -1176,6 +1176,17 @@ def valido_para_el_ci(c, gate):
     return "valid=true" in _leer(salida)
 
 
+def valido_en_head(c, gate):
+    """Lo mismo, pero sobre el HEAD COMMITEADO y no sobre el disco: lo que el CI ve de un PR si el archivo quedó sin commitear."""
+    destino = os.path.join(c.dir, "head-%s-%d" % (gate, len(os.listdir(c.dir))))
+    subprocess.run(["git", "clone", "-q", c.raiz, destino], check=True, capture_output=True)
+    salida = destino + ".out"
+    open(salida, "w").close()
+    subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=destino, capture_output=True, text=True,
+                   env=dict(os.environ, GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME="pull_request"))
+    return "valid=true" in _leer(salida)
+
+
 class BaseAtestacion(Base):
     def rama(self, archivos):
         """Un clon cuya rama (un commit sobre origin/master) toca `archivos`."""
@@ -1328,6 +1339,33 @@ class TestAfectados(BaseAtestacion):
                 self.assertIn("el resto de los campos viejos queda intacto", r.salida)
                 for gate in ("ios", "build", "cpp-tests-macos"):
                     self.assertEqual(gate != celda, valido_para_el_ci(c, gate), "%s con %s roja (%s)" % (gate, celda, nombre))
+
+    def test_el_quito_de_gates_dice_que_el_CI_sigue_con_HEAD_si_el_archivo_quedo_sin_commitear_AC_074_4(self):
+        # AC-074.4 (D53). Bug: «el CI ya no da esa celda por probada» con el archivo sin commitear (--no-amend, --only):
+        # el CI lee el HEAD, donde `gates[celda]` sigue en pass, y el mensaje prometía lo contrario.
+        def completa(c):
+            c.plan("run-cpp-tests.sh", "", "fail")
+            return c.correr("--no-amend"), "cpp-tests-macos"
+
+        def only(c):
+            c.plan("gradlew", "iosSimulatorArm64Test", "fail")
+            return c.correr("--only", "ios"), "ios"
+
+        def enmendada(c):
+            c.plan("run-cpp-tests.sh", "", "fail")
+            return c.correr(), "cpp-tests-macos"
+
+        for nombre, correr, commiteado in (("completa --no-amend", completa, False), ("--only", only, False), ("completa", enmendada, True)):
+            with self.subTest(modo=nombre):
+                c = self.rama(CPP_NUEVO)
+                self.assertEqual(0, c.correr().rc)
+                r, celda = correr(c)
+                self.assertNotEqual(0, r.rc, r.salida[-3000:])
+                self.assertIn("Quito gates[%s] de los campos viejos" % celda, r.salida)
+                self.assertEqual(commiteado, "el CI ya no da esa celda por probada" in r.salida, r.salida[-1500:])
+                self.assertEqual(not commiteado, "sigue decidiendo con el de HEAD" in r.salida, r.salida[-1500:])
+                self.assertFalse(valido_para_el_ci(c, celda), "el disco ya no la prueba")
+                self.assertEqual(not commiteado, valido_en_head(c, celda), "lo que el CI ve en el HEAD commiteado de %s" % nombre)
 
     def test_una_roja_con_el_digest_viejo_de_otro_contenido_no_quita_nada_AC_074_4(self):
         # AC-074.4 (D53). Bug: quitar `gates[celda]` de una prueba que no es de este contenido, o decirlo igual.

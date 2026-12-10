@@ -1345,7 +1345,11 @@ if [ -f "$WORK_DIR/registrar.err" ]; then
 fi
 quito_gates() {
     [ -n "$GATES_QUITADOS" ] || return 0
-    printf ' Quito gates[%s] de los campos viejos: el CI ya no da esa celda por probada; el resto de los campos viejos queda intacto.' "$GATES_QUITADOS"
+    if [ "$AMENDADO" -eq 1 ]; then
+        printf ' Quito gates[%s] de los campos viejos: el CI ya no da esa celda por probada; el resto de los campos viejos queda intacto.' "$GATES_QUITADOS"
+    else
+        printf ' Quito gates[%s] de los campos viejos, pero el archivo quedo sin commitear: el CI sigue decidiendo con el de HEAD; el resto de los campos viejos queda intacto.' "$GATES_QUITADOS"
+    fi
 }
 
 # Lo que paso con la atestacion en una corrida roja, dicho como fue: «se atesto igual» sólo si se atesto.

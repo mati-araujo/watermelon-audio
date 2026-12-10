@@ -449,6 +449,12 @@ MUTANTES = [
     ("el rojo de la creación del simulador la nombra (punto 10)", "el rojo queda atribuido al paso anterior", GATE,
      [('    new_simulator || { FAILED_STEP="ios:simulador-propio"; return 1; }', "    new_simulator || return 1")],
      [REV + "test_si_falla_la_creacion_del_simulador_el_rojo_la_nombra_y_no_a_otro_paso_AC_074_12"]),
+    ("el quito de gates dice la verdad del archivo (D53, punto 1)", "siempre «el CI ya no da esa celda por probada»", GATE,
+     [('    if [ "$AMENDADO" -eq 1 ]; then\n        printf \' Quito', '    if true; then\n        printf \' Quito')],
+     [AFE + "test_el_quito_de_gates_dice_que_el_CI_sigue_con_HEAD_si_el_archivo_quedo_sin_commitear_AC_074_4"]),
+    ("el quito de gates dice la verdad del archivo (D53, punto 1)", "nunca dice que el CI ya no la da por probada", GATE,
+     [('    if [ "$AMENDADO" -eq 1 ]; then\n        printf \' Quito', '    if false; then\n        printf \' Quito')],
+     [AFE + "test_el_quito_de_gates_dice_que_el_CI_sigue_con_HEAD_si_el_archivo_quedo_sin_commitear_AC_074_4"]),
 ]
 
 
