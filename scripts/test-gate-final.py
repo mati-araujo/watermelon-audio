@@ -876,6 +876,7 @@ class TestVeredictoCli(Entorno):
         # AC-074.6: sólo rc 1 es «no vigente»; un rc 3 que imprime lo mismo es «no se pudo leer».
         _, _, _, md = self.veredicto(self.needs(res={"ios": "skipped"}), att={"ios": [3, "no vigente: x"]})
         self.assertIn("no se pudo leer", [l for l in md.splitlines() if l.startswith("| ios ")][0])
+        os.remove(os.path.join(self.tmp, "resumen.md"))
         _, _, _, md = self.veredicto(self.needs(res={"ios": "skipped"}), att={"ios": [1, "no vigente: x"]})
         self.assertNotIn("no se pudo leer", [l for l in md.splitlines() if l.startswith("| ios ")][0])
 
