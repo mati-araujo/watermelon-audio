@@ -165,6 +165,7 @@ fi
 START_EPOCH="$(date +%s)"
 STEP_FILE="$(mktemp "${TMPDIR:-/tmp}/wma-gate.XXXXXX")"
 HEARTBEAT_PID=""
+PASO_PID=""      # el hijo directo en curso (un paso, una llamada con techo): lo unico que se mata si `ps` no lista
 FAILED_STEP=""
 LAST_RC=0
 RC=0
@@ -212,10 +213,15 @@ descendants() {
         END { walk(root) }'
 }
 
-# Mata SOLO lo que arranco esta corrida. TERM primero, KILL a lo que siga vivo un segundo despues.
+# Mata SOLO lo que arranco esta corrida. TERM primero, KILL a lo que siga vivo un segundo despues. Si `ps` no pudo
+# listar (no es lo mismo que «no hay descendientes»), cae al hijo directo, cuyo pid el gate ya conoce (PASO_PID), y lo dice.
 kill_descendants() {
-    local pids
-    pids="$(descendants $$)"
+    local pids rc
+    pids="$(descendants $$)"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+        pids="$PASO_PID"
+        printf '\n!! `ps` no pudo listar los descendientes: sólo se mata al hijo directo (pid %s); lo que haya lanzado ese paso puede seguir vivo\n' "${pids:-ninguno}" >&2
+    fi
     [ -n "$pids" ] || return 0
     local p i=0 vivos=1
     # shellcheck disable=SC2086
@@ -275,13 +281,15 @@ avisar_ps_mudo() {
 }
 
 # Duerme `$1` s en tajadas de 1 s y se retira (rc 1) en cuanto el gate (`$2`) deja de ser el padre de la subshell `$3`.
+# El plazo se mide por reloj (`SECONDS`, sin llamar a `date`) y no por cantidad de tajadas: un `ps` lento o con
+# reintentos estiraria cada una y el techo con ellas.
 # Tajadas y no un `sleep` largo: `kill` sobre la subshell no mata a su `sleep` hijo, que queda huerfano con el stdout
 # del script y sostiene el pipe hasta vencer (medido: 45 min colgados tras un gate verde de 2m37s).
 # Si `ps` esta mudo no se retira: sigue durmiendo, salvo que el pid del gate ya no exista (un SIGKILL al gate con `ps`
 # roto no los deja vivos para siempre).
 nap_de_hijo() {
-    local left="$1"
-    while [ "$left" -gt 0 ]; do
+    local fin=$(( SECONDS + $1 ))
+    while [ "$SECONDS" -lt "$fin" ]; do
         padre_confirmado "$2" "$3"
         case $? in
             0) ;;
@@ -290,7 +298,6 @@ nap_de_hijo() {
                kill -0 "$2" 2>/dev/null || return 1 ;;
         esac
         sleep 1
-        left=$(( left - 1 ))
     done
 }
 
@@ -324,19 +331,26 @@ escalar_techo() {
 }
 
 # El techo global, en la subshell que lo corre: espera, manda TERM y escala. Cada señal va precedida de la comprobacion
-# de que el gate sigue siendo su padre; si `ps` no contesta, no hay señal y se dice.
+# de que el gate sigue siendo su padre. Si al vencer el techo `ps` no contesta no hay señal: se dice una vez y se
+# reintenta cada segundo hasta confirmarlo (y ahi se señala) o hasta que `kill -0` vea que el gate ya no existe.
 vigilar_techo() {
-    local gate="$1" yo
+    local gate="$1" yo avisado=0
     mi_pid "$WORK_DIR/watcher.pid"
     yo="$MI_PID"
     nap_de_hijo "$GLOBAL_TIMEOUT" "$gate" "$yo" || return 0
-    padre_confirmado "$gate" "$yo"
-    case $? in
-        0) ;;
-        1) return 0 ;;
-        *) printf '\n!! el gate supero el techo global de %ss y `ps` no contesta: no se puede confirmar que %s es el gate, asi que no se le manda ninguna señal\n' "$GLOBAL_TIMEOUT" "$gate" >&2
-           return 0 ;;
-    esac
+    while :; do
+        padre_confirmado "$gate" "$yo"
+        case $? in
+            0) break ;;
+            1) return 0 ;;
+            *) if [ "$avisado" -eq 0 ]; then
+                   avisado=1
+                   printf '\n!! el gate supero el techo global de %ss y `ps` no contesta: no se puede confirmar que %s es el gate, asi que no se le manda ninguna señal hasta poder confirmarlo (se reintenta cada segundo)\n' "$GLOBAL_TIMEOUT" "$gate" >&2
+               fi
+               kill -0 "$gate" 2>/dev/null || return 0
+               sleep 1 ;;
+        esac
+    done
     printf '\n!! el gate supero el techo global de %ss — abortando\n' "$GLOBAL_TIMEOUT" >&2
     kill -TERM "$gate" 2>/dev/null
     escalar_techo "$gate" "$yo"
@@ -415,6 +429,7 @@ run_with_timeout() {
     local secs="$1"; shift
     "$@" &
     local pid=$!
+    PASO_PID="$pid"
     (
         local waited=0
         while [ "$waited" -lt "$secs" ]; do
@@ -429,6 +444,7 @@ run_with_timeout() {
     local watcher=$!
     esperar_pid "$pid" 2>/dev/null
     local rc=$?
+    PASO_PID=""
     kill "$watcher" 2>/dev/null
     [ "$rc" -ge 128 ] && rc=124
     return "$rc"
@@ -452,7 +468,9 @@ step() {
         "$@" > "$log" 2>&1 &
     fi
     pid=$!
+    PASO_PID="$pid"
     esperar_pid "$pid"; rc=$?
+    PASO_PID=""
     LAST_RC="$rc"
     t1="$(date +%s)"
     printf '%s\t%s\t%s\n' "$gate:$label" "$(( t1 - t0 ))" "$rc" >> "$RESULTS"
