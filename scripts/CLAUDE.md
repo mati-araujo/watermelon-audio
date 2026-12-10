@@ -52,8 +52,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - El simulador es propio: `gate.sh` crea el suyo sólo si corre `ios`, lo usa por UDID y lo borra al salir por
   cualquier camino; si lo cortó una señal o el techo en pleno `create`, lo busca por su nombre (único) y lo borra por
   UDID. Nunca `shutdown all`, `killall` ni `pkill` sobre simuladores.
-- Toda llamada externa que puede colgarse (`simctl`, las herramientas observadas) se espera con `esperar_pid` (un tic
-  de USR1 por segundo: bash 3.2 pierde la señal que cae entre el fork y el `wait`) y nunca dentro de un `$(...)` en
+- Toda llamada externa que puede colgarse (`simctl`, las herramientas observadas) se espera con `esperar_pid` (sondea
+  con `kill -0` y `sleep`: bash 3.2 pierde la señal que cae entre el fork y un `wait` bloqueante) y nunca dentro de un `$(...)` en
   primer plano, que difiere el trap: la salida va a un archivo, o la observación entera a una subshell en segundo plano. Si el TERM del techo global no saca al gate, el watcher lo mata a los 10 s.
 - `run-cpp-tests.sh` deja el `LastTest.log` de la suite en `<build dir>/LastTest.suite.log` (su `ctest -N` pisa el
   original con uno vacío); `gate.sh` lee esa copia.
