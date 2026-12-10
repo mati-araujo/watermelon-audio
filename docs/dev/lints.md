@@ -95,8 +95,10 @@ Las reglas que no se ven en la tabla, y por qué:
 
 Dieciséis archivos de test leen `GeneralUser_GS.sf3` de `../NoisyPad` (o `WMA_GENERALUSER_SF3`) y se saltean si
 falta; desde un worktree `../NoisyPad` no existe. El mismo digest probaría cosas distintas, así que la celda
-guarda cuántos tests se saltearon por recurso ausente y, si el `.sf3` está, su sha256. Tras la suite, `gate.sh`
-borra antes el `LastTest.log` del build dir (para que sea el de **esta** corrida), lo lee con
+guarda cuántos tests se saltearon por recurso ausente y, si el `.sf3` está, su sha256. `run-cpp-tests.sh` copia el
+`LastTest.log` de la suite a `LastTest.suite.log` en su build dir (su `ctest -N` pisa el original con uno vacío) y
+borra la copia anterior al arrancar; `gate.sh` borra además esa copia antes de la suite (para que sea la de **esta**
+corrida), la lee con
 `gate-attestation.py salteados` y lo cruza con la salida de ctest: la suma de salteados tiene que cerrar con los
 `(Skipped)` que ctest lista. Si el log, el cruce o el `.sf3` no se pueden obtener, la celda es roja.
 
@@ -117,7 +119,11 @@ Reiniciar CoreSimulator es la cura medida de sus cuelgues, pero apaga los simula
 máquina. Por eso `gate.sh` crea el suyo (`simctl create wma-gate-<pid>-…`, con el runtime del pin), lo pasa por
 UDID a Gradle (`-Pwma.simulatorUdid`) y a `build-harness.sh` (`WMA_SIMULATOR_UDID`) y lo borra al salir por
 cualquier camino (verde, rojo, Ctrl-C, TERM, HUP, techo global). Lo crea sólo si corre `ios`. Cada paso corre en
-segundo plano con `wait` para que las señales maten sólo los descendientes propios. El reintento borra el propio y
+segundo plano y se espera con `esperar_pid` (un `wait` más un tic de USR1 por segundo: bash 3.2 pierde la señal que
+cae entre el fork y el `wait`) para que las señales maten sólo los descendientes propios; lo mismo vale para toda
+llamada externa que pueda colgarse. Si un `create` quedó a medias por una señal o por su techo, la limpieza busca el
+simulador por su nombre exacto y lo borra por UDID (reintenta unos segundos por si CoreSimulator termina después). El
+reintento borra el propio y
 crea otro. Con CoreSimulator colgado el gate da rojo con el comando manual en el mensaje. Un `kill -9` al gate
 deja un simulador huérfano: la corrida siguiente lo nombra con el comando para borrarlo y no lo borra.
 
@@ -131,8 +137,8 @@ re-chequeo del árbol antes de escribir, y que se pone rojo si se saca cada piez
   git descartables con el filtro real.
 - `python3 scripts/test-gate-stubs.py [Clase.caso]` y `python3 scripts/mutate-gate.py`: `gate.sh` en un clon con los
   pasos caros en stubs commiteados en el clon y un `PATH` con `xcrun`, `xcodebuild`, `cmake`, `ninja`, el `g++` de
-  MinGW y compañía falsos; `gate.sh` no sabe que corre así. El stub de la suite deja un `LastTest.log` y una salida
-  de ctest con la forma de los reales. Sin argumentos reparte los casos en procesos. La cabecera trae el recetario
+  MinGW y compañía falsos; `gate.sh` no sabe que corre así. El stub de la suite deja el log y una salida de ctest
+  con la forma de los reales, y reproduce el pisado del `ctest -N`. Sin argumentos reparte los casos en procesos. La cabecera trae el recetario
   para agregar uno. `mutate-gate.py` aplica una sustitución por mutante y exige que el test nombrado se ponga rojo.
 
 Cuánto tardan, medido el 2026-12-09 en la Mac de 10 núcleos con carga de 5 a 10 (con la máquina muy cargada, el

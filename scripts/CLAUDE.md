@@ -41,14 +41,22 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   aunque otra celda o los guardrails den rojo; la celda roja borra su entrada. Con deriva (digest, índice, árbol u
   ocultos) no escribe nada.
 - `digest`, `gates` y `versions` (los que lee el CI) sólo los mueve una corrida con guardrails y las cuatro celdas
-  verdes y todos los pins al día. Una corrida parcial los deja byte a byte.
+  verdes y todos los pins al día, y sin ningún otro rojo (un sanitizer, por ejemplo). Una corrida parcial o con un
+  rojo los deja byte a byte. El amend lleva **sólo** `.github/local-gate.json` (`--only`): lo que otro tenga en el
+  índice no viaja; si git add o el amend fallan, o el commit no es el árbol probado, es rojo y no dice «commiteada».
 - `--only X` no atesta ni enmienda. Si X da rojo con el árbol limpio y sin deriva, borra su entrada vigente y lo dice.
 - `gate.sh --estado [base]`: una línea por cada una de las 8 celdas. No corre nada, no escribe, no exige árbol limpio.
 - Un merge que conflictúa **sólo** en `local-gate.json`: `bash scripts/gate.sh --resolver-atestacion`, que deja el
   archivo en el índice (conserva de cada lado lo que prueba el árbol resultante), y después `git commit`.
   Nunca «tomar un lado» ni editar los marcadores. Con otro conflicto, o sin merge, se niega y no toca nada.
 - El simulador es propio: `gate.sh` crea el suyo sólo si corre `ios`, lo usa por UDID y lo borra al salir por
-  cualquier camino. Nunca `shutdown all`, `killall` ni `pkill` sobre simuladores.
+  cualquier camino; si lo cortó una señal o el techo en pleno `create`, lo busca por su nombre (único) y lo borra por
+  UDID. Nunca `shutdown all`, `killall` ni `pkill` sobre simuladores.
+- Toda llamada externa que puede colgarse (`simctl`, las herramientas observadas) corre en segundo plano y se espera
+  con `esperar_pid` (un tic de USR1 por segundo: bash 3.2 pierde la señal que cae entre el fork y el `wait`); un
+  `$(...)` en primer plano difiere el trap. Si el TERM del techo global no saca al gate, el watcher lo mata a los 10 s.
+- `run-cpp-tests.sh` deja el `LastTest.log` de la suite en `<build dir>/LastTest.suite.log` (su `ctest -N` pisa el
+  original con uno vacío); `gate.sh` lee esa copia.
 - Si tocás `gate.sh`, `gate-attestation.py` o `build-harness.sh`: `bash scripts/test-attestation.sh` (corre
   también `test-gate-attestation.py` y `test-gate-stubs.py`, en un clon con los pasos caros en stubs) y los
   mutantes `python3 scripts/mutate-gate.py` y `python3 scripts/mutate-gate-attestation.py`: 0 sobrevivientes.
