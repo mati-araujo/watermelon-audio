@@ -64,7 +64,7 @@ MUTANTES = [
     ("los pasos corren en segundo plano con wait (D46)", "paso en primer plano: el trap espera al paso", GATE,
      [('    else\n        "$@" > "$log" 2>&1 &\n    fi\n    pid=$!\n    wait "$pid"; rc=$?',
        '    else\n        "$@" > "$log" 2>&1\n    fi\n    rc=$?')],
-     [SIM + "test_term_a_mitad_de_un_paso_AC_074_12"]),
+     [SIM + "test_term_a_mitad_de_un_paso_comun_AC_074_12"]),
     ("el UDID llega a Gradle (AC-074.12)", "UDID sin pasar a Gradle", GATE,
      [('sim_test_cmd() { ./gradlew :audio:iosSimulatorArm64Test "-Pwma.simulatorUdid=$SIM_UDID"; }',
        "sim_test_cmd() { ./gradlew :audio:iosSimulatorArm64Test; }")],

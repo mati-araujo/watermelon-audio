@@ -739,6 +739,24 @@ class TestSimuladorPropio(Base):
             self.assertFalse(vivo(pid), "el paso colgado sobrevivió")
         self.verificar_aislamiento(c)
 
+    def test_term_a_mitad_de_un_paso_comun_AC_074_12(self):
+        # Un paso que no toca el simulador (no pasa por run_with_timeout): sin segundo plano + wait el
+        # trap esperaria a que el paso termine, y un paso colgado no termina nunca.
+        c = self.clon()
+        c.plan("build-ios.sh", "", "hang")
+        p = c.iniciar("--only", "ios")
+        c.esperar(lambda: bool(c.colgados()))
+        os.kill(p.pid, signal.SIGTERM)
+        try:
+            rc = p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("el trap no actuó mientras el paso corría:\n" + c.salida_de(p)[-2000:])
+        self.assertNotEqual(0, rc)
+        self.assertTrue(c.grupo_vacio(p), "quedaron procesos de la corrida vivos")
+        for pid in c.colgados():
+            self.assertFalse(vivo(pid), "el paso colgado sobrevivió")
+        self.assertEqual("Booted", {x["udid"]: x for x in c.sims()}[AJENO]["state"])
+
     def test_ctrl_c_a_mitad_de_un_paso_AC_074_12(self):
         for bash in BASHES:
             with self.subTest(bash=bash):
