@@ -121,7 +121,7 @@ UDID a Gradle (`-Pwma.simulatorUdid`) y a `build-harness.sh` (`WMA_SIMULATOR_UDI
 cualquier camino (verde, rojo, Ctrl-C, TERM, HUP, techo global). Lo crea sólo si corre `ios`. Cada paso corre en
 segundo plano y se espera con `esperar_pid` (un `wait` más un tic de USR1 por segundo: bash 3.2 pierde la señal que
 cae entre el fork y el `wait`) para que las señales maten sólo los descendientes propios; lo mismo vale para toda
-llamada externa que pueda colgarse. Si un `create` quedó a medias por una señal o por su techo, la limpieza busca el
+llamada externa que pueda colgarse, que nunca va dentro de un `$(...)` en primer plano (difiere el trap). Si un `create` quedó a medias por una señal o por su techo, la limpieza busca el
 simulador por su nombre exacto y lo borra por UDID (reintenta unos segundos por si CoreSimulator termina después). El
 reintento borra el propio y
 crea otro. Con CoreSimulator colgado el gate da rojo con el comando manual en el mensaje. Un `kill -9` al gate
