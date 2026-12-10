@@ -15,6 +15,7 @@
 # ============================================================================
 import concurrent.futures
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -27,6 +28,10 @@ REPO = os.path.dirname(AQUI)
 TEST = os.path.join(AQUI, "test-gate-stubs.py")
 GATE, HARNESS, KTS = "scripts/gate.sh", "scripts/build-harness.sh", "audio/build.gradle.kts"
 ATT = "scripts/gate-attestation.py"
+RUN, TGA = "scripts/run-cpp-tests.sh", "scripts/test-gate-attestation.py"
+# El valor del pin sale del archivo de pins, no de un literal: este archivo también lo vigila check-dep-pins.py.
+with open(os.path.join(REPO, ".github/toolchain-pins.json"), encoding="utf-8") as _f:
+    PIN_MINGW = json.load(_f)["mingw_w64_gcc"]
 TIMEOUT = 1500
 TRABAJADORES = 3
 
@@ -42,6 +47,10 @@ SUI = "TestSuiteMacos."
 ESD = "TestEstado."
 USO = "TestUso."
 RES = "TestResolver."
+RUNC = "TestRunCppTests."
+CHK = "TestChequeoReal."
+ESP = "TestEspera."
+REV = "TestCierreDeRevision."
 
 
 class ErrorDelCorredor(Exception):
@@ -66,10 +75,10 @@ MUTANTES = [
      [('    exit "$2"\n}', '    trap - EXIT\n    exit "$2"\n}')],
      [SIM + "test_term_a_mitad_de_un_paso_AC_074_12"]),
     ("el propio se borra con el techo global (AC-074.12)", "watcher global con `kill -9`", GATE,
-     [("kill -TERM $$ 2>/dev/null )", "kill -9 $$ 2>/dev/null )")],
+     [("kill -TERM $$ 2>/dev/null\n", "kill -9 $$ 2>/dev/null\n")],
      [SIM + "test_timeout_global_limpia_y_sale_distinto_de_cero_AC_074_12"]),
     ("los pasos corren en segundo plano con wait (D46)", "paso en primer plano: el trap espera al paso", GATE,
-     [('    else\n        "$@" > "$log" 2>&1 &\n    fi\n    pid=$!\n    wait "$pid"; rc=$?',
+     [('    else\n        "$@" > "$log" 2>&1 &\n    fi\n    pid=$!\n    esperar_pid "$pid"; rc=$?',
        '    else\n        "$@" > "$log" 2>&1\n    fi\n    rc=$?')],
      [SIM + "test_term_a_mitad_de_un_paso_comun_AC_074_12"]),
     ("el UDID llega a Gradle (AC-074.12)", "UDID sin pasar a Gradle", GATE,
@@ -246,11 +255,79 @@ MUTANTES = [
     ("resolver sólo corre en pleno merge (AC-074.5)", "`resolver` sin merge en curso", ATT,
      [("    if not merge_heads:\n", "    if False:\n")],
      [RES + "test_sin_merge_en_curso_se_niega_y_no_toca_nada_AC_074_5"]),
+
+    # --- el cierre de la revisión de REQ-074.2 ---
+    ("el log de la suite es la copia de run-cpp-tests.sh (punto 1)", "gate.sh lee el original, que el `ctest -N` pisa", GATE,
+     [('LASTTEST_LOG="audio/src/main/cpp/tests/build/LastTest.suite.log"', 'LASTTEST_LOG="audio/src/main/cpp/tests/build/Testing/Temporary/LastTest.log"')],
+     [REV + "test_la_suite_atesta_aunque_ctest_N_pise_el_log_AC_074_4", RUNC + "test_la_copia_es_donde_la_lee_gate_sh_AC_074_4"]),
+    ("run-cpp-tests.sh conserva el log de la suite (punto 1)", "sin la copia", RUN,
+     [('if [[ -f "$BUILD_DIR/Testing/Temporary/LastTest.log" ]]; then', "if false; then")],
+     [RUNC + "test_conserva_el_log_de_la_suite_aunque_el_ctest_N_lo_pise_AC_074_4",
+      RUNC + "test_con_la_suite_roja_el_rc_se_conserva_y_la_copia_tambien_AC_074_4",
+      RUNC + "test_con_sanitizer_la_copia_va_a_su_build_dir_AC_074_4"]),
+    ("la copia vieja no sobrevive (punto 1)", "la copia de otra corrida no se borra", RUN,
+     [('rm -f "$SUITE_LOG"', ":")],
+     [RUNC + "test_la_copia_de_una_corrida_anterior_se_borra_al_arrancar_AC_074_4"]),
+    ("un pin sale de toolchain-pins.json, no de un literal (punto 2)", "el literal del pin vuelve al test", TGA,
+     [('vieja["versiones"]["mingw_w64_gcc"] = anterior', 'vieja["versiones"]["mingw_w64_gcc"] = "%s"' % PIN_MINGW)],
+     [CHK + "test_check_dep_pins_real_sobre_el_arbol_AC_074_4"]),
+    ("cualquier rojo deja los campos viejos (punto 3)", "un sanitizer rojo no cuenta", GATE,
+     [('    [ "$RC" -ne 0 ] && [ "$guardrails" = verde ] && guardrails=rojo\n', "")],
+     [REV + "test_un_sanitizer_rojo_atesta_las_celdas_y_deja_los_campos_viejos_AC_074_4"]),
+    ("un create pedido se busca por nombre al limpiar (punto 4)", "sin la busqueda por nombre", GATE,
+     [('        [ "$pendiente" -eq 1 ] && { borrar_por_nombre "$SIM_LIMPIEZA_INTENTOS"; return $?; }\n', "")],
+     [REV + "test_term_durante_create_borra_el_simulador_que_se_creo_AC_074_12",
+      REV + "test_un_create_que_vence_el_techo_no_deja_el_simulador_AC_074_12"]),
+    ("el create pendiente se marca antes de pedirlo (punto 4)", "el create no se marca pendiente", GATE,
+     [("    SIM_CREATE_PENDIENTE=1\n", "")],
+     [REV + "test_term_durante_create_borra_el_simulador_que_se_creo_AC_074_12"]),
+    ("un create que termina tarde se espera, acotado (punto 4)", "un solo intento de busqueda", GATE,
+     [('        i=$(( i + 1 ))\n        [ "$i" -lt "$intentos" ] && sleep 1\n', "        return 0\n")],
+     [REV + "test_term_durante_un_create_que_termina_despues_de_muerto_el_paso_AC_074_12"]),
+    ("el amend lleva sólo la atestación (punto 5)", "amend de todo el índice", GATE,
+     [(' --quiet --only -- "$ATTESTATION"', " --quiet")],
+     [REV + "test_el_amend_lleva_solo_la_atestacion_y_deja_el_indice_ajeno_AC_074_4"]),
+    ("el árbol enmendado es el que se probó (punto 5)", "sin la verificación posterior", GATE,
+     [('        if [ -z "$ahora" ] || [ "$tocados" != "$ATTESTATION" ]; then', "        if false; then")],
+     [REV + "test_si_el_commit_enmendado_no_es_el_arbol_probado_es_rojo_y_lo_dice_AC_074_4"]),
+    ("observar el toolchain se deja interrumpir (punto 6)", "observe_versions en primer plano", GATE,
+     [('    ) > "$1" 2>/dev/null &\n    esperar_pid $!\n}', '    ) > "$1" 2>/dev/null\n}')],
+     [REV + "test_term_durante_la_observacion_del_toolchain_sale_sin_esperar_a_simctl_AC_074_12"]),
+    ("las llamadas que producen salida se dejan interrumpir (punto 6)", "capturar en primer plano", GATE,
+     [('    "$@" > "$salida" 2>/dev/null &\n    esperar_pid $!\n}', '    "$@" > "$salida" 2>/dev/null\n}')],
+     [REV + "test_term_durante_create_borra_el_simulador_que_se_creo_AC_074_12"]),
+    ("el techo global escala si el TERM no alcanza (punto 6)", "el watcher manda TERM y se rinde", GATE,
+     [("  escalar_techo $$ ) >/dev/null &", "  ) >/dev/null &")],
+     [REV + "test_si_el_TERM_del_techo_no_alcanza_se_escala_y_el_simulador_se_borra_AC_074_12"]),
+    ("el tic despierta al wait (punto 7)", "el tic no manda la señal", GATE,
+     [('sleep 1; kill -USR1 "$1" 2>/dev/null; done )', "sleep 1; done )")],
+     [ESP + "test_un_paso_largo_sobrevive_a_las_interrupciones_y_devuelve_su_rc_AC_074_12"]),
+    ("la espera no vuelve con el paso vivo (punto 7)", "un único wait", GATE,
+     [('        kill -0 "$pid" 2>/dev/null || return "$rc"\n', '        return "$rc"\n')],
+     [ESP + "test_un_paso_largo_sobrevive_a_las_interrupciones_y_devuelve_su_rc_AC_074_12"]),
+    ("los pasos esperan con esperar_pid (punto 7)", "step con un wait pelado", GATE,
+     [('    esperar_pid "$pid"; rc=$?\n    LAST_RC="$rc"', '    wait "$pid"; rc=$?\n    LAST_RC="$rc"')],
+     [ESP + "test_ningun_wait_pelado_fuera_de_esperar_pid_AC_074_12"]),
+    ("un fallo de git add es rojo (punto 8)", "rc de git add ignorado", GATE,
+     [('    elif ! git add -- "$ATTESTATION"; then', '    elif git add -- "$ATTESTATION" && false; then')],
+     [REV + "test_si_git_add_falla_es_rojo_con_su_mensaje_y_no_dice_commiteada_AC_074_4"]),
+    ("un fallo del amend es rojo (punto 8)", "rc del amend ignorado", GATE,
+     [('    elif ! git commit --amend --no-edit --quiet --only -- "$ATTESTATION"; then', '    elif git commit --amend --no-edit --quiet --only -- "$ATTESTATION" && false; then')],
+     [REV + "test_si_el_amend_falla_es_rojo_con_su_mensaje_y_no_dice_commiteada_AC_074_4"]),
+    ("el mensaje final dice lo que pasó con la atestación (punto 9)", "«se atesto igual» siempre", GATE,
+     [('fallo %s. %s\\n\' "${FALLOS:-?}" "$(que_paso_con_la_atestacion)"', 'fallo %s. Lo que dio verde se atesto igual; lo rojo, no.%s\\n\' "${FALLOS:-?}" ""')],
+     [REV + "test_con_deriva_y_rojo_no_dice_que_se_atesto_igual_AC_074_4",
+      REV + "test_con_registrar_fallido_y_rojo_no_dice_que_se_atesto_igual_AC_074_4",
+      REV + "test_con_only_rojo_dice_que_only_no_atesta_AC_074_4",
+      REV + "test_con_una_roja_dice_exactamente_que_se_atesto_AC_074_4"]),
+    ("el rojo de la creación del simulador la nombra (punto 10)", "el rojo queda atribuido al paso anterior", GATE,
+     [('    new_simulator || { FAILED_STEP="ios:simulador-propio"; return 1; }', "    new_simulator || return 1")],
+     [REV + "test_si_falla_la_creacion_del_simulador_el_rojo_la_nombra_y_no_a_otro_paso_AC_074_12"]),
 ]
 
 
 def preparar(destino, fuente):
-    for rel in (GATE, HARNESS, KTS, ATT):
+    for rel in (GATE, HARNESS, KTS, ATT, RUN, TGA):
         origen = os.path.join(fuente, rel)
         os.makedirs(os.path.dirname(os.path.join(destino, rel)), exist_ok=True)
         shutil.copy2(origen, os.path.join(destino, rel))

@@ -24,9 +24,13 @@
 #   c.techos(simctl=5, paso=4, global_=30)   # commitea un gate.sh con los techos bajados
 #   p = c.iniciar("--only", "ios")   # sin esperar: para mandarle una señal a mitad de un paso
 #   c.esperar(c.hay_colgados)        # espera a que un stub quede colgado en su acción "hang"
+#   c.git_falso("ensuciar-indice")   # un `git` delante del real (ver sus comportamientos: amend, lock del índice)
+#   c.awk_que_se_cuelga_con_simulador()   # una llamada en primer plano que ningún trap interrumpe, dentro del techo
 #
 # Una acción del plan es "ok", "fail", "rc:N", "hang" (se cuelga hasta que lo maten y anota su
-# pid) o "sh:COMANDO" (corre el comando en el clon y sale 0); la última se repite. La CLAVE es la
+# pid) o "sh:COMANDO" (corre el comando en el clon y sale 0); la última se repite. Sólo para `xcrun simctl create`:
+# "crea-y-cuelga" (lo crea y se cuelga antes de imprimir el UDID) y "tarde:N" (se cuelga y N segundos después otro
+# proceso, huérfano, lo crea: CoreSimulator terminando cuando el cliente ya murió). La CLAVE es la
 # del stub: "gradlew", "build-ios.sh", "build-harness.sh", "run-cpp-tests.sh", "windows-cross/check.py",
 # "check:<archivo>", "xcrun simctl <subcomando>", "affected-gates:auditar" y "xcodebuild".
 #
@@ -40,6 +44,7 @@ import atexit
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -51,7 +56,8 @@ import unittest
 AQUI = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(AQUI)
 FUENTE = os.environ.get("GATE_STUBS_FUENTE") or REPO
-BAJO_PRUEBA = ("scripts/gate.sh", "scripts/build-harness.sh", "audio/build.gradle.kts", "scripts/gate-attestation.py")
+BAJO_PRUEBA = ("scripts/gate.sh", "scripts/build-harness.sh", "audio/build.gradle.kts", "scripts/gate-attestation.py",
+               "scripts/run-cpp-tests.sh", "scripts/test-gate-attestation.py")
 AJENO = "00000000-0000-4000-8000-0000000000AA"
 CELDAS = ("build", "ios", "cpp-tests-macos", "windows-cross")
 CAROS = ("gradlew", "build-ios.sh", "build-harness.sh", "run-cpp-tests.sh", "windows-cross/check.py")
@@ -67,7 +73,7 @@ if os.path.exists("/bin/bash") and os.path.realpath("/bin/bash") != os.path.real
 # Lo que ejecutan los stubs (se escribe en el estado de cada caso: lib.py)
 # ---------------------------------------------------------------------------
 LIB = r'''
-import contextlib, fcntl, json, os, re, subprocess, sys, time, uuid
+import contextlib, fcntl, json, os, re, shlex, subprocess, sys, time, uuid
 
 STATE = os.environ["STUB_STATE"]
 
@@ -133,9 +139,25 @@ def ejecutar(acc):
     raise SystemExit("acción desconocida: %r" % acc)
 
 
-def simctl(argv):
+def diferido(argv, segundos):
+    """Un `create` que CoreSimulator termina cuando el cliente ya murio: otro proceso, fuera de la sesion y huerfano."""
+    cmd = "(sleep %s; exec %s %s diferido %s) >/dev/null 2>&1 &" % (
+        segundos, sys.executable, os.environ["STUB_LIB"], shlex.quote(json.dumps(argv)))
+    subprocess.Popen(["sh", "-c", cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def simctl(argv, tarde=False):
     sub, resto = argv[0], argv[1:]
-    rc = ejecutar(accion("xcrun simctl " + sub, argv))
+    acc = "ok" if tarde else accion("xcrun simctl " + sub, argv)
+    if acc == "crea-y-cuelga":  # lo crea y se cuelga antes de decirle el UDID a nadie
+        sys.stdout = open(os.devnull, "w")
+        simctl(argv, tarde=True)
+        acc = "hang"
+    elif acc.startswith("tarde:"):  # lo crea N segundos despues, aunque el cliente ya no este
+        diferido(argv, acc[6:])
+        acc = "hang"
+    rc = ejecutar(acc)
     if rc != 0:
         return rc
     rt = rt_id()
@@ -278,9 +300,13 @@ def ctest_falso(args):
             i + 1, n, nombre, i + 1, n, nombre, nombre, salida, razon, nombre))
     log.append("End testing: Dec 09 20:33 -03\n")
     if "sinlog" not in flags:
-        d = "audio/src/main/cpp/tests/build/Testing/Temporary"
+        # Lo que hace run-cpp-tests.sh: ctest deja el log, el script lo copia al build dir, y su `ctest -N` (el que
+        # cuenta los tests) lo pisa con uno vacio. Quien lea el original lee el vacio.
+        build = "audio/src/main/cpp/tests/build"
+        d = build + "/Testing/Temporary"
         os.makedirs(d, exist_ok=True)
-        open(d + "/LastTest.log", "w").write("".join(log))
+        open(build + "/LastTest.suite.log", "w").write("".join(log))
+        open(d + "/LastTest.log", "w").write("")
     sal.append("\n100%% tests passed, 0 tests failed out of %d\n\nTotal Test time (real) =   0.05 sec\n" % (n + (1 if "cuenta" in flags else 0)))
     if msgs:
         sal.append("\nThe following tests did not run:\n")
@@ -293,6 +319,8 @@ def ctest_falso(args):
 def main(clave, argv):
     registrar(clave, argv)
     p = pins()
+    if clave == "diferido":
+        return simctl(json.loads(argv[0]), tarde=True)
     if clave == "xcrun":
         return xcrun(argv)
     if clave == "gradlew":
@@ -568,6 +596,38 @@ class Clon:
         ruta = os.path.join(self.dir, "pins-observados.json")
         _guardar(ruta, pins)
         return {"STUB_PINS": ruta}
+
+    def git_falso(self, *comportamientos):
+        """Un `git` delante del real en el PATH del gate, para lo que el git de verdad no deja pedirle a mitad de una
+        corrida. Cada comportamiento es un archivo en el estado del caso:
+          ensuciar-indice     antes de todo `git commit`, un archivo ajeno entra al indice (otra terminal)
+          alterar-tras-commit después del `git commit`, otro commit cambia README.md
+          lock-en-commit      antes de todo `git commit`, existe .git/index.lock"""
+        real = shutil.which("git")
+        _escribir(os.path.join(self.bin, "git"), """#!/bin/sh
+REAL=%s
+E="$STUB_STATE"
+if [ "$1" = commit ] && [ -f "$E/ensuciar-indice" ]; then echo ajeno > ajeno.txt; "$REAL" add ajeno.txt; fi
+if [ "$1" = commit ] && [ -f "$E/lock-en-commit" ]; then : > .git/index.lock; fi
+if [ "$1" = commit ] && [ -f "$E/alterar-tras-commit" ]; then
+    "$REAL" "$@"; rc=$?
+    echo cambio >> README.md; "$REAL" commit -qa --amend --no-edit
+    exit $rc
+fi
+exec "$REAL" "$@"
+""" % shlex.quote(real))
+        for nombre in comportamientos:
+            _escribir(os.path.join(self.estado, nombre), "", 0o644)
+
+    def awk_que_se_cuelga_con_simulador(self):
+        """Un `awk` delante del real que, con el simulador propio ya creado, se cuelga al leer el plan de la corrida: una
+        llamada en primer plano (`$(...)`) de gate.sh que ningún trap puede interrumpir, DENTRO del techo global."""
+        _escribir(os.path.join(self.bin, "awk"), """#!/bin/sh
+case "$*" in *plan.tsv*)
+    if grep -q '"creados": \\["' "$STUB_STATE/estado.json"; then echo $$ >> "$STUB_STATE/colgados.pids"; exec sleep 100000; fi ;;
+esac
+exec %s "$@"
+""" % shlex.quote(shutil.which("awk")))
 
     def caros(self):
         """Los pasos caros que corrieron (`gradlew --version` es observar el toolchain, no una celda)."""
@@ -1387,7 +1447,7 @@ class TestSuiteMacos(BaseAtestacion):
         c = self.clon()
         c.plan("run-cpp-tests.sh", "", "ctest:5:0:0", "ctest:5:0:0:sinlog")
         self.assertEqual(0, c.correr("--only", "cpp-tests-macos").rc)
-        self.assertTrue(os.path.exists(os.path.join(c.raiz, "audio/src/main/cpp/tests/build/Testing/Temporary/LastTest.log")))
+        self.assertTrue(os.path.exists(os.path.join(c.raiz, "audio/src/main/cpp/tests/build/LastTest.suite.log")))
         r = c.correr("--only", "cpp-tests-macos")
         self.assertNotEqual(0, r.rc, "tomó el LastTest.log de la corrida anterior")
         self.assertIn("GATE ROJO", r.salida)
@@ -1552,6 +1612,386 @@ class TestResolver(BaseAtestacion):
         antes = c.caros()
         self.assertEqual(0, c.correr("--resolver-atestacion").rc)
         self.assertEqual(antes, c.caros())
+
+
+# ---------------------------------------------------------------------------
+# Cierre de la revisión de REQ-074.2: lo que el gate hace cuando el camino feliz se tuerce
+# ---------------------------------------------------------------------------
+def funcion_de_gate(nombre):
+    """El texto de una función de gate.sh (la que empieza en `nombre() {` y cierra en `}` al margen)."""
+    m = re.search(r"^%s\(\) \{\n.*?^\}\n" % re.escape(nombre), _leer(os.path.join(FUENTE, "scripts/gate.sh")), re.M | re.S)
+    if not m:
+        raise AssertionError("no se encontró la función %s en gate.sh" % nombre)
+    return m.group(0)
+
+
+class TestRunCppTests(unittest.TestCase):
+    """Punto 1: run-cpp-tests.sh REAL, con cmake y ctest falsos. Su `ctest -N` pisa el LastTest.log con uno vacío."""
+
+    CTEST = """#!/bin/sh
+dir=""; lista=""
+while [ $# -gt 0 ]; do
+    case "$1" in --test-dir) dir="$2"; shift ;; -N) lista=1 ;; esac
+    shift
+done
+mkdir -p "$dir/Testing/Temporary"
+if [ -n "$lista" ]; then : > "$dir/Testing/Temporary/LastTest.log"; echo "Total Tests: 3"; exit 0; fi
+[ -n "$FALSO_SIN_LOG" ] || printf 'log de la suite\\n' > "$dir/Testing/Temporary/LastTest.log"
+exit "${FALSO_RC:-0}"
+"""
+
+    def armar(self):
+        d = tempfile.mkdtemp(prefix="wma-run-cpp.")
+        self.addCleanup(shutil.rmtree, d, True)
+        raiz = os.path.join(d, "repo")
+        for rel in ("scripts/run-cpp-tests.sh",):
+            _escribir(os.path.join(raiz, rel), _leer(os.path.join(FUENTE, rel)))
+        _escribir(os.path.join(raiz, "scripts/check-windows-not-run.py"), "#!/usr/bin/env python3\n")
+        os.makedirs(os.path.join(raiz, "audio/src/main/cpp/tests"))
+        _escribir(os.path.join(d, "bin/cmake"), "#!/bin/sh\nexit 0\n")
+        _escribir(os.path.join(d, "bin/ctest"), self.CTEST)
+        # El script sólo cuenta los tests con `ctest -N` si pudo sellar el árbol (git) y el sello no se movió.
+        _escribir(os.path.join(raiz, ".gitignore"), "audio/src/main/cpp/tests/build*/\n", 0o644)
+        git("init", "--quiet", cwd=raiz)
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")):
+            git("config", k, v, cwd=raiz)
+        git("add", "-A", cwd=raiz)
+        git("commit", "--quiet", "-m", "base", cwd=raiz)
+        return raiz, os.path.join(d, "bin")
+
+    def correr(self, raiz, bin_, **env):
+        e = {k: v for k, v in os.environ.items() if k not in ("SANITIZE", "CLEAN", "CTEST_JOBS")}
+        e.update(PATH=bin_ + os.pathsep + os.environ["PATH"], **env)
+        return subprocess.run(["bash", os.path.join(raiz, "scripts/run-cpp-tests.sh")], cwd=raiz, env=e,
+                              capture_output=True, text=True, timeout=120)
+
+    def test_conserva_el_log_de_la_suite_aunque_el_ctest_N_lo_pise_AC_074_4(self):
+        raiz, bin_ = self.armar()
+        p = self.correr(raiz, bin_)
+        self.assertEqual(0, p.returncode, p.stdout + p.stderr)
+        build = os.path.join(raiz, "audio/src/main/cpp/tests/build")
+        self.assertEqual("log de la suite\n", _leer(os.path.join(build, "LastTest.suite.log")))
+        self.assertEqual("", _leer(os.path.join(build, "Testing/Temporary/LastTest.log")), "el caso supone que `ctest -N` pisa el log")
+
+    def test_la_copia_es_donde_la_lee_gate_sh_AC_074_4(self):
+        raiz, bin_ = self.armar()
+        self.assertEqual(0, self.correr(raiz, bin_).returncode)
+        leido = re.search(r'^LASTTEST_LOG="([^"]+)"', _leer(os.path.join(FUENTE, "scripts/gate.sh")), re.M).group(1)
+        self.assertTrue(os.path.isfile(os.path.join(raiz, leido)), "gate.sh lee %s y run-cpp-tests.sh no lo deja ahi" % leido)
+
+    def test_la_copia_de_una_corrida_anterior_se_borra_al_arrancar_AC_074_4(self):
+        raiz, bin_ = self.armar()
+        build = os.path.join(raiz, "audio/src/main/cpp/tests/build")
+        _escribir(os.path.join(build, "LastTest.suite.log"), "de otra corrida\n", 0o644)
+        p = self.correr(raiz, bin_, FALSO_SIN_LOG="1")
+        self.assertEqual(0, p.returncode, p.stdout + p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(build, "LastTest.suite.log")), "quedó la copia de otra corrida")
+
+    def test_con_la_suite_roja_el_rc_se_conserva_y_la_copia_tambien_AC_074_4(self):
+        raiz, bin_ = self.armar()
+        p = self.correr(raiz, bin_, FALSO_RC="3")
+        self.assertEqual(3, p.returncode)
+        self.assertEqual("log de la suite\n", _leer(os.path.join(raiz, "audio/src/main/cpp/tests/build/LastTest.suite.log")))
+
+    def test_con_sanitizer_la_copia_va_a_su_build_dir_AC_074_4(self):
+        raiz, bin_ = self.armar()
+        p = self.correr(raiz, bin_, SANITIZE="thread")
+        self.assertEqual(0, p.returncode, p.stdout + p.stderr)
+        self.assertEqual("log de la suite\n", _leer(os.path.join(raiz, "audio/src/main/cpp/tests/build-san/thread/LastTest.suite.log")))
+
+
+class TestChequeoReal(unittest.TestCase):
+    """Punto 2: los lints de guardrails de verdad sobre el árbol, no los stubs."""
+
+    def test_check_dep_pins_real_sobre_el_arbol_AC_074_4(self):
+        raiz = tempfile.mkdtemp(prefix="wma-dep-pins.")
+        self.addCleanup(shutil.rmtree, raiz, True)
+        clon = os.path.join(raiz, "repo")
+        try:
+            git("clone", "--quiet", "--no-hardlinks", "--depth", "1", "file://" + REPO, clon)
+        except RuntimeError:
+            git("clone", "--quiet", "--no-hardlinks", "file://" + REPO, clon)
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")):
+            git("config", k, v, cwd=clon)
+        for rel in BAJO_PRUEBA:
+            origen = os.path.join(FUENTE, rel)
+            if os.path.exists(origen):
+                shutil.copy2(origen, os.path.join(clon, rel))
+        git("add", "-A", cwd=clon)
+        p = subprocess.run([sys.executable, "scripts/check-dep-pins.py"], cwd=clon, capture_output=True, text=True)
+        self.assertEqual(0, p.returncode, p.stdout + p.stderr)
+
+
+class TestEspera(unittest.TestCase):
+    """Punto 7: la espera de un paso no depende de un único `wait` (bash 3.2 pierde la señal que cae antes de él)."""
+
+    def correr_bash(self, bash, cuerpo, timeout=60):
+        d = tempfile.mkdtemp(prefix="wma-espera.")
+        self.addCleanup(shutil.rmtree, d, True)
+        ruta = os.path.join(d, "espera.sh")
+        _escribir(ruta, funcion_de_gate("esperar_pid") + funcion_de_gate("iniciar_tic") + cuerpo)
+        return subprocess.run([bash, ruta], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+    def test_un_paso_largo_sobrevive_a_las_interrupciones_y_devuelve_su_rc_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                p = self.correr_bash(bash, 'iniciar_tic $$\nusr1=0\ntrap \'usr1=$((usr1+1))\' USR1\n'
+                                           '( sleep 4; exit 7 ) &\nesperar_pid $!; rc=$?\necho "rc=$rc usr1=$usr1"\n')
+                m = re.search(r"rc=(\d+) usr1=(\d+)", p.stdout)
+                self.assertIsNotNone(m, p.stdout + p.stderr)
+                self.assertEqual(7, int(m.group(1)), "la espera volvió con otro rc que el del paso: " + p.stdout)
+                self.assertGreaterEqual(int(m.group(2)), 2, "el tic no despertó al wait cada segundo")
+
+    def test_un_paso_corto_no_paga_latencia_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                t0 = time.time()
+                p = self.correr_bash(bash, 'iniciar_tic $$\nfor i in 1 2 3 4 5 6 7 8 9 10; do ( exit 3 ) & esperar_pid $!; rc=$?; done\necho "rc=$rc"\n')
+                self.assertIn("rc=3", p.stdout)
+                self.assertLess(time.time() - t0, 5, "diez pasos instantáneos tardaron más de 5 s")
+
+    def _rafaga(self, bash, repeticiones, trabajadores=4):
+        d = tempfile.mkdtemp(prefix="wma-rafaga.")
+        self.addCleanup(shutil.rmtree, d, True)
+        ruta = os.path.join(d, "rafaga.sh")
+        _escribir(ruta, funcion_de_gate("esperar_pid") + funcion_de_gate("iniciar_tic") + """
+trap 'kill $(jobs -p) 2>/dev/null; exit 143' TERM
+iniciar_tic $$
+echo START
+sleep 30 &
+esperar_pid $!
+echo FIN
+""")
+        import random
+        import threading
+        lentos, lock = [], threading.Lock()
+
+        def trabajador():
+            azar = random.Random()
+            for _ in range(repeticiones):
+                p = subprocess.Popen([bash, ruta], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+                                     preexec_fn=_como_desde_una_terminal)
+                p.stdout.readline()
+                time.sleep(azar.uniform(0, 0.004))
+                p.send_signal(signal.SIGTERM)
+                try:
+                    p.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    with lock:
+                        lentos.append(p.pid)
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.stdout.close()
+        hilos = [threading.Thread(target=trabajador) for _ in range(trabajadores)]
+        for h in hilos:
+            h.start()
+        for h in hilos:
+            h.join()
+        return lentos
+
+    def test_un_TERM_apenas_arrancado_el_paso_no_espera_a_que_termine_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                self.assertEqual([], self._rafaga(bash, 400), "un TERM mandado apenas arrancó el paso se difirió hasta que terminó")
+
+    def test_ningun_wait_pelado_fuera_de_esperar_pid_AC_074_12(self):
+        codigo = ejecutable(_leer(os.path.join(FUENTE, "scripts/gate.sh")))
+        sin = codigo.replace(funcion_de_gate("esperar_pid"), "")
+        self.assertEqual([], re.findall(r"(?m)(?:^|[;&|({]\s*|\bdo\s+|\bthen\s+)wait\b.*", sin),
+                         "un `wait` suelto vuelve a depender de un único wait")
+
+
+class TestCierreDeRevision(BaseAtestacion):
+    # ---- punto 1: el LastTest.log sobrevive al `ctest -N`
+    def test_la_suite_atesta_aunque_ctest_N_pise_el_log_AC_074_4(self):
+        c = self.clon()
+        c.plan("run-cpp-tests.sh", "", "ctest:6:2:1")
+        r = c.correr("--only", "cpp-tests-macos")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        build = os.path.join(c.raiz, "audio/src/main/cpp/tests/build")
+        self.assertEqual("", _leer(os.path.join(build, "Testing/Temporary/LastTest.log")), "el stub no reprodujo el pisado")
+
+    # ---- punto 3: cualquier rojo deja los campos viejos
+    def test_un_sanitizer_rojo_atesta_las_celdas_y_deja_los_campos_viejos_AC_074_4(self):
+        c = self.clon()
+        viejos = c.texto_doc()
+        c.plan("run-cpp-tests.sh", "", "ok", "fail")
+        r = c.correr("--with-sanitizers")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertIn("sanitizers:asan-ubsan", r.salida)
+        self.assertEqual(["build", "cpp-tests-macos", "ios", "windows-cross"], sorted(c.doc()["celdas"]), "las celdas verdes se atestan igual")
+        self.assertEqual(viejos, sin_celdas(c.texto_doc()), "un sanitizer rojo movió los campos viejos")
+        self.assertIn("campos viejos: intactos", r.salida)
+
+    # ---- punto 4: el simulador de un `create` interrumpido
+    def _create_con_señal(self, bash, accion):
+        c = self.clon()
+        c.plan("xcrun simctl create", "", accion)
+        p = c.iniciar("--only", "ios", bash=bash)
+        c.esperar(lambda: bool(c.colgados()))
+        os.kill(p.pid, signal.SIGTERM)
+        try:
+            rc = p.wait(timeout=45)  # bien por debajo de los 90 s del techo de simctl: lo que se mide es el trap, no el techo
+        except subprocess.TimeoutExpired:
+            self.fail("el gate no terminó tras el TERM durante `create`:\n" + c.salida_de(p)[-2000:])
+        self.assertNotEqual(0, rc)
+        self.assertTrue(c.grupo_vacio(p), "quedaron procesos de la corrida vivos")
+        for pid in c.colgados():
+            self.assertFalse(vivo(pid), "el create colgado sobrevivió")
+        self.verificar_aislamiento(c)
+
+    def test_term_durante_create_borra_el_simulador_que_se_creo_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                self._create_con_señal(bash, "crea-y-cuelga")
+
+    def test_term_durante_un_create_que_termina_despues_de_muerto_el_paso_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                self._create_con_señal(bash, "tarde:2")
+
+    def test_un_create_que_vence_el_techo_no_deja_el_simulador_AC_074_12(self):
+        for accion in ("crea-y-cuelga", "tarde:4"):
+            for bash in BASHES:
+                with self.subTest(accion=accion, bash=bash):
+                    c = self.clon()
+                    c.techos(simctl=2)
+                    c.plan("xcrun simctl create", "", accion)
+                    r = c.correr("--only", "ios", bash=bash)
+                    self.assertNotEqual(0, r.rc)
+                    self.assertIn("no se pudo crear el simulador propio", r.salida)
+                    self.verificar_aislamiento(c)
+
+    # ---- punto 5 y 8: el amend
+    def test_el_amend_lleva_solo_la_atestacion_y_deja_el_indice_ajeno_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.git_falso("ensuciar-indice")
+        r = c.correr("--afectados")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertIn("commiteada en", r.salida)
+        enmendado = c.sh("git show --name-only --format= HEAD").stdout.split()
+        self.assertIn(".github/local-gate.json", enmendado)
+        self.assertNotIn("ajeno.txt", enmendado)
+        self.assertNotEqual(0, c.sh("git cat-file -e HEAD:ajeno.txt").returncode, "el amend se llevó lo que había en el índice")
+        self.assertEqual("ajeno.txt", c.sh("git diff --cached --name-only").stdout.strip(), "el índice ajeno ya no está")
+
+    def test_si_el_commit_enmendado_no_es_el_arbol_probado_es_rojo_y_lo_dice_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.git_falso("alterar-tras-commit")
+        r = c.correr("--afectados")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("no es el arbol que se probo", r.salida)
+        self.assertIn("README.md", r.salida)
+        self.assertNotIn("commiteada en", r.salida)
+        self.assertIn("GATE ROJO", r.salida)
+
+    def test_si_git_add_falla_es_rojo_con_su_mensaje_y_no_dice_commiteada_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.plan("gradlew", "assembleRelease", "sh:touch .git/index.lock")
+        r = c.correr("--afectados")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("git add", r.salida)
+        self.assertNotIn("commiteada en", r.salida)
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertIn("atestacion:commit", r.salida)
+        self.assertIn("No se atesto nada", r.salida)
+
+    def test_si_el_amend_falla_es_rojo_con_su_mensaje_y_no_dice_commiteada_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.git_falso("lock-en-commit")
+        r = c.correr("--afectados")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("git commit --amend fallo", r.salida)
+        self.assertNotIn("commiteada en", r.salida)
+        self.assertIn("GATE ROJO", r.salida)
+
+    # ---- punto 6: toda llamada externa se deja interrumpir
+    def test_term_durante_la_observacion_del_toolchain_sale_sin_esperar_a_simctl_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                c = self.rama(HARNESS_NUEVO)
+                c.plan("xcrun simctl list", "runtimes", "hang")
+                p = c.iniciar("--afectados", bash=bash)
+                c.esperar(lambda: bool(c.colgados()))
+                os.kill(p.pid, signal.SIGTERM)
+                try:
+                    rc = p.wait(timeout=45)  # el techo de simctl es 90 s: sin un trap interrumpible se pasa
+                except subprocess.TimeoutExpired:
+                    self.fail("el trap no actuó mientras se observaban las versiones:\n" + c.salida_de(p)[-2000:])
+                self.assertNotEqual(0, rc)
+                self.assertTrue(c.grupo_vacio(p), "quedaron procesos de la corrida vivos")
+                for pid in c.colgados():
+                    self.assertFalse(vivo(pid))
+
+    def test_si_el_TERM_del_techo_no_alcanza_se_escala_y_el_simulador_se_borra_AC_074_12(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.techos(global_=40)
+        c.awk_que_se_cuelga_con_simulador()
+        p = c.iniciar("--afectados")
+        c.esperar(lambda: bool(c.colgados()), timeout=170)
+        try:
+            rc = p.wait(timeout=170)
+        except subprocess.TimeoutExpired:
+            self.fail("el gate no salió ni con la escalada:\n" + c.salida_de(p)[-2000:])
+        self.assertNotEqual(0, rc)
+        self.assertIn("se lo mata y se borra su simulador por nombre", c.salida_de(p))
+        self.assertTrue(c.grupo_vacio(p), "quedaron procesos de la corrida vivos")
+        for pid in c.colgados():
+            self.assertFalse(vivo(pid), "lo que colgó sobrevivió a la escalada")
+        self.verificar_aislamiento(c)
+
+    # ---- punto 9: lo que se dice de la atestación es lo que pasó
+    def test_con_deriva_y_rojo_no_dice_que_se_atesto_igual_AC_074_4(self):
+        c = self.clon()
+        c.plan("gradlew", "compileKotlinIosArm64", "sh:git update-index --skip-worktree README.md")
+        c.plan("run-cpp-tests.sh", "", "fail")
+        r = c.correr()
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertNotIn("se atesto igual", r.salida)
+        self.assertIn("No se atesto nada: el arbol de trabajo se ensucio", r.salida)
+
+    def test_con_registrar_fallido_y_rojo_no_dice_que_se_atesto_igual_AC_074_4(self):
+        c = self.rama(CPP_NUEVO)
+        c.sh("printf '{ no soy json' > .github/local-gate.json && git commit -qam roto")
+        c.plan("run-cpp-tests.sh", "", "fail")
+        r = c.correr("--afectados")
+        self.assertNotEqual(0, r.rc)
+        self.assertNotIn("se atesto igual", r.salida)
+        self.assertIn("No se atesto nada: registrar fallo", r.salida)
+
+    def test_con_only_rojo_dice_que_only_no_atesta_AC_074_4(self):
+        c = self.clon()
+        c.plan("gradlew", "assembleRelease", "fail")
+        r = c.correr("--only", "build")
+        self.assertNotEqual(0, r.rc)
+        self.assertNotIn("se atesto igual", r.salida)
+        self.assertIn("--only no atesta", r.salida)
+
+    def test_con_una_roja_dice_exactamente_que_se_atesto_AC_074_4(self):
+        c = self.rama(CPP_NUEVO)
+        c.plan("run-cpp-tests.sh", "", "fail")
+        r = c.correr("--afectados")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("Se atesto: windows-cross ios build; lo rojo y lo no corrido, no.", r.salida)
+
+    # ---- punto 10: el rojo del simulador lleva su nombre
+    def test_si_falla_la_creacion_del_simulador_el_rojo_la_nombra_y_no_a_otro_paso_AC_074_12(self):
+        c = self.clon()
+        c.plan("xcrun simctl create", "", "fail")
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc)
+        self.assertRegex(r.salida, r"fallo ios:simulador-propio\.")
+        c2 = self.clon()
+        c2.plan("run-cpp-tests.sh", "", "fail")
+        c2.plan("xcrun simctl create", "", "fail")
+        r2 = c2.correr()
+        self.assertNotEqual(0, r2.rc)
+        self.assertRegex(r2.salida, r"fallo cpp-tests-macos:suite, ios:simulador-propio\.")
+        self.assertEqual(1, r2.salida.count("cpp-tests-macos:suite,"), "el rojo de ios se atribuyó al paso de otra celda")
 
 
 # ---------------------------------------------------------------------------
