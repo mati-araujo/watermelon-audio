@@ -22,13 +22,17 @@
 #   - AC-074.13 : el banco de PR reales (scripts/affected-gates-banco.json).
 # ============================================================================
 import ast
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -844,6 +848,21 @@ class TestCliArbol(unittest.TestCase):
         self.assertEqual(rutas_de(d), {CPP})
         self.assertEqual(d["celdas"], TODAS)
 
+    def test_un_archivo_oculto_al_indice_es_indeterminado_con_su_ruta(self):
+        # AC-074.1. Atrapa: un `skip-worktree` o `assume-unchanged` hace que `git diff` no vea el cambio
+        # (un C++ editado oculto daría «no toca» y se saltearían los sanitizers): el árbol no se puede
+        # decidir, rc 3 (también con --nativa) y el motivo nombra la ruta. El modo rango no mira el índice.
+        for bandera in ("--skip-worktree", "--assume-unchanged"):
+            with self.subTest(bandera=bandera):
+                self.setUp()
+                self.r.git("update-index", bandera, CPP)
+                self.r.escribir(CPP, "cambio oculto\n")
+                d = json_de(self, 3, ["--arbol", "--base", "master"], self.r.d)
+                self.assertEqual((d["estado"], d["modo"], d["celdas"]), ("indeterminado", "arbol", TODAS))
+                self.assertIn(CPP, d["motivo"])
+                self.assertEqual(correr_cli(["--nativa", "--arbol", "--base", "master"], self.r.d)[0], 3)
+                self.assertEqual(json_de(self, 0, ["--base", "master"], self.r.d)["estado"], "decidido")
+
     def test_untracked_no_ignorado_cuenta(self):
         # Atrapa: el mutante «modo árbol sin untracked».
         self.r.escribir("audio/src/main/cpp/dsp/nuevo.h")
@@ -1190,12 +1209,20 @@ class TestBanco(unittest.TestCase):
 # margen y cada test rompe UNA cosa.
 # ----------------------------------------------------------------------------
 N_AUD = 400
+# Lo que ctest registra en el build dir falso; el nombre largo es el que el kernel trunca a MAXCOMLEN (16).
+EJECUTABLES_DE_TEST = ("core_tests", "effects_tests", "libusb_backend_lifetime_tests")
 CPP_DIR = "audio/src/main/cpp/dsp"
 NINJA_FALSO = """#!/bin/sh
 # ninja -C DIR -t deps | ninja -C DIR -t inputs all
 d="$2"; t="$4"
 if [ -f "$d/fake-rc" ]; then echo "boom de ninja" >&2; exit "$(cat "$d/fake-rc")"; fi
 cat "$d/fake-$t.txt"
+"""
+CTEST_FALSO = """#!/bin/sh
+# ctest --test-dir DIR --show-only=json-v1
+d="$2"
+cat "$d/fake-ctest.json"
+if [ -f "$d/fake-ctest-rc" ]; then echo "boom de ctest" >&2; exit "$(cat "$d/fake-ctest-rc")"; fi
 """
 GRADLEW_FALSO = """#!/bin/sh
 d="$(dirname "$0")"
@@ -1222,6 +1249,7 @@ class Auditoria:
         self.bin = tempfile.mkdtemp(prefix="wma-ag-bin.")
         test.addCleanup(shutil.rmtree, self.bin, True)
         self.fake("ninja", NINJA_FALSO, self.bin)
+        self.fake("ctest", CTEST_FALSO, self.bin)
         self.fake("gradlew", GRADLEW_FALSO, self.d)
         for tarea in ("buildHostJniLib", "buildIosNativeLib"):
             self.escribir_gradle(tarea, self.cpps + self.hdrs)
@@ -1249,8 +1277,24 @@ class Auditoria:
                         h.write(t)
                 self.poner(d, "deps", self.hdrs)
                 self.poner(d, "inputs", self.cpps)
+                self.registrar(d, EJECUTABLES_DE_TEST)
                 dirs.append(d)
         return dirs
+
+    @staticmethod
+    def registrar(d, nombres, fuera=(), pre_test=False, de_otro=()):
+        """Lo que `ctest --show-only=json-v1` va a decir en `d`: un test por ejecutable de `nombres` (en `d`) y
+        uno por cada comando de `fuera` (rutas absolutas). Con `pre_test`, la forma real de
+        `gtest_discover_tests` en PRE_TEST: `cmake -D TEST_EXECUTABLE=<ruta> ... -P LaunchTest.cmake`; `de_otro`
+        son ejecutables de fuera del build dir registrados de esa forma."""
+        if pre_test:
+            cmds = [["/usr/bin/cmake", "-D", "TEST_EXECUTABLE=%s" % e, "-D", "TEST_EXECUTOR=", "-D", "TEST_FILTER=S.C",
+                     "-P", "LaunchTest.cmake"] for e in [os.path.join(d, n) for n in nombres] + list(de_otro)]
+            cmds += [[c, "-P", "x.cmake"] for c in fuera]
+        else:
+            cmds = [[os.path.join(d, n), "--gtest_filter=Suite.Caso"] for n in nombres] + [[c, "-P", "x.cmake"] for c in fuera]
+        with open(os.path.join(d, "fake-ctest.json"), "w", encoding="utf-8") as f:
+            json.dump({"kind": "ctestInfo", "tests": [{"name": "t%d" % i, "command": c} for i, c in enumerate(cmds)]}, f)
 
     def poner(self, d, herramienta, rutas):
         """Lo que `ninja -t deps|inputs` va a decir en la carpeta `d` (rutas desde la raíz)."""
@@ -1276,7 +1320,7 @@ class Auditoria:
             if tests is not None:
                 f.write("# tests: %s\n" % tests)
             for i, r in enumerate(self.cpps[:320]):  # `de_test` lecturas de un ejecutable de test, el resto del intérprete
-                f.write("%s/%s\t%s\n" % (self.d, r, "c++" if i < de_test else "Python"))
+                f.write("%s/%s\t%s\n" % (self.d, r, "core_tests" if i < de_test else "Python"))
             for r, procs in extra:
                 f.write("%s/%s\t%s\n" % (self.d, r, procs))
         return ruta
@@ -1449,6 +1493,17 @@ class TestAuditoria(unittest.TestCase):
         self.assertEqual([y["ruta"] for y in x], ["%s/OTRO.txt" % CPP_DIR])
         self.assertIn("ctest", x[0]["detalle"], "dice quién la lee")
 
+    def test_un_rojo_de_una_lectura_de_test_sale_una_sola_vez(self):
+        # AC-074.2. Atrapa: `traza-tests` es un subconjunto de `traza`: cruzar las dos fuentes con la tabla
+        # repite el rojo de una lectura de un test (fuentes `traza` y `traza-tests`) y lo infla en el resumen.
+        ruta = "%s/NOTAS.md" % CPP_DIR  # la tabla se la saca a la celda
+        t = self.a.traza([(ruta, "core_tests")])
+        d = self.rojo("cpp-tests-macos", "ruta excluida de la celda es input", "--traza", t)
+        x = [(y["tipo"], y["ruta"], y["fuente"]) for y in d["rojos"] if y.get("ruta") == ruta]
+        self.assertEqual(sorted(x), [("lectura no declarada", ruta, "traza"),
+                                     ("ruta excluida de la celda es input", ruta, "traza")], d["rojos"])
+        self.assertEqual(len({(y["tipo"], y.get("ruta")) for y in d["rojos"]}), len(d["rojos"]), "ningún rojo repetido")
+
     def test_la_lectura_trazada_declarada_es_verde(self):
         # Atrapa: la lista declarada que no se aplica (todo lo no-ninja daría rojo).
         t = self.a.traza([("%s/tests/testdata/x.bin" % CPP_DIR, "test_foo")])
@@ -1552,6 +1607,66 @@ class TestAuditoria(unittest.TestCase):
         self.assertEqual(self.aud("cpp-tests-macos", "--traza",
                                   self.a.traza(nombre="mix2.txt", de_test=0, extra=extra))["rojos"], [])
 
+    def test_traza_tests_cuenta_solo_los_ejecutables_que_ctest_registra(self):
+        # AC-074.2. Atrapa: la lista negra de procesos (todo lo que no sea python, cmake, ctest, bash, sh ni
+        # git «es un test»): en una traza en frío clang, ninja y ld leen cientos de headers y harían verde
+        # `traza-tests` sin que ningún test leyera nada. Cuentan los ejecutables que ctest registra, también
+        # con el nombre truncado a MAXCOMLEN (16) por el log del kernel, pero no un prefijo corto.
+        def reads(procs):
+            return [("%s/f%03d.cpp" % (CPP_DIR, i), procs) for i in range(40)]
+        sanas = (("el nombre completo", "effects_tests"),
+                 ("el nombre truncado a 16 por el kernel", "libusb_backend_l"),
+                 ("registrado y con git", "git,core_tests"))
+        for i, (nombre, procs) in enumerate(sanas):
+            with self.subTest(sana=nombre):
+                t = self.a.traza(nombre="w%d.txt" % i, de_test=0, extra=reads(procs))
+                self.assertEqual(self.aud("cpp-tests-macos", "--traza", t)["rojos"], [])
+        ajenas = (("una traza en frío", "clang++,ninja,ld,rm,find,cc1plus"),
+                  ("un test que ctest no registra", "otros_tests"),
+                  ("un prefijo corto de un registrado", "core"),
+                  ("16 caracteres que no son prefijo de ninguno", "libusb_backend_x"))
+        for i, (nombre, procs) in enumerate(ajenas):
+            with self.subTest(ajena=nombre):
+                t = self.a.traza(nombre="a%d.txt" % i, de_test=0, extra=reads(procs))
+                d = self.rojo("cpp-tests-macos", "por debajo del mínimo", "--traza", t)
+                self.assertIn("traza-tests", {x["fuente"] for x in d["rojos"] if x["tipo"] == "por debajo del mínimo"})
+
+    def test_sin_ejecutables_de_test_que_ctest_registre_es_rojo(self):
+        # AC-074.2. Atrapa: la lista blanca vacía o ilegible leída como «nada que contar» (o como «todo cuenta»):
+        # ctest que falla, que no devuelve JSON, que no registra tests o sólo registra comandos que no son
+        # ejecutables del build dir (cmake -P, un compilador) deja `traza-tests` sin fuente: rojo que lo nombra.
+        d0 = None  # lo fija cada caso tras su setUp; los lambdas lo leen al llamarse
+        casos = (("ctest sale con rc 1", "herramienta falló", lambda: self.escribir(d0, "fake-ctest-rc", "1")),
+                 ("ctest no devuelve JSON", "herramienta falló", lambda: self.escribir(d0, "fake-ctest.json", "no es json")),
+                 ("el JSON no es un objeto con tests", "herramienta falló", lambda: self.escribir(d0, "fake-ctest.json", "[]")),
+                 ("ctest no registra ningún test", "inventario vacío", lambda: self.a.registrar(d0, ())),
+                 ("sólo comandos de fuera del build dir", "inventario vacío",
+                  lambda: self.a.registrar(d0, (), fuera=("/opt/homebrew/bin/cmake", "/usr/bin/clang++"))))
+        for nombre, tipo, romper in casos:
+            with self.subTest(caso=nombre):
+                self.setUp()
+                d0 = self.a.dirs["cpp-tests-macos"][0]
+                t = self.a.traza()
+                romper()
+                d = self.rojo("cpp-tests-macos", tipo, "--traza", t)
+                self.assertIn("traza-tests", {x.get("fuente") for x in d["rojos"] if x["tipo"] == tipo}, d["rojos"])
+
+    def test_ctest_con_gtest_discover_tests_pre_test_registra_los_ejecutables_en_test_executable(self):
+        # AC-074.2. Atrapa: leer sólo `command[0]` (con CMake 4.4 y `gtest_discover_tests` en PRE_TEST es
+        # `cmake -D TEST_EXECUTABLE=<ruta> ... -P`): el inventario sale vacío y la auditoría real queda roja.
+        d0 = self.a.dirs["cpp-tests-macos"][0]
+        self.a.registrar(d0, EJECUTABLES_DE_TEST, pre_test=True)
+        t = self.a.traza()
+        self.assertEqual(self.aud("cpp-tests-macos", "--traza", t)["rojos"], [])
+        # un TEST_EXECUTABLE de fuera del build dir no es de la celda: sin ninguno propio, rojo
+        self.a.registrar(d0, (), pre_test=True, de_otro=("/usr/bin/clang++",))
+        d = self.rojo("cpp-tests-macos", "inventario vacío", "--traza", t)
+        self.assertIn("traza-tests", {x.get("fuente") for x in d["rojos"]})
+
+    def escribir(self, d, nombre, texto):
+        with open(os.path.join(d, nombre), "w", encoding="utf-8") as f:
+            f.write(texto)
+
     def test_declarada_y_no_trazada_es_aviso_no_rojo(self):
         # Atrapa: tratar un test salteado (su lectura no aparece) como rojo, o callarlo del todo.
         d = self.aud("cpp-tests-macos", "--traza", self.a.traza())
@@ -1605,6 +1720,153 @@ class TestAuditoria(unittest.TestCase):
         self.assertEqual(cab["rc"], "0")
         self.assertIn("cat", lecturas.get(archivo, set()), sorted(lecturas)[:5])
         self.assertEqual(cab["tests"], "?", "sin el resumen de ctest la cuenta es ilegible, no 0")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_las_centinelas_no_cuentan_como_lectura_de_la_celda(self):
+        # AC-074.2. Atrapa: la lectura de apertura o de cierre (un `head` sobre `.git`) anotada en la traza
+        # como si la hubiera hecho la suite: la celda parecería leer `.git` y la auditoría la juzgaría.
+        archivo = os.path.join(self.a.d, CPP_DIR, "f007.cpp")
+        salida = os.path.join(self.a.bin, "centinelas.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "/bin/cat", archivo], self.a.d)
+        self.assertEqual(rc, 0, out + err)
+        _, lecturas = modulo().leer_traza(salida)
+        self.assertEqual([r for r, quienes in lecturas.items() if "head" in quienes], [], sorted(lecturas))
+
+    def test_una_centinela_se_descarta_solo_si_coinciden_pid_proceso_y_ruta(self):
+        # AC-074.2. Atrapa: descartar por pid solo (el sistema reutiliza pids: una lectura REAL de la suite con el
+        # pid de una centinela ya terminada se perdería de la traza) o por nombre o ruta solos.
+        m = modulo()
+        raiz = os.path.realpath(self.a.d)
+        git = os.path.join(raiz, ".git")
+        casos = [("la centinela", ("head", 11, git), True),
+                 ("otro pid", ("head", 12, git), False),
+                 ("otro proceso con su pid", ("cat", 11, git), False),
+                 ("otra ruta con su pid y proceso", ("head", 11, os.path.join(raiz, "src", "a.cpp")), False),
+                 ("dentro de .git, no .git", ("head", 11, os.path.join(git, "config")), False),
+                 ("un .git de otra raíz", ("head", 11, os.path.join(os.path.dirname(raiz), "otra", ".git")), False)]
+        for nombre, lectura, esperado in casos:
+            with self.subTest(caso=nombre):
+                self.assertEqual(esperado, m._es_centinela(lectura, {11}, raiz))
+
+    def test_el_resumen_dice_que_log_stream_puede_perder_lecturas_sin_avisar(self):
+        # AC-074.2. Atrapa: un verde de la traza que calla que `log stream` pierde alguna lectura sin avisar
+        # (medido: 392 a 400 de 400): parece más fuerte de lo que es.
+        d = self.aud("cpp-tests-macos", "--traza", self.a.traza())
+        por = " | ".join(d["celdas"][0]["no_cubre"])
+        self.assertIn("log stream", por)
+        self.assertIn("sin avisar", por)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_muchos_procesos_cortos_con_una_lectura_cada_uno_se_ven_casi_todos(self):
+        # AC-074.2. Atrapa: la traza que pierde la lectura de un proceso que termina enseguida (`log show`
+        # entrega los reportes del sandbox con minutos de retraso: veía 0 a 5 de 29). Medido con `log stream`
+        # abierto antes: 392 a 400 de 400 y 199 de 200 (tres veces). Con 200 el umbral es 180 (90 %): holgado contra lo medido (98 a
+        # 100 %) y lejos de lo que ve `log show` (menos del 25 %), así que no depende del azar de un proceso.
+        n, minimo = 200, 180
+        for i in range(n):
+            self.a.r.escribir("lecturas/f%03d.txt" % i, "x\n")
+        self.a.r.commit("lecturas")
+        archivos = [os.path.join(self.a.d, "lecturas", "f%03d.txt" % i) for i in range(n)]
+        salida = os.path.join(self.a.bin, "muchos.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "bash", "-c",
+                                   'for f in "${@:2}"; do /bin/cat "$f" >/dev/null; done', "bash", *archivos], self.a.d)
+        self.assertEqual(rc, 0, out + err)
+        _, lecturas = modulo().leer_traza(salida)
+        vistas = sum(1 for a in archivos if "cat" in lecturas.get(a, set()))
+        self.assertGreaterEqual(vistas, minimo, "se vieron %d de %d lecturas" % (vistas, n))
+
+    # Un `log` falso: reenvía el `log stream` real y se porta distinto según el modo. Se inyecta cambiando
+    # LOG_BIN del módulo cargado (nada en producción lo lee del entorno).
+    LOG_FALSO = """#!/usr/bin/env python3
+import os, signal, subprocess, sys, threading, time
+modo, marca = %r, %r
+p = subprocess.Popen(["/usr/bin/log"] + sys.argv[1:], stdout=subprocess.PIPE, text=True)
+signal.signal(signal.SIGTERM, lambda *a: (p.kill(), os._exit(0)))
+if modo == "perdidas":
+    print("=== Messages dropped during live streaming (use `log show` to see what they were)", flush=True)
+def reenviar():
+    for l in p.stdout:
+        if modo == "mudo" or (modo == "sin-cierre" and os.path.exists(marca)):
+            continue
+        print(l, end="", flush=True)
+threading.Thread(target=reenviar, daemon=True).start()
+while True:
+    if modo == "muere" and os.path.exists(marca):
+        p.kill()
+        os._exit(1)
+    time.sleep(0.05)
+"""
+
+    def _trazar_con_log_falso(self, modo, comando):
+        m = modulo()
+        marca = os.path.join(self.a.bin, "marca-" + modo)
+        falso = os.path.join(self.a.bin, "log-" + modo)
+        with open(falso, "w") as f:
+            f.write(self.LOG_FALSO % (modo, marca))
+        os.chmod(falso, 0o755)
+        viejos = (m.LOG_BIN, m.CENTINELA_LIMITE)
+        m.LOG_BIN, m.CENTINELA_LIMITE = falso, 3.0
+        self.addCleanup(lambda: (setattr(m, "LOG_BIN", viejos[0]), setattr(m, "CENTINELA_LIMITE", viejos[1])))
+        salida = os.path.join(self.a.bin, "falso-%s.txt" % modo)
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                m.trazar(self.a.d, [c.replace("MARCA", marca) for c in comando], salida)
+            except m.Indeterminado as e:
+                return str(e), salida
+        return None, salida
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_sin_centinela_de_apertura_no_hay_traza(self):
+        # AC-074.2. Atrapa: arrancar la suite sin saber si el stream ya ve las lecturas (un stream que
+        # nunca vio nada daría una traza vacía o parcial tomada por completa).
+        motivo, salida = self._trazar_con_log_falso("mudo", ["/usr/bin/true"])
+        self.assertIn("centinela de apertura", motivo or "")
+        self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_sin_centinela_de_cierre_no_hay_traza(self):
+        # AC-074.2. Atrapa: cerrar el stream apenas termina el comando, sin saber si ya entregó todo lo suyo.
+        motivo, salida = self._trazar_con_log_falso("sin-cierre", ["/usr/bin/touch", "MARCA"])
+        self.assertIn("centinela de cierre", motivo or "")
+        self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_un_stream_muerto_a_mitad_de_la_corrida_no_da_traza(self):
+        # AC-074.2. Atrapa: un `log stream` que murió con el comando andando y una traza escrita igual con
+        # lo que alcanzó a ver.
+        motivo, salida = self._trazar_con_log_falso("muere", ["/bin/sh", "-c", "touch MARCA; sleep 1"])
+        self.assertIn("antes que el comando", motivo or "")
+        self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_un_aviso_de_mensajes_perdidos_no_da_traza(self):
+        # AC-074.2. Atrapa: ignorar el aviso de `log stream` (\"Messages dropped during live streaming\"): faltan
+        # lecturas y la auditoría las tomaría por inexistentes.
+        motivo, salida = self._trazar_con_log_falso("perdidas", ["/usr/bin/true"])
+        self.assertIn("mensajes perdidos", motivo or "")
+        self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_ningun_log_stream_queda_vivo_despues_de_un_term(self):
+        # AC-074.2. Atrapa: un `log stream` huérfano cuando `gate.sh` (o quien sea) corta `--trazar` con TERM
+        # en mitad de la corrida: queda vivo, leyendo el log del sistema, sin dueño.
+        listo = os.path.join(self.a.bin, "listo")
+        p = subprocess.Popen([sys.executable, SCRIPT, "--trazar", "--raiz", self.a.d, "--salida",
+                              os.path.join(self.a.bin, "term.txt"), "--", "/bin/sh", "-c", 'touch "$0"; exec sleep 60', listo],
+                             cwd=self.a.d, env=_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        fin = time.monotonic() + 60
+        while not os.path.exists(listo) and p.poll() is None and time.monotonic() < fin:
+            time.sleep(0.1)
+        self.assertTrue(os.path.exists(listo), "la corrida no arrancó")
+        vivos = lambda: [l for l in subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout.splitlines()
+                         if "log stream" in l and self.a.d in l]
+        # si el código está roto, el huérfano que deja este test no sobrevive al test (por pid, el de su raíz única)
+        self.addCleanup(lambda: [os.kill(int(l.split()[0]), signal.SIGKILL) for l in vivos()])
+        self.assertEqual(len(vivos()), 1, "el stream está abierto durante la corrida")
+        p.terminate()
+        p.communicate(timeout=60)
+        self.assertEqual(vivos(), [], "ningún `log stream` queda vivo")
 
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
     def test_trazar_registra_cuantos_tests_corrio_ctest(self):
@@ -1663,6 +1925,26 @@ class TestAuditoria(unittest.TestCase):
                 self.assertIn("no está ignorada", err)
                 self.assertFalse(os.path.exists(marca), "el comando no corre")
                 self.assertFalse(os.path.exists(os.path.join(self.a.d, salida)))
+
+    def test_una_salida_que_por_symlink_cae_dentro_de_la_raiz_es_de_uso(self):
+        # AC-074.2. Atrapa: resolver los symlinks sólo del directorio padre y sólo después de normalizar
+        # los `..` de forma léxica: `--salida` por un symlink (el archivo mismo, el padre, o un padre
+        # seguido de `..`) escribe dentro de la raíz y cambia la huella. Rc 2, sin correr el comando.
+        self.a.r.escribir("sub/x.txt")
+        os.symlink(os.path.join(self.a.d, "sub"), os.path.join(self.a.bin, "padre"))
+        os.symlink(os.path.join(self.a.d, "traza.txt"), os.path.join(self.a.bin, "archivo.txt"))
+        casos = (("el archivo es un symlink", os.path.join(self.a.bin, "archivo.txt")),
+                 ("el padre es un symlink", os.path.join(self.a.bin, "padre", "traza.txt")),
+                 ("un padre symlink y `..`", os.path.join(self.a.bin, "padre", "..", "traza.txt")))
+        for i, (nombre, salida) in enumerate(casos):
+            with self.subTest(caso=nombre):
+                marca = os.path.join(self.a.bin, "corrio%d" % i)
+                rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "touch", marca],
+                                          self.a.d)
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn("no está ignorada", err)
+                self.assertFalse(os.path.exists(marca), "el comando no corre")
+                self.assertFalse(os.path.exists(os.path.join(self.a.d, "traza.txt")))
 
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
     def test_una_salida_ignorada_dentro_de_la_raiz_se_acepta(self):

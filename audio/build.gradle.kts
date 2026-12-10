@@ -321,6 +321,19 @@ tasks.withType<Test>().named { it.endsWith("UnitTest") }.configureEach {
     finalizedBy(jniHarnessCoverage)
 }
 
+// AC-074.12 — el simulador del test de iOS lo pone quien lo corre. `scripts/gate.sh` crea el suyo
+// y se lo pasa por `-Pwma.simulatorUdid=<udid>`; sin la propiedad la task queda como el plugin la
+// deja (un iPhone por nombre, que él mismo enciende). Con UDID el simulador ya está encendido:
+// `standalone` (default true: `simctl spawn --standalone`) lo bootearía aparte, así que va en false.
+// La propiedad se lee con `providers.gradleProperty`: lo que configuration cache registra como input.
+val wmaSimulatorUdid = providers.gradleProperty("wma.simulatorUdid")
+tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest>().configureEach {
+    wmaSimulatorUdid.orNull?.let { udid ->
+        device.set(udid)
+        standalone.set(false)
+    }
+}
+
 // KMP automatically creates publications for each target.
 // We only configure the repository here.
 publishing {

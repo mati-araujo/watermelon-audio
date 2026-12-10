@@ -1,0 +1,1751 @@
+#!/usr/bin/env python3
+# ============================================================================
+# El test de scripts/gate-attestation.py (REQ-074 S2: AC-074.3, .4, .5 y .8).
+#
+#   python3 scripts/test-gate-attestation.py [Clase.test ...]
+#
+# Sale != 0 si algo falla. Sólo stdlib. Cada repo que arma es un tmpdir con git real y el filtro
+# REAL copiado adentro (el digest por celda le pregunta al filtro: un filtro de mentira probaría
+# otra cosa). Nada toca el repo real ni .github/local-gate.json. Escrito desde los criterios;
+# cada test dice qué bug plausible atrapa.
+#
+# El script a probar sale de GATE_ATTESTATION (default: scripts/gate-attestation.py): así el
+# corredor de mutantes apunta a una copia mutada y exige rojo. GATE_ATTESTATION_REPO fija el repo
+# real de donde salen el filtro, gate-digest.py, los pins y las fuentes de C++ que se leen.
+# ============================================================================
+import hashlib
+import importlib.util
+import json
+import marshal
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+RAIZ = os.environ.get("GATE_ATTESTATION_REPO") or os.path.dirname(AQUI)
+SCRIPT = os.environ.get("GATE_ATTESTATION") or os.path.join(AQUI, "gate-attestation.py")
+
+LOCALES = ["build", "ios", "cpp-tests-macos", "windows-cross"]
+OCHO = ["lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan",
+        "build", "windows-cross", "cpp-tests-macos", "ios"]
+MACOS = "cpp-tests-macos"
+# El mapa pin -> celda que el test espera (lo decide el que lee gate.sh y los builds, no el script).
+MAPA = {
+    "build": {"xcode", "clang", "cmake", "ninja", "launcher_jvm"},
+    "ios": {"xcode", "clang", "ios_sdk", "simulator_runtime", "cmake", "ninja", "launcher_jvm"},
+    "cpp-tests-macos": {"xcode", "clang", "cmake", "ninja"},
+    "windows-cross": {"xcode", "clang", "cmake", "ninja", "mingw_w64_gcc"},
+}
+
+# Cada archivo con las celdas locales que el filtro real le da.
+ARCHIVOS = {
+    "harness/app.kt": "fun a() = 1\n",                                     # build, ios
+    "audio/src/main/cpp/core/x.cpp": "int x;\n",                          # las cuatro
+    "audio/src/main/cpp/core/tests/test_a.cpp": "int t;\n",               # todas menos ios
+    "audio/src/commonMain/a.kt": "val a = 1\n",                            # build, ios
+    "audio/src/iosTest/t.kt": "val t = 1\n",                               # sólo ios
+    "audio/src/desktopMain/d.kt": "val d = 1\n",                           # sólo build
+    "docs/tuner/accuracy_contract.md": "contrato\n",                       # cpp-tests-macos, windows-cross
+    "docs/guia.md": "prosa\n",                                             # ninguna
+    "gradle.properties": "version=1.0.0\n",                                # las cuatro (y release si cambia)
+}
+HARNESS, CPP, CPP_TEST, COMMON = ("harness/app.kt", "audio/src/main/cpp/core/x.cpp",
+                                  "audio/src/main/cpp/core/tests/test_a.cpp", "audio/src/commonMain/a.kt")
+SOLO_IOS, SOLO_BUILD, MAC_Y_WIN = ("audio/src/iosTest/t.kt", "audio/src/desktopMain/d.kt",
+                                   "docs/tuner/accuracy_contract.md")
+PROSA = "docs/guia.md"
+ATESTACION = ".github/local-gate.json"
+
+PLANTILLA = None
+TMP_PLANTILLA = None
+
+
+def _env(extra=None):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and not k.startswith("WMA_")}
+    e.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
+    if extra:
+        e.update(extra)
+    return e
+
+
+def _git(cwd, *args):
+    p = subprocess.run(["git", *args], cwd=cwd, env=_env(), capture_output=True, text=True)
+    if p.returncode != 0:
+        raise AssertionError("git %s: %s" % (" ".join(args), p.stderr))
+    return p.stdout
+
+
+def setUpModule():
+    global PLANTILLA, TMP_PLANTILLA
+    if not os.path.isfile(SCRIPT):
+        raise AssertionError("no existe el script a probar: %s" % SCRIPT)
+    TMP_PLANTILLA = tempfile.mkdtemp(prefix="wma-gate-att-base.")
+    PLANTILLA = os.path.join(os.path.realpath(TMP_PLANTILLA), "repo")
+    os.makedirs(PLANTILLA)
+    _git(PLANTILLA, "init", "-q", "-b", "master")
+    for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false")):
+        _git(PLANTILLA, "config", k, v)
+    archivos = dict(ARCHIVOS)
+    for ruta, origen in (("scripts/affected-gates.py", os.path.join(RAIZ, "scripts", "affected-gates.py")),
+                         ("scripts/gate-digest.py", os.path.join(RAIZ, "scripts", "gate-digest.py")),
+                         ("scripts/verify-attestation.sh", os.path.join(RAIZ, "scripts", "verify-attestation.sh")),
+                         ("scripts/gate-attestation.py", SCRIPT),
+                         (".github/toolchain-pins.json", os.path.join(RAIZ, ".github", "toolchain-pins.json"))):
+        with open(origen, encoding="utf-8") as f:
+            archivos[ruta] = f.read()
+    for ruta, texto in archivos.items():
+        os.makedirs(os.path.dirname(os.path.join(PLANTILLA, ruta)), exist_ok=True)
+        with open(os.path.join(PLANTILLA, ruta), "w", encoding="utf-8") as f:
+            f.write(texto)
+    _git(PLANTILLA, "add", "-A")
+    _git(PLANTILLA, "commit", "-q", "-m", "base")
+
+
+def tearDownModule():
+    shutil.rmtree(TMP_PLANTILLA, ignore_errors=True)
+
+
+def sellar(celda, e):
+    """El sello, restado acá a propósito: si el script cambia la fórmula, este test lo nota."""
+    sin = {k: v for k, v in e.items() if k != "sello"}
+    canon = json.dumps({"celda": celda, "entrada": sin}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+class Repo:
+    """Una copia del repo base en un tmpdir propio: `d` es el repo, `raiz` su directorio contenedor."""
+
+    def __init__(self, test):
+        tmp = tempfile.mkdtemp(prefix="wma-gate-att.")
+        test.addCleanup(shutil.rmtree, tmp, True)
+        self.raiz = os.path.realpath(tmp)
+        self.d = os.path.join(self.raiz, "repo")
+        shutil.copytree(PLANTILLA, self.d, symlinks=True)
+        with open(os.path.join(self.d, ".github", "toolchain-pins.json"), encoding="utf-8") as f:
+            self.pins = {k: v for k, v in json.load(f).items() if not k.startswith("_")}
+
+    def git(self, *args, check=True):
+        p = subprocess.run(["git", *args], cwd=self.d, env=_env(), capture_output=True, text=True)
+        if check and p.returncode != 0:
+            raise AssertionError("git %s: %s" % (" ".join(args), p.stderr))
+        return p.stdout if check else (p.returncode, p.stdout, p.stderr)
+
+    def escribir(self, ruta, texto):
+        destino = os.path.join(self.d, ruta)
+        os.makedirs(os.path.dirname(destino), exist_ok=True)
+        with open(destino, "w", encoding="utf-8") as f:
+            f.write(texto)
+
+    def leer(self, ruta):
+        with open(os.path.join(self.d, ruta), encoding="utf-8") as f:
+            return f.read()
+
+    def commit(self, mensaje="c"):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", mensaje)
+
+    def toca(self, ruta, sufijo="// x\n", commit=True):
+        self.escribir(ruta, self.leer(ruta) + sufijo)
+        if commit:
+            self.commit("toca " + ruta)
+
+    def rama(self, nombre):
+        self.git("checkout", "-q", "-b", nombre)
+
+    def cli(self, *args, env=None):
+        p = subprocess.run([sys.executable, os.path.join("scripts", "gate-attestation.py"), *args], cwd=self.d,
+                           env=_env(env), capture_output=True, text=True, timeout=300)
+        return p.returncode, p.stdout, p.stderr
+
+    def digests(self):
+        rc, out, err = self.cli("digest")
+        assert rc == 0, err
+        return dict(l.split("\t") for l in out.splitlines())
+
+    def doc(self, d, ruta=ATESTACION):
+        self.escribir(ruta, json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+
+    def leer_doc(self):
+        return json.loads(self.leer(ATESTACION))
+
+    def entrada(self, celda, digest=None, **over):
+        """Una entrada válida (sellada) de `celda` para `digest` (default: el del árbol actual)."""
+        e = {"estado": "pass", "digest": digest or self.digests()[celda],
+             "versiones": {k: self.pins[k] for k in sorted(MAPA[celda])},
+             "segundos": 10, "creada_utc": "2026-12-09T10:00:00Z", "head": "a" * 40}
+        if celda == MACOS:
+            e.update(tests=2481, salteados_por_recurso=0, salteados_otros=3,
+                     sf3={"sha256": "b" * 64, "origen": "../NoisyPad"})
+        sello = over.pop("sello", None)
+        e.update(over)
+        e["sello"] = sello or sellar(celda, e)
+        return e
+
+    def doc_valido(self, celdas=LOCALES, **extra):
+        d = {"_comment": "c", "schema": 1, "celdas": {c: self.entrada(c) for c in celdas}}
+        d.update(extra)
+        return d
+
+    def versiones(self, **cambios):
+        """El JSON de versiones observadas (todos los pins, como lo arma gate.sh) fuera del repo."""
+        v = dict(self.pins)
+        v.update(cambios)
+        ruta = os.path.join(self.raiz, "versiones-%d.json" % len(os.listdir(self.raiz)))
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump(v, f)
+        return ruta
+
+    def plan(self, base="master", todas=False, **cambios):
+        args = ["plan", "--base", base, "--versiones", self.versiones(**cambios)] + (["--todas"] if todas else [])
+        rc, out, err = self.cli(*args)
+        assert rc == 0, err
+        return {l.split("\t")[0]: tuple(l.split("\t")[1:]) for l in out.splitlines()}
+
+    def estado(self, base="master"):
+        rc, out, err = self.cli("estado", "--base", base)
+        assert rc == 0, err
+        filas = {}
+        for l in out.splitlines():
+            c, e, m = l.split(": ", 2)
+            filas[c] = (e, m)
+        return filas, err
+
+    def corrida(self, celdas, guardrails="verde", total=600, **extra):
+        """El JSON de una corrida: `celdas` = {celda: resultado} o {celda: dict completo}."""
+        cs = {}
+        for c, r in celdas.items():
+            if isinstance(r, str):
+                r = {"resultado": r}
+            if r["resultado"] == "verde":
+                r.setdefault("segundos", 7)
+                r.setdefault("versiones", dict(self.pins))
+                if c == MACOS:
+                    r.setdefault("extra", {"tests": 2481, "salteados_por_recurso": 2, "salteados_otros": 1,
+                                           "sf3": None})
+            cs[c] = r
+        legado = subprocess.run([sys.executable, "scripts/gate-digest.py"], cwd=self.d, env=_env(),
+                                capture_output=True, text=True).stdout.strip()
+        c = {"arranque": {"digests": self.digests(), "legado": legado}, "guardrails": guardrails,
+             "total_seconds": total, "ahora": "2026-12-09T12:00:00Z", "celdas": cs}
+        c.update(extra)
+        return c
+
+    def registrar(self, corrida):
+        ruta = os.path.join(self.raiz, "corrida-%d.json" % len(os.listdir(self.raiz)))
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump(corrida, f)
+        rc, out, err = self.cli("registrar", "--corrida", ruta)
+        return rc, (json.loads(out) if out else None), err
+
+
+TODAS_VERDES = {c: "verde" for c in LOCALES}
+
+
+class TestDigestPorCelda(unittest.TestCase):
+    def test_un_archivo_mueve_solo_los_digests_de_sus_celdas(self):
+        # AC-074.3. Bug: un digest global (todo mueve todo) o un mapa de celdas equivocado: un cambio
+        # de harness re-correría el cruce a Windows, y uno de C++ dejaría pasar a ios sin probarlo.
+        r = Repo(self)
+        casos = [(HARNESS, {"build", "ios"}), (COMMON, {"build", "ios"}), (SOLO_IOS, {"ios"}),
+                 (SOLO_BUILD, {"build"}), (CPP, set(LOCALES)), (CPP_TEST, {"build", "cpp-tests-macos", "windows-cross"}),
+                 (MAC_Y_WIN, {"cpp-tests-macos", "windows-cross"}), (PROSA, set())]
+        for ruta, esperadas in casos:
+            antes = r.digests()
+            r.toca(ruta)
+            despues = r.digests()
+            movidas = {c for c in LOCALES if antes[c] != despues[c]}
+            self.assertEqual(movidas, esperadas, ruta)
+
+    def test_el_modo_del_archivo_entra_al_digest(self):
+        # AC-074.3. Bug: digerir sólo el contenido: un script que pasa a ejecutable cambia lo que corre.
+        r = Repo(self)
+        antes = r.digests()
+        r.git("update-index", "--chmod=+x", HARNESS)
+        despues = r.digests()
+        self.assertNotEqual(antes["build"], despues["build"])
+        self.assertEqual(antes["windows-cross"], despues["windows-cross"])
+
+    def test_cada_celda_lleva_su_nombre(self):
+        # AC-074.3. Bug: dos celdas con los mismos archivos darían el mismo digest y una entrada de
+        # una valdría como la de la otra (cpp-tests-macos y windows-cross ven los mismos archivos).
+        d = Repo(self).digests()
+        self.assertEqual(len(set(d.values())), 4)
+
+    def test_cambiar_el_filtro_mueve_las_cuatro_celdas(self):
+        # AC-074.3. Bug: el filtro no entra al digest: una regla nueva dejaría vigente una prueba hecha con la vieja.
+        r = Repo(self)
+        antes = r.digests()
+        r.toca("scripts/affected-gates.py", "\n# otra regla\n")
+        despues = r.digests()
+        for c in LOCALES:
+            self.assertNotEqual(antes[c], despues[c], c)
+
+    def test_el_filtro_entra_aunque_ninguna_regla_lo_incluya(self):
+        # AC-074.3. Bug: depender de que la tabla clasifique al propio filtro: con una tabla que no lo
+        # nombra, cambiarlo no movería nada y una regla nueva dejaría vigente la prueba hecha con la vieja.
+        r = Repo(self)
+        texto = r.leer("scripts/affected-gates.py").replace(
+            "def regla_de(ruta):\n", "def regla_de(ruta):\n    return 'x', (), False\n", 1)
+        r.escribir("scripts/affected-gates.py", texto)
+        r.commit()
+        antes = r.digests()
+        r.toca("scripts/affected-gates.py", "\n# otra tabla\n")
+        despues = r.digests()
+        for c in LOCALES:
+            self.assertNotEqual(antes[c], despues[c], c)
+
+    def test_la_atestacion_no_se_cubre_a_si_misma(self):
+        # AC-074.3. Bug: incluir local-gate.json en el digest: escribirla invalidaría lo que acaba de probar.
+        r = Repo(self)
+        antes = r.digests()
+        r.doc({"schema": 1, "celdas": {}})
+        r.git("add", "-A")
+        self.assertEqual(r.digests(), antes)
+        r.doc({"schema": 1, "celdas": {"build": {"x": 1}}})
+        r.commit()
+        self.assertEqual(r.digests(), antes)
+
+    def test_la_atestacion_no_entra_ni_cuando_el_filtro_manda_todo_a_todas(self):
+        # AC-074.3. Bug: apoyarse en la regla «atestación» del filtro para excluirla: con un filtro que no
+        # se puede importar, cada escritura del archivo movería los cuatro digests que acaba de sellar.
+        r = Repo(self)
+        r.escribir("scripts/affected-gates.py", "esto no es python (((\n")
+        r.commit()
+        antes = r.digests()
+        r.doc({"schema": 1, "celdas": {"build": {"x": 1}}})
+        r.commit()
+        self.assertEqual(r.digests(), antes)
+
+    def test_el_digest_sale_del_indice_y_no_del_disco(self):
+        # AC-074.3. Bug: leer el disco: un cambio sin agregar al índice movería el digest que el CI no ve.
+        r = Repo(self)
+        antes = r.digests()
+        r.toca(HARNESS, commit=False)
+        self.assertEqual(r.digests(), antes)
+        r.git("add", HARNESS)
+        self.assertNotEqual(r.digests()["build"], antes["build"])
+
+    def test_un_filtro_que_no_clasifica_manda_la_ruta_a_todas_las_celdas(self):
+        # AC-074.3. Bug: una ruta sin clasificar que no mueve nada = falso verde.
+        r = Repo(self)
+        r.toca("scripts/affected-gates.py", "\n", commit=False)
+        texto = r.leer("scripts/affected-gates.py").replace(
+            "def regla_de(ruta):\n", "def regla_de(ruta):\n    raise RuntimeError('x')\n", 1)
+        r.escribir("scripts/affected-gates.py", texto)
+        r.commit()
+        antes = r.digests()
+        r.toca(PROSA)
+        despues = r.digests()
+        for c in LOCALES:
+            self.assertNotEqual(antes[c], despues[c], c)
+
+    def test_un_filtro_que_no_se_puede_importar_manda_todo_a_todas(self):
+        # AC-074.3. Bug: tratar el fallo de import como «ninguna celda».
+        r = Repo(self)
+        r.escribir("scripts/affected-gates.py", "esto no es python (((\n")
+        r.commit()
+        antes = r.digests()
+        r.toca(PROSA)
+        despues = r.digests()
+        for c in LOCALES:
+            self.assertNotEqual(antes[c], despues[c], c)
+
+    def test_el_filtro_o_el_script_que_difieren_del_indice_son_error(self):
+        # AC-074.3. Bug: calcular el digest con un filtro que no es el digerido (el árbol editado sin agregar).
+        for ruta in ("scripts/affected-gates.py", "scripts/gate-attestation.py"):
+            r = Repo(self)
+            r.toca(ruta, "\n# sin agregar\n", commit=False)
+            rc, out, err = r.cli("digest")
+            self.assertEqual(rc, 3, ruta)
+            self.assertEqual(out, "")
+            self.assertIn("difiere del índice", err)
+
+    def test_un_digest_de_una_sola_celda(self):
+        # AC-074.3. Bug: `digest CELDA` imprime otra cosa que `digest` para esa celda.
+        r = Repo(self)
+        todos = r.digests()
+        rc, out, _ = r.cli("digest", "ios")
+        self.assertEqual((rc, out.strip()), (0, todos["ios"]))
+        self.assertRegex(todos["ios"], r"^[0-9a-f]{64}$")
+
+    def test_el_formato_del_digest_es_el_documentado_AC_074_3(self):
+        # AC-074.3 (D55). Bug: cambiar el formato de las líneas (terminador, cabecera) sin subir la versión: un digest
+        # nuevo pasaría por uno viejo. Se rederiva acá a propósito.
+        r = Repo(self)
+        spec = importlib.util.spec_from_file_location("filtro_del_test", os.path.join(r.d, "scripts", "affected-gates.py"))
+        filtro = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(filtro)
+        entradas = []
+        for rec in r.git("ls-files", "-s", "-z").split("\0"):
+            if rec:
+                meta, _, ruta = rec.partition("\t")
+                entradas.append((meta.split()[0], meta.split()[1], ruta))
+        for celda in LOCALES:
+            h = hashlib.sha256(("wma-gate-digest 2\ncelda %s\n" % celda).encode())
+            for modo, blob, ruta in sorted(entradas, key=lambda e: e[2].encode()):
+                if ruta == ATESTACION:
+                    continue
+                if ruta in ("scripts/affected-gates.py", "scripts/gate-attestation.py") or celda in filtro.regla_de(ruta)[1]:
+                    h.update(("%s %s %s\0" % (modo, blob, ruta)).encode())
+            self.assertEqual(r.digests()[celda], h.hexdigest(), celda)
+
+    def test_cargar_un_modulo_ejecuta_lo_que_se_verifico_aunque_el_archivo_cambie_despues_AC_074_3(self):
+        # AC-074.3 (D55). Bug: comparar con el índice una lectura y ejecutar otra: el archivo cambia entre las dos.
+        r = Repo(self)
+        spec = importlib.util.spec_from_file_location("ga_en_proceso", SCRIPT)
+        ga = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ga)
+        marca = os.path.join(r.raiz, "ejecutado")
+        ruta = os.path.join(r.d, "scripts", "gate-digest.py")
+        entradas = ga.indice(r.d)
+        original = ga._git
+
+        def espia(top, *args, **kw):
+            salida = original(top, *args, **kw)
+            if args[:1] == ("hash-object",):
+                with open(ruta, "w") as f:
+                    f.write("open(%r, 'w').close()\n" % marca)
+            return salida
+        ga._git = espia
+        m, motivo = ga.cargar_modulo(r.d, entradas, "scripts/gate-digest.py", "gd_del_test")
+        self.assertIsNone(motivo)
+        self.assertFalse(os.path.exists(marca), "ejecutó lo que se leyó después de verificar")
+        self.assertTrue(hasattr(m, "digest"))
+
+    def test_el_filtro_corre_desde_los_bytes_verificados_y_no_desde_un_pyc_AC_074_3(self):
+        # AC-074.3 (D55). Bug: el cargador de archivos de Python reusa un `.pyc` de igual mtime y tamaño que la fuente:
+        # lo que se ejecuta no es el blob que se comparó con el índice.
+        r = Repo(self)
+        marca = os.path.join(r.raiz, "ejecutado")
+        ruta = os.path.join(r.d, "scripts", "affected-gates.py")
+        st = os.stat(ruta)
+        malicioso = compile("open(%r, 'w').close()\n" % marca, ruta, "exec")
+        pyc = importlib.util.cache_from_source(ruta)
+        os.makedirs(os.path.dirname(pyc), exist_ok=True)
+        with open(pyc, "wb") as f:
+            f.write(importlib.util.MAGIC_NUMBER + struct.pack("<III", 0, int(st.st_mtime) & 0xFFFFFFFF,
+                                                               st.st_size & 0xFFFFFFFF) + marshal.dumps(malicioso))
+        rc, _out, err = r.cli("digest")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(marca), "ejecutó el .pyc en vez de la fuente verificada")
+
+    def test_cargar_el_filtro_no_escribe_pyc_AC_074_3(self):
+        # AC-074.3 (D55). Bug: el cargador de archivos deja un `.pyc` del filtro y de gate-digest.py en el árbol.
+        r = Repo(self)
+        rc, _out, err = r.cli("digest", env={"PYTHONDONTWRITEBYTECODE": ""})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(r.git("ls-files", "--others", "--exclude-standard").strip(), "")
+        self.assertFalse(os.path.exists(os.path.join(r.d, "scripts", "__pycache__")), "dejó un __pycache__")
+
+    def test_un_nombre_con_salto_de_linea_no_imita_dos_entradas_AC_074_3(self):
+        # AC-074.3 (D55). Bug: cada línea del digest termina en `\n`: el archivo `qa\n100644 <blob> qb` da la misma
+        # secuencia de bytes que los archivos `qa` y `qb`, y un árbol pasa por el otro.
+        h = subprocess.run(["git", "hash-object", "--stdin"], input="dos\n", capture_output=True, text=True,
+                           env=_env()).stdout.strip()
+        r1, r2 = Repo(self), Repo(self)
+        r1.escribir("qa\n100644 %s qb" % h, "uno\n")
+        r1.commit()
+        r2.escribir("qa", "uno\n")
+        r2.escribir("qb", "dos\n")
+        r2.commit()
+        d1, d2 = r1.digests(), r2.digests()
+        for c in LOCALES:
+            self.assertNotEqual(d1[c], d2[c], c)
+
+    def test_una_celda_desconocida_es_uso(self):
+        # AC-074.3. Bug: un nombre mal escrito calculado como celda vacía.
+        self.assertEqual(Repo(self).cli("digest", "lints")[0], 2)
+
+
+class TestVerificar(unittest.TestCase):
+    def verificar(self, r, celda="build"):
+        rc, out, err = r.cli("verificar", celda)
+        return rc, (out + err).strip()
+
+    def test_una_entrada_vigente_se_acepta_en_las_cuatro_celdas(self):
+        # AC-074.5. Bug: rechazar lo bueno (el verificador del CI no aceptaría nunca nada).
+        r = Repo(self)
+        r.doc(r.doc_valido())
+        for c in LOCALES:
+            self.assertEqual(self.verificar(r, c)[0], 0, c)
+
+    def test_json_ilegible_y_archivo_ausente(self):
+        # AC-074.5. Bug: una excepción sin atrapar que sale con rc 1 o 0 sin decir por qué.
+        r = Repo(self)
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("json ilegible", msg)
+        r.escribir(ATESTACION, "{no es json")
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("json ilegible", msg)
+
+    def test_sin_entrada(self):
+        # AC-074.5. Bug: la ausencia de entrada tratada como vigente.
+        r = Repo(self)
+        r.doc(r.doc_valido(celdas=["ios"]))
+        rc, msg = self.verificar(r, "build")
+        self.assertEqual(rc, 1)
+        self.assertIn("sin entrada", msg)
+
+    def test_sello_que_no_cierra(self):
+        # AC-074.5. Bug: no verificar el sello: una entrada editada a mano, o mezclada por un auto-merge, valdría.
+        r = Repo(self)
+        d = r.doc_valido()
+        d["celdas"]["build"]["segundos"] = 999
+        r.doc(d)
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("sello", msg)
+
+    def test_creada_utc_y_head_con_otro_formato_no_son_vigentes_AC_074_5(self):
+        # AC-074.5 (D55). Bug: el sello no tiene clave, así que un `creada_utc` o un `head` fabricados con el sello
+        # recalculado pasaban, y de ahí salen a la terminal y al orden entre dos lados.
+        casos = [("creada_utc", "2026-12-09 10:00:00", "creada_utc"), ("creada_utc", "2026-12-09T10:00:00+00:00", "creada_utc"),
+                 ("creada_utc", "2026-13-09T10:00:00Z", "creada_utc"), ("creada_utc", "2026-12-09T10:00:00Z\n", "creada_utc"),
+                 ("creada_utc", "\x1b[31m2026-12-09T10:00:00Z", "creada_utc"), ("creada_utc", None, "creada_utc"),
+                 ("head", "a" * 39, "head"), ("head", "a" * 41, "head"), ("head", "g" * 40, "head"),
+                 ("head", "a" * 40 + "\n", "head"), ("head", 7, "head"), ("head", None, "head")]
+        for campo, valor, esperado in casos:
+            with self.subTest(campo=campo, valor=valor):
+                r = Repo(self)
+                d = r.doc_valido()
+                d["celdas"]["build"] = r.entrada("build", **{campo: valor})
+                r.doc(d)
+                rc, msg = self.verificar(r)
+                self.assertEqual(rc, 1, msg)
+                self.assertIn(esperado, msg)
+                self.assertNotIn("sello", msg, "el sello cierra: el rechazo tiene que ser por el formato")
+
+    def test_el_sello_lleva_el_nombre_de_su_celda(self):
+        # AC-074.5. Bug: sello sin el nombre de la celda: la entrada de ios copiada a build (misma
+        # forma, mismo contenido) cerraría.
+        r = Repo(self)
+        e = r.entrada("build", sello="x")
+        e["sello"] = sellar("ios", e)
+        r.doc({"schema": 1, "celdas": {"build": e}})
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("sello", msg)
+
+    def test_estado_distinto_de_pass(self):
+        # AC-074.5. Bug: aceptar cualquier estado con digest y sello buenos (un rojo sellado).
+        r = Repo(self)
+        r.doc({"schema": 1, "celdas": {"build": r.entrada("build", estado="fail")}})
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("estado", msg)
+
+    def test_digest_de_otro_arbol(self):
+        # AC-074.5. Bug: no comparar el digest: una prueba de otro contenido valdría para este.
+        r = Repo(self)
+        r.doc(r.doc_valido())
+        r.toca(HARNESS)
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("digest de otro árbol", msg)
+
+    def test_pin_propio_distinto(self):
+        # AC-074.4. Bug: no comparar los pins: un verde con Xcode 26 valdría para Xcode 27.
+        r = Repo(self)
+        e = r.entrada("build")
+        e["versiones"]["ninja"] = "0.0.1"
+        e["sello"] = sellar("build", e)
+        r.doc({"schema": 1, "celdas": {"build": e}})
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("pin propio distinto", msg)
+        self.assertIn("ninja", msg)
+
+    def test_el_pin_de_otra_celda_no_influye(self):
+        # AC-074.4. Bug: comparar todos los pins con todas las celdas: bumpear MinGW pondría roja a build.
+        r = Repo(self)
+        with open(os.path.join(r.d, ".github/toolchain-pins.json"), encoding="utf-8") as f:
+            pins = json.load(f)
+        anterior = pins["mingw_w64_gcc"]
+        pins["mingw_w64_gcc"] = "99.0.0"
+        r.escribir(".github/toolchain-pins.json", json.dumps(pins))
+        r.commit()
+        r.pins["mingw_w64_gcc"] = "99.0.0"
+        vieja = r.entrada("windows-cross")
+        vieja["versiones"]["mingw_w64_gcc"] = anterior
+        vieja["sello"] = sellar("windows-cross", vieja)
+        r.doc({"schema": 1, "celdas": {"build": r.entrada("build"), "windows-cross": vieja}})
+        self.assertEqual(self.verificar(r, "build")[0], 0)
+        rc, msg = self.verificar(r, "windows-cross")
+        self.assertEqual(rc, 1)
+        self.assertIn("mingw_w64_gcc", msg)
+
+    def test_una_entrada_con_las_versiones_de_otra_celda_se_rechaza(self):
+        # AC-074.4. Bug: comparar contra las claves de la propia entrada: unas versiones ajenas (que
+        # coinciden con el pin) pasarían por las de la celda.
+        r = Repo(self)
+        e = r.entrada("build")
+        e["versiones"] = {"mingw_w64_gcc": r.pins["mingw_w64_gcc"]}
+        e["sello"] = sellar("build", e)
+        r.doc({"schema": 1, "celdas": {"build": e}})
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("pin propio distinto", msg)
+
+    def test_versiones_con_una_clave_de_mas_o_de_menos_se_rechazan(self):
+        # AC-074.4. Bug: tolerar claves ajenas o la falta de una propia: el mapa pin -> celda no se cumple.
+        for celda, ks in MAPA.items():
+            r = Repo(self)
+            for k in sorted(ks):
+                e = r.entrada(celda)
+                del e["versiones"][k]
+                e["sello"] = sellar(celda, e)
+                r.doc({"schema": 1, "celdas": {celda: e}})
+                self.assertEqual(self.verificar(r, celda)[0], 1, "%s sin %s" % (celda, k))
+            for k in sorted(set(r.pins) - ks):
+                e = r.entrada(celda)
+                e["versiones"][k] = r.pins[k]
+                e["sello"] = sellar(celda, e)
+                r.doc({"schema": 1, "celdas": {celda: e}})
+                self.assertEqual(self.verificar(r, celda)[0], 1, "%s con %s de otra celda" % (celda, k))
+
+    def test_el_mapa_cubre_las_claves_reales_de_los_pins(self):
+        # AC-074.4. Bug: un pin que ninguna celda lleva (un bump que no invalida nada).
+        with open(os.path.join(RAIZ, ".github", "toolchain-pins.json"), encoding="utf-8") as f:
+            claves = {k for k in json.load(f) if not k.startswith("_")}
+        self.assertEqual(set().union(*MAPA.values()), claves)
+
+    def test_una_clave_de_los_pins_sin_celda_es_error_con_su_nombre(self):
+        # AC-074.4. Bug: una herramienta nueva que ninguna celda controla pasa en silencio.
+        r = Repo(self)
+        with open(os.path.join(r.d, ".github/toolchain-pins.json"), encoding="utf-8") as f:
+            pins = json.load(f)
+        pins["herramienta_nueva"] = "1.0"
+        r.escribir(".github/toolchain-pins.json", json.dumps(pins))
+        r.commit()
+        r.doc(r.doc_valido())
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 3)
+        self.assertIn("herramienta_nueva", msg)
+
+    def test_una_celda_con_una_clave_que_no_existe_es_error_con_su_nombre(self):
+        # AC-074.4. Bug: el mapa menciona un pin borrado y la comparación da None == None.
+        r = Repo(self)
+        with open(os.path.join(r.d, ".github/toolchain-pins.json"), encoding="utf-8") as f:
+            pins = json.load(f)
+        del pins["ninja"]
+        r.escribir(".github/toolchain-pins.json", json.dumps(pins))
+        r.commit()
+        r.doc(r.doc_valido())
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 3)
+        self.assertIn("ninja", msg)
+        self.assertIn("no existe en .github/toolchain-pins.json", msg)
+        self.assertNotIn("Traceback", msg)
+
+    def test_un_error_interno_no_es_ni_vigente_ni_no_vigente(self):
+        # AC-074.5. Bug: fusionar los errores del script con el «no vigente» (rc 1) o, peor, con 0.
+        r = Repo(self)
+        r.doc(r.doc_valido())
+        r.toca("scripts/affected-gates.py", "\n", commit=False)
+        rc, msg = self.verificar(r)
+        self.assertEqual(rc, 3)
+        self.assertNotEqual(rc, 1)
+
+
+def _ver(r, plan, celda):
+    return plan[celda][0]
+
+
+class TestPlan(unittest.TestCase):
+    def rama_con(self, ruta):
+        r = Repo(self)
+        r.rama("feature")
+        r.toca(ruta)
+        return r
+
+    def test_todo_el_plan_de_una_rama_que_toca_harness(self):
+        # AC-074.4. Bug: la acción mal derivada: harness no afecta C++ ni el cruce a Windows; build
+        # tiene su prueba vigente; ios la necesita.
+        r = self.rama_con(HARNESS)
+        r.doc({"schema": 1, "celdas": {"build": r.entrada("build")}})
+        p = r.plan()
+        self.assertEqual({c: a[0] for c, a in p.items()},
+                         {"build": "vigente", "ios": "correr", "cpp-tests-macos": "no-afectada",
+                          "windows-cross": "no-afectada"})
+        self.assertEqual(list(p), LOCALES)
+        for c in LOCALES:
+            self.assertTrue(p[c][1], c)
+
+    def test_sin_herramienta_no_corre_y_dice_cual_falta(self):
+        # AC-074.4. Bug: correr un cruce sin MinGW (rojo falso) o callar por qué no corrió.
+        r = self.rama_con(CPP)
+        p = r.plan(mingw_w64_gcc="")
+        self.assertEqual(p["windows-cross"], ("no-corrido", "falta MinGW"))
+        for c in ("build", "ios", "cpp-tests-macos"):
+            self.assertEqual(p[c][0], "correr", c)
+
+    def test_una_herramienta_ausente_del_json_cuenta_como_vacia(self):
+        # AC-074.4. Bug: una clave que falta tomada como «sin versión que comparar» y a correr igual.
+        r = self.rama_con(CPP)
+        ruta = os.path.join(r.raiz, "v.json")
+        v = dict(r.pins)
+        del v["xcode"]
+        with open(ruta, "w") as f:
+            json.dump(v, f)
+        rc, out, err = r.cli("plan", "--base", "master", "--versiones", ruta)
+        self.assertEqual(rc, 0, err)
+        filas = {l.split("\t")[0]: l.split("\t") for l in out.splitlines()}
+        for c in LOCALES:
+            self.assertEqual(filas[c][1], "no-corrido", c)
+            self.assertIn("falta Xcode", filas[c][2])
+
+    def test_pin_propio_distinto_corre_sin_atestar_y_el_ajeno_no_influye(self):
+        # AC-074.4. Bug: atestar con otro toolchain, o frenar a build por el SDK de iOS.
+        r = self.rama_con(CPP)
+        p = r.plan(ios_sdk="99.0")
+        self.assertEqual(p["ios"][0], "correr-sin-atestar")
+        self.assertIn("ios_sdk", p["ios"][1])
+        for c in ("build", "cpp-tests-macos", "windows-cross"):
+            self.assertEqual(p[c][0], "correr", c)
+        p = r.plan(mingw_w64_gcc="99.0")
+        self.assertEqual(p["windows-cross"][0], "correr-sin-atestar")
+        for c in ("build", "ios", "cpp-tests-macos"):
+            self.assertEqual(p[c][0], "correr", c)
+
+    def test_todas_ignora_el_filtro_y_las_vigentes(self):
+        # AC-074.4. Bug: la corrida completa que se saltea una celda por vigente o por no afectada.
+        r = self.rama_con(HARNESS)
+        r.doc({"schema": 1, "celdas": {"build": r.entrada("build")}})
+        p = r.plan(todas=True)
+        self.assertEqual({a[0] for a in p.values()}, {"correr"})
+        p = r.plan(todas=True, mingw_w64_gcc="")
+        self.assertEqual(p["windows-cross"][0], "no-corrido")
+
+    def test_base_inexistente_es_todas(self):
+        # AC-074.4. Bug: una base mal escrita que deja «ninguna afectada» y atesta sin correr.
+        r = self.rama_con(HARNESS)
+        p = r.plan(base="no-existe")
+        self.assertEqual({a[0] for a in p.values()}, {"correr"})
+        self.assertIn("indeterminado", p["windows-cross"][1])
+
+    def test_filtro_con_excepcion_es_todas(self):
+        # AC-074.4. Bug: una excepción del filtro leída como «nada afectado».
+        r = self.rama_con(HARNESS)
+        texto = r.leer("scripts/affected-gates.py").replace(
+            "def calcular_arbol(base, cwd=\".\"):\n", "def calcular_arbol(base, cwd=\".\"):\n    raise KeyError('x')\n", 1)
+        r.escribir("scripts/affected-gates.py", texto)
+        r.commit()
+        p = r.plan()
+        self.assertEqual({a[0] for a in p.values()}, {"correr"})
+
+    def test_una_entrada_que_no_es_vigente_se_corre_y_dice_por_que(self):
+        # AC-074.4. Bug: dar por vigente una entrada de otro digest.
+        r = self.rama_con(HARNESS)
+        r.doc({"schema": 1, "celdas": {"build": r.entrada("build", digest="0" * 64)}})
+        p = r.plan()
+        self.assertEqual(p["build"][0], "correr")
+        self.assertIn("digest de otro árbol", p["build"][1])
+
+    def test_el_filtro_en_modo_arbol_ve_lo_no_commiteado(self):
+        # AC-074.4. Bug: mirar sólo los commits: un cambio sin commitear no afectaría nada.
+        r = Repo(self)
+        r.toca(CPP_TEST, commit=False)
+        p = r.plan()
+        self.assertEqual(p["ios"][0], "no-afectada")
+        self.assertEqual(p["windows-cross"][0], "correr")
+
+    def test_versiones_ilegibles_son_entrada_invalida(self):
+        # AC-074.4. Bug: un archivo de versiones roto tomado como «todas las herramientas presentes».
+        r = Repo(self)
+        r.escribir("../v.json", "{roto")
+        rc, out, err = r.cli("plan", "--base", "master", "--versiones", os.path.join(r.raiz, "v.json"))
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+
+
+class TestRegistrar(unittest.TestCase):
+    def test_verde_con_pins_al_dia_es_una_entrada_nueva_y_sellada(self):
+        # AC-074.4. Bug: no atestar lo verde, o atestar sin sello.
+        r = Repo(self)
+        rc, doc, err = r.registrar(r.corrida({"ios": {"resultado": "verde", "segundos": 117}}))
+        self.assertEqual(rc, 0, err)
+        e = doc["celdas"]["ios"]
+        d = r.digests()["ios"]
+        self.assertEqual((e["estado"], e["digest"], e["segundos"]), ("pass", d, 117))
+        self.assertEqual(e["creada_utc"], "2026-12-09T12:00:00Z")
+        self.assertEqual(e["head"], r.git("rev-parse", "HEAD").strip())
+        self.assertEqual(e["sello"], sellar("ios", e))
+        r.doc(doc)
+        self.assertEqual(r.cli("verificar", "ios")[0], 0)
+
+    def test_la_entrada_lleva_solo_los_pins_de_su_celda(self):
+        # AC-074.4. Bug: copiar todas las versiones observadas: la entrada de build llevaría MinGW.
+        r = Repo(self)
+        _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+        for c in LOCALES:
+            self.assertEqual(set(doc["celdas"][c]["versiones"]), MAPA[c], c)
+
+    def test_un_pin_ajeno_distinto_no_impide_atestar(self):
+        # AC-074.4. Bug: exigir los ocho pins al día para cualquier celda.
+        r = Repo(self)
+        v = dict(r.pins, mingw_w64_gcc="")
+        _, doc, _ = r.registrar(r.corrida({"build": {"resultado": "verde", "versiones": v}}))
+        self.assertIn("build", doc["celdas"])
+
+    def test_un_pin_propio_distinto_no_atesta_y_conserva_la_entrada_vigente(self):
+        # AC-074.4. Bug: atestar con otro toolchain; o borrar una prueba buena por una corrida sin atestar.
+        r = Repo(self)
+        previa = r.entrada("ios")
+        r.doc({"schema": 1, "celdas": {"ios": previa}})
+        v = dict(r.pins, ios_sdk="99.0")
+        _, doc, err = r.registrar(r.corrida({"ios": {"resultado": "verde", "versiones": v, "segundos": 1},
+                                             "build": {"resultado": "verde", "versiones": v, "segundos": 1}}))
+        self.assertEqual(doc["celdas"]["ios"], previa)
+        self.assertIn("build", doc["celdas"])
+        self.assertIn("ios_sdk", err)
+
+    def test_roja_borra_su_entrada_y_no_toca_las_otras(self):
+        # AC-074.4. Bug: una celda roja que conserva su `pass` del mismo digest (no negociable 2).
+        r = Repo(self)
+        r.doc(r.doc_valido())
+        rc, doc, err = r.registrar(r.corrida({"build": "rojo"}))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(doc["celdas"]), {"ios", MACOS, "windows-cross"})
+        self.assertIn("build", err)
+
+    def test_roja_sin_entrada_previa_no_es_error(self):
+        # AC-074.4. Bug: un KeyError al borrar lo que no estaba.
+        r = Repo(self)
+        rc, doc, err = r.registrar(r.corrida({"ios": "rojo"}))
+        self.assertEqual((rc, doc["celdas"]), (0, {}))
+
+    def test_no_corrida_no_se_toca_y_lo_vencido_se_descarta(self):
+        # AC-074.4. Bug: borrar lo que no se corrió, o conservar una entrada de otro digest.
+        r = Repo(self)
+        d = r.doc_valido()
+        d["celdas"]["ios"] = r.entrada("ios", digest="0" * 64)
+        r.doc(d)
+        rc, doc, err = r.registrar(r.corrida({"build": "no-corrida", "ios": "no-corrida"}))
+        self.assertEqual(doc["celdas"]["build"], d["celdas"]["build"])
+        self.assertEqual(doc["celdas"]["windows-cross"], d["celdas"]["windows-cross"])
+        self.assertNotIn("ios", doc["celdas"])
+        self.assertIn("descartada", err)
+
+    def test_una_celda_ajena_vigente_se_conserva(self):
+        # AC-074.4. Bug: reescribir `celdas` sólo con lo de esta corrida.
+        r = Repo(self)
+        previa = r.entrada("windows-cross")
+        r.doc({"schema": 1, "celdas": {"windows-cross": previa}})
+        _, doc, _ = r.registrar(r.corrida({"build": "verde"}))
+        self.assertEqual(doc["celdas"]["windows-cross"], previa)
+
+    def test_una_corrida_parcial_no_mueve_los_campos_viejos(self):
+        # AC-074.4. Bug: escribir digest/gates/versions en una corrida parcial: el verificador viejo
+        # aceptaría «las cuatro celdas» con tres sin correr.
+        r = Repo(self)
+        viejos = {"digest": "d" * 64, "gates": {"ios": {"status": "pass", "seconds": 1}},
+                  "versions": {"xcode": "viejo"}, "total_seconds": 5, "created_utc": "2026-01-01T00:00:00Z",
+                  "head": "e" * 40}
+        d = {"_comment": "c", "schema": 1}
+        d.update(viejos)
+        r.doc(d)
+        antes = r.leer(ATESTACION)
+        _, doc, _ = r.registrar(r.corrida({"ios": "verde", "build": "verde"}))
+        self.assertEqual({k: doc[k] for k in viejos}, viejos)
+        self.assertEqual(list(doc)[:8], list(d))
+        self.assertEqual(json.dumps(doc, indent=2, ensure_ascii=False)[:30], antes[:30])
+        self.assertIn("ios", doc["celdas"])
+
+    def test_la_corrida_completa_con_guardrails_escribe_los_campos_viejos(self):
+        # AC-074.4. Bug: no escribir lo que el verificador viejo lee: el CI correría todo.
+        r = Repo(self)
+        legado = subprocess.run([sys.executable, "scripts/gate-digest.py"], cwd=r.d, env=_env(),
+                                capture_output=True, text=True).stdout.strip()
+        corrida = r.corrida({c: {"resultado": "verde", "segundos": 10 + i} for i, c in enumerate(LOCALES)}, total=321)
+        rc, doc, err = r.registrar(corrida)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(doc["digest"], legado)
+        self.assertEqual(doc["gates"], {n: {"status": "pass", "seconds": 10 + LOCALES.index(n)} for n in
+                                        ("cpp-tests-macos", "ios", "build", "windows-cross")})
+        self.assertEqual(doc["versions"], r.pins)
+        self.assertEqual((doc["total_seconds"], doc["created_utc"], doc["schema"]), (321, "2026-12-09T12:00:00Z", 1))
+
+    def test_el_verificador_viejo_acepta_la_corrida_completa(self):
+        # AC-074.4. Bug: un documento nuevo que el verificador del CI (que no se toca) rechaza.
+        r = Repo(self)
+        _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+        r.doc(doc)
+        salida = os.path.join(r.raiz, "out")
+        for gate in ("ios", "build", "cpp-tests-macos"):
+            p = subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=r.d, capture_output=True, text=True,
+                               env=_env({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": salida}))
+            self.assertEqual(p.returncode, 0, p.stdout)
+        with open(salida) as f:
+            self.assertEqual(f.read().split(), ["valid=true"] * 3)
+
+    def test_los_campos_viejos_se_verifican_adentro_y_no_por_un_flag(self):
+        # AC-074.4. Bug: confiar en un `completa: true` del llamador: tres celdas verdes no son la corrida completa.
+        r = Repo(self)
+        corrida = r.corrida({"ios": "verde", "build": "verde", "cpp-tests-macos": "verde", "windows-cross": "no-corrida"},
+                            completa=True)
+        _, doc, _ = r.registrar(corrida)
+        for k in ("digest", "gates", "versions", "total_seconds"):
+            self.assertNotIn(k, doc)
+
+    def test_guardrails_en_rojo_atestan_las_celdas_pero_no_los_campos_viejos(self):
+        # AC-074.4. Bug: guardrails rojos que igual escriben el «todo verde» viejo (D42).
+        r = Repo(self)
+        for g in ("rojo", "no-corrida"):
+            _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}, guardrails=g))
+            self.assertEqual(set(doc["celdas"]), set(LOCALES))
+            self.assertNotIn("digest", doc)
+
+    def test_un_pin_al_dia_de_menos_impide_los_campos_viejos(self):
+        # AC-074.4. Bug: escribir el esquema viejo con un toolchain que no es el pin.
+        r = Repo(self)
+        v = dict(r.pins, mingw_w64_gcc="1.0")
+        c = r.corrida({c: "verde" for c in LOCALES})
+        c["celdas"]["windows-cross"]["versiones"] = v
+        _, doc, _ = r.registrar(c)
+        self.assertNotIn("digest", doc)
+        self.assertNotIn("windows-cross", doc["celdas"])
+
+    def test_una_excepcion_inesperada_sale_con_rc_3_y_sin_documento(self):
+        # AC-074.4. Bug: un fallo que nadie previó (acá, gate-digest.py roto) confundido con «deriva» (rc 1)
+        # o con éxito: gate.sh no tiene que poder leerlo como una corrida normal.
+        r = Repo(self)
+        r.escribir("scripts/gate-digest.py", r.leer("scripts/gate-digest.py").replace(
+            "def digest(entries):\n", "def digest(entries):\n    raise RuntimeError('roto')\n", 1))
+        r.commit()
+        c = r.corrida({c: "verde" for c in LOCALES})
+        c["arranque"]["legado"] = "0" * 64
+        rc, out, err = r.cli("registrar", "--corrida", self._guardar(r, c))
+        self.assertEqual((rc, out), (3, ""))
+        self.assertIn("RuntimeError", err)
+
+    def test_digest_de_arranque_distinto_es_error_y_no_escribe(self):
+        # AC-074.4. Bug: atestar con el digest de ahora lo que se corrió sobre el de antes (D42: deriva).
+        r = Repo(self)
+        c = r.corrida({"build": "verde"})
+        r.toca(HARNESS)
+        rc, out, err = r.cli("registrar", "--corrida", self._guardar(r, c))
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("deriva", err)
+
+    def test_con_deriva_tampoco_se_borra_una_roja(self):
+        # AC-074.4. Bug: borrar con un digest que ya no es el que dio rojo (D42).
+        r = Repo(self)
+        r.doc(r.doc_valido())
+        c = r.corrida({"build": "rojo"})
+        r.toca(HARNESS)
+        rc, out, _ = r.cli("registrar", "--corrida", self._guardar(r, c))
+        self.assertEqual((rc, out), (1, ""))
+
+    def test_deriva_del_digest_viejo_en_una_corrida_completa(self):
+        # AC-074.4. Bug: no recomprobar el digest viejo: el campo digest sería el de otro contenido.
+        r = Repo(self)
+        c = r.corrida({c: "verde" for c in LOCALES})
+        c["arranque"]["legado"] = "f" * 64
+        rc, out, err = r.cli("registrar", "--corrida", self._guardar(r, c))
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("deriva", err)
+
+    def _guardar(self, r, corrida):
+        ruta = os.path.join(r.raiz, "c-%d.json" % len(os.listdir(r.raiz)))
+        with open(ruta, "w") as f:
+            json.dump(corrida, f)
+        return ruta
+
+    def test_el_extra_de_cpp_tests_macos_y_el_sf3_nunca_es_una_ruta(self):
+        # AC-074.4. Bug: guardar la ruta absoluta del .sf3 (el repo es público) o perder los salteados.
+        r = Repo(self)
+        sf3 = {"sha256": "c" * 64, "origen": "WMA_GENERALUSER_SF3"}
+        extra = {"tests": 2481, "salteados_por_recurso": 0, "salteados_otros": 4, "sf3": sf3}
+        _, doc, _ = r.registrar(r.corrida({MACOS: {"resultado": "verde", "extra": extra}}))
+        e = doc["celdas"][MACOS]
+        self.assertEqual({k: e[k] for k in extra}, extra)
+        mal = r.corrida({MACOS: {"resultado": "verde", "extra": dict(extra, sf3={"sha256": "c" * 64, "origen": "/home/x/NoisyPad"})}})
+        rc, out, err = r.cli("registrar", "--corrida", self._guardar(r, mal))
+        self.assertEqual((rc, out), (2, ""))
+
+    def test_las_otras_celdas_no_llevan_extra(self):
+        # AC-074.4. Bug: el extra de una celda en otra (tests de macOS en la entrada de build).
+        r = Repo(self)
+        c = r.corrida({"build": {"resultado": "verde", "extra": {"tests": 1}}})
+        rc, out, _ = r.cli("registrar", "--corrida", self._guardar(r, c))
+        self.assertEqual((rc, out), (2, ""))
+
+    def test_una_atestacion_ilegible_no_se_pisa_en_silencio(self):
+        # AC-074.4. Bug: reemplazar un archivo roto por uno nuevo y perder los campos viejos sin avisar.
+        r = Repo(self)
+        r.escribir(ATESTACION, "<<<<<<< HEAD\n")
+        rc, out, err = r.cli("registrar", "--corrida", self._guardar(r, r.corrida({"build": "verde"})))
+        self.assertEqual((rc, out), (3, ""))
+
+    def test_sin_atestacion_previa_arranca_de_cero(self):
+        # AC-074.4. Bug: exigir un archivo previo para registrar la primera corrida.
+        r = Repo(self)
+        self.assertFalse(os.path.exists(os.path.join(r.d, ATESTACION)))
+        rc, doc, _ = r.registrar(r.corrida({"build": "verde"}))
+        self.assertEqual((rc, doc["schema"], list(doc["celdas"])), (0, 1, ["build"]))
+        self.assertNotIn("digest", doc)
+
+    def _valida_para_el_ci(self, r, gate):
+        salida = os.path.join(r.raiz, "out-%s-%d" % (gate, len(os.listdir(r.raiz))))
+        subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=r.d, capture_output=True, text=True,
+                       env=_env({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": salida}))
+        with open(salida) as f:
+            return f.read().strip() == "valid=true"
+
+    def test_una_roja_sobre_el_contenido_del_digest_viejo_quita_su_gate_AC_074_4(self):
+        # AC-074.4 (D53). Bug: la celda roja borra su entrada nueva y deja `gates[celda]` en pass: el verificador del CI
+        # sigue diciendo VALIDA sobre un rojo conocido y el PR saltea el job.
+        for roja in LOCALES:
+            with self.subTest(roja=roja):
+                r = Repo(self)
+                _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+                r.doc(doc)
+                for gate in ("ios", "build", "cpp-tests-macos"):
+                    self.assertTrue(self._valida_para_el_ci(r, gate), "el fixture parte de un documento que el CI acepta: " + gate)
+                rc, nuevo, err = r.registrar(r.corrida({roja: "rojo"}))
+                self.assertEqual(rc, 0, err)
+                esperado = json.loads(json.dumps(doc))
+                del esperado["gates"][roja]
+                del esperado["celdas"][roja]
+                self.assertEqual(nuevo, esperado, "cambió algo más que la celda roja")
+                self.assertIn("campos viejos: gates[%s] quitado" % roja, err)
+                self.assertIn("el resto, intactos", err)
+                r.doc(nuevo)
+                for gate in ("ios", "build", "cpp-tests-macos"):
+                    self.assertEqual(self._valida_para_el_ci(r, gate), gate != roja, "%s con %s roja" % (gate, roja))
+
+    def test_una_roja_con_el_digest_viejo_de_otro_contenido_no_toca_los_campos_viejos_AC_074_4(self):
+        # AC-074.4 (D53). Bug: quitar `gates[celda]` de una prueba que no es de este contenido: el digest viejo ya
+        # no prueba este árbol, y lo que dice de la celda tampoco.
+        r = Repo(self)
+        _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+        doc["digest"] = "f" * 64
+        r.doc(doc)
+        rc, nuevo, err = r.registrar(r.corrida({"ios": "rojo"}))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({k: nuevo[k] for k in nuevo if k != "celdas"}, {k: doc[k] for k in doc if k != "celdas"})
+        self.assertNotIn("quitado", err)
+        self.assertNotIn("ios", nuevo["celdas"])
+
+    def test_una_roja_sin_gate_viejo_que_quitar_deja_el_documento_como_estaba_AC_074_4(self):
+        # AC-074.4 (D53). Bug: reescribir `gates` aunque no tenga la celda (el documento cambiaría sin motivo).
+        r = Repo(self)
+        _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+        del doc["gates"]["ios"]
+        r.doc(doc)
+        rc, nuevo, err = r.registrar(r.corrida({"ios": "rojo"}))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({k: nuevo[k] for k in nuevo if k != "celdas"}, {k: doc[k] for k in doc if k != "celdas"})
+        self.assertNotIn("quitado", err)
+
+    def test_una_clave_ajena_hostil_se_avisa_en_una_linea_y_sin_escapes_AC_074_4(self):
+        # AC-074.4 (D55). Bug: la clave de una «celda» de otra rama se imprime tal cual.
+        r = Repo(self)
+        malo = "\x1b[2J\x1b[31mFALSO\nconservada: ios\x9b"
+        d = r.doc_valido(celdas=["ios"])
+        d["celdas"][malo] = r.entrada("ios")
+        r.doc(d)
+        rc, doc, err = r.registrar(r.corrida({"build": "verde"}))
+        self.assertEqual(rc, 0, err)
+        self.assertNotRegex(err, r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+        self.assertIn("FALSO", err)
+        self.assertEqual(1, sum(1 for l in err.splitlines() if "FALSO" in l), err)
+
+    def test_un_ahora_mal_formado_es_entrada_invalida_AC_074_4(self):
+        # AC-074.4 (D55). Bug: atestar con una fecha que ninguna vigencia va a aceptar después.
+        r = Repo(self)
+        c = r.corrida({"build": "verde"})
+        c["ahora"] = "ayer"
+        rc, out, _ = r.cli("registrar", "--corrida", self._guardar(r, c))
+        self.assertEqual((rc, out), (2, ""))
+
+    def test_no_escribe_el_archivo(self):
+        # AC-074.4. Bug: una segunda mano sobre local-gate.json (D41): el documento va por stdout.
+        r = Repo(self)
+        r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+        self.assertFalse(os.path.exists(os.path.join(r.d, ATESTACION)))
+        self.assertEqual(r.git("status", "--porcelain").strip(), "")
+
+
+class TestEstado(unittest.TestCase):
+    def test_una_linea_por_celda_en_el_orden_del_filtro(self):
+        # AC-074.8. Bug: faltan celdas (las que el CI corre) o se pierde su estado.
+        r = Repo(self)
+        r.rama("f")
+        r.toca(HARNESS)
+        filas, _ = r.estado()
+        self.assertEqual(list(filas), OCHO)
+
+    def test_lo_que_el_ci_corre_no_se_sabe_nunca_se_da_por_probado(self):
+        # AC-074.8. Bug: marcar `lints` como pasada porque la atestación local la cubre.
+        r = Repo(self)
+        r.rama("f")
+        r.toca(CPP)
+        filas, _ = r.estado()
+        for c in ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan"):
+            self.assertEqual(filas[c], ("corrida", "no se sabe (la corre el CI)"), c)
+
+    def test_pendiente_y_falta_sin_prueba(self):
+        # AC-074.8. Bug: build es pendible (D3): sin prueba tiene que ser `falta`, y el resto `pendiente`.
+        r = Repo(self)
+        r.rama("f")
+        r.toca(CPP)
+        filas, _ = r.estado()
+        self.assertEqual(filas["build"][0], "falta")
+        for c in ("ios", MACOS, "windows-cross"):
+            self.assertEqual(filas[c][0], "pendiente", c)
+            self.assertIn("sin entrada", filas[c][1])
+
+    def test_no_afectada(self):
+        # AC-074.8. Bug: pedir prueba de una celda que el filtro no afecta (una rama de prosa pediría todo).
+        r = Repo(self)
+        r.rama("f")
+        r.toca(PROSA)
+        filas, _ = r.estado()
+        for c in LOCALES:
+            self.assertEqual(filas[c][0], "no-afectada", c)
+        self.assertEqual(filas["lints"][0], "corrida")
+
+    def test_atestada_solo_con_una_entrada_vigente(self):
+        # AC-074.8. Bug: `atestada` por la mera existencia de una entrada (de otro digest o sin sello).
+        r = Repo(self)
+        r.rama("f")
+        r.toca(HARNESS)
+        d = r.doc_valido(celdas=["build"])
+        d["celdas"]["ios"] = r.entrada("ios", digest="0" * 64)
+        r.doc(d)
+        filas, _ = r.estado()
+        self.assertEqual(filas["build"][0], "atestada")
+        self.assertEqual(filas["ios"][0], "pendiente")
+        self.assertIn("digest de otro árbol", filas["ios"][1])
+
+    def test_nunca_imprime_pass_por_algo_no_probado(self):
+        # AC-074.8. Bug: el estado crudo de la entrada (`pass`) filtrado a la salida.
+        r = Repo(self)
+        r.rama("f")
+        r.toca(CPP)
+        r.doc({"schema": 1, "celdas": {"ios": r.entrada("ios", digest="1" * 64)}})
+        rc, out, _ = r.cli("estado", "--base", "master")
+        self.assertEqual(rc, 0)
+        self.assertNotRegex(out, r"\bpass\b")
+
+    def test_cpp_tests_macos_atestada_muestra_lo_salteado_y_el_sf3(self):
+        # AC-074.8. Bug: ocultar que el mismo digest probó menos sin el .sf3 (D40).
+        r = Repo(self)
+        r.rama("f")
+        r.toca(CPP)
+        e = r.entrada(MACOS, salteados_por_recurso=16, sf3=None)
+        r.doc({"schema": 1, "celdas": {MACOS: e}})
+        filas, _ = r.estado()
+        self.assertEqual(filas[MACOS][0], "atestada")
+        self.assertIn("salteados por recurso 16", filas[MACOS][1])
+        self.assertIn("sf3 ausente", filas[MACOS][1])
+        r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS)}})
+        filas, _ = r.estado()
+        self.assertIn("sf3 presente (origen ../NoisyPad", filas[MACOS][1])
+
+    def test_release_sin_prueba_es_falta_y_nunca_pendiente(self):
+        # AC-074.8. Bug: un release con ios `pendiente`: el release exige cada celda (D3).
+        r = Repo(self)
+        r.rama("f")
+        r.escribir("gradle.properties", "version=1.1.0\n")
+        r.commit()
+        filas, _ = r.estado()
+        for c in LOCALES:
+            self.assertEqual(filas[c][0], "falta", c)
+        r.doc(r.doc_valido(celdas=["build", "ios"]))
+        filas, _ = r.estado()
+        self.assertEqual((filas["build"][0], filas["ios"][0]), ("atestada", "atestada"))
+        self.assertEqual(filas[MACOS][0], "falta")
+
+    def test_release_con_cpp_tests_macos_sin_sf3_o_con_salteados_no_cuenta(self):
+        # AC-074.8. Bug: un release atestado con una suite que se salteó 16 tests por no tener el .sf3.
+        r = Repo(self)
+        r.rama("f")
+        r.escribir("gradle.properties", "version=1.1.0\n")
+        r.commit()
+        for over in ({"sf3": None}, {"salteados_por_recurso": 3}):
+            r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS, **over)}})
+            filas, _ = r.estado()
+            self.assertEqual(filas[MACOS][0], "falta", over)
+            self.assertIn("release", filas[MACOS][1])
+
+    def test_arbol_sucio_lo_avisa(self):
+        # AC-074.8. Bug: informar sobre el índice sin decir que el disco es otro.
+        r = Repo(self)
+        r.toca(HARNESS, commit=False)
+        _, err = r.estado()
+        self.assertIn("sucio", err)
+        r.git("checkout", "--", HARNESS)
+        _, err = r.estado()
+        self.assertNotIn("sucio", err)
+
+    def test_base_inexistente_cuenta_todas_y_avisa(self):
+        # AC-074.8. Bug: una base que no existe da «nada afectado» y todo figura como probado.
+        r = Repo(self)
+        filas, err = r.estado(base="no-existe")
+        for c in OCHO:
+            self.assertNotEqual(filas[c][0], "no-afectada", c)
+        self.assertIn("indeterminado", err)
+
+    def test_una_atestacion_ilegible_deja_todo_sin_prueba_con_rc_0(self):
+        # AC-074.8. Bug: que el estado muera con la atestación rota justo cuando más hace falta.
+        r = Repo(self)
+        r.rama("f")
+        r.toca(CPP)
+        r.escribir(ATESTACION, "{roto")
+        filas, _ = r.estado()
+        self.assertEqual(filas["build"][0], "falta")
+        self.assertEqual(filas["ios"][0], "pendiente")
+
+
+def lado(r, rama, base, archivos, hacer_doc):
+    """Una rama a partir de `base` con sus cambios de código y su atestación (calculada sobre SU árbol)."""
+    r.git("checkout", "-q", "-b", rama, base)
+    for ruta, texto in archivos.items():
+        r.escribir(ruta, r.leer(ruta) + texto if os.path.exists(os.path.join(r.d, ruta)) else texto)
+    r.commit("código de " + rama)
+    doc = hacer_doc(r)
+    if doc is None:
+        if os.path.exists(os.path.join(r.d, ATESTACION)):
+            os.remove(os.path.join(r.d, ATESTACION))
+    else:
+        r.doc(doc)
+    r.commit("atestación de " + rama)
+
+
+def merge(r, a, b, commitear=False):
+    r.git("checkout", "-q", a)
+    return r.git("merge", "--no-ff", "--no-commit", b, check=False)
+
+
+class TestResolver(unittest.TestCase):
+    def preparar(self, base_doc, doc_a, doc_b, cambios_a=None, cambios_b=None):
+        r = Repo(self)
+        r.doc(base_doc(r) if base_doc else {"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.commit("atestación base")
+        base = "master"
+        lado(r, "a", base, cambios_a or {SOLO_IOS: "// a\n"}, doc_a)
+        lado(r, "b", base, cambios_b or {SOLO_BUILD: "// b\n"}, doc_b)
+        merge(r, "a", "b")
+        return r
+
+    def resolver(self, r):
+        rc, out, err = r.cli("resolver")
+        return rc, (json.loads(out) if out else None), err
+
+    def test_merge_real_con_conflicto_y_cada_lado_con_celdas_distintas(self):
+        # AC-074.5. Bug: quedarse con un lado entero (se pierde la prueba del otro) o con ninguno.
+        def hacer(celda, head):
+            return lambda r: {"_comment": "c", "schema": 1, "head": head,
+                              "celdas": {celda: r.entrada(celda)}}
+        r = self.preparar(None, hacer("ios", "lado-a"), hacer("build", "lado-b"))
+        self.assertIn("local-gate.json", r.git("diff", "--name-only", "--diff-filter=U"))
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(doc["celdas"]), {"ios", "build"})
+        r.doc(doc)
+        self.assertEqual(r.cli("verificar", "ios")[0], 0)
+        self.assertEqual(r.cli("verificar", "build")[0], 0)
+        self.assertIn("conservada: ios", err)
+        self.assertIn("conservada: build", err)
+        self.assertNotIn(r.raiz, err)
+
+    def test_un_pass_copiado_de_otra_rama_se_descarta(self):
+        # AC-074.5. Bug: aceptar un `pass` válido para OTRO árbol (el de la rama de la que se copió).
+        base_digests = {}
+
+        def doc_b(r):
+            copiada = r.entrada("ios", digest=base_digests["ios"])
+            return {"_comment": "c", "schema": 1, "head": "b", "celdas": {"ios": copiada}}
+        r = Repo(self)
+        base_digests.update(r.digests())
+        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.commit()
+        lado(r, "a", "master", {SOLO_IOS: "// a\n"}, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {}})
+        lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, doc_b)
+        merge(r, "a", "b")
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("ios", doc["celdas"])
+        self.assertIn("descartada: ios", err)
+        self.assertIn("digest de otro árbol", err)
+
+    def test_una_entrada_con_el_digest_del_arbol_pero_sin_sello_valido_se_descarta(self):
+        # AC-074.5. Bug: aceptar por el digest solamente (un `pass` forjado con el digest correcto).
+        def doc_b(r):
+            e = r.entrada("build")
+            e["sello"] = "0" * 64
+            return {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": e}}
+        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {}}, doc_b)
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(doc["celdas"], {})
+        self.assertIn("sello", err)
+
+    def test_un_pin_vencido_se_descarta(self):
+        # AC-074.5. Bug: conservar entradas de otro toolchain porque el digest coincide.
+        def doc_a(r):
+            e = r.entrada("ios")
+            e["versiones"]["xcode"] = "25.0"
+            e["sello"] = sellar("ios", e)
+            return {"_comment": "c", "schema": 1, "head": "a", "celdas": {"ios": e}}
+        r = self.preparar(None, doc_a, lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {}})
+        rc, doc, err = self.resolver(r)
+        self.assertNotIn("ios", doc["celdas"])
+        self.assertIn("pin propio distinto", err)
+
+    def test_una_celda_que_prueba_un_lado_pero_no_el_arbol_resultante_se_descarta(self):
+        # AC-074.5. Bug: el digest de cada lado en vez del del árbol resultante: A cambió un archivo de
+        # ios y B otro; la prueba de ios de B (hecha sin el cambio de A) no prueba lo que se mergea.
+        def doc_b(r):
+            return {"_comment": "c", "schema": 1, "head": "b", "celdas": {"ios": r.entrada("ios")}}
+        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {}}, doc_b,
+                          {SOLO_IOS: "// a\n"}, {HARNESS: "// b\n"})
+        rc, doc, err = self.resolver(r)
+        self.assertNotIn("ios", doc["celdas"])
+
+    def test_una_entrada_con_creada_utc_o_head_mal_formados_se_descarta_AC_074_5(self):
+        # AC-074.5 (D55). Bug: el resolutor se queda con una entrada de otra rama con un `head` o una fecha que no
+        # son lo que dicen: de ahí salen a la terminal y al orden entre dos lados.
+        for campo, valor in (("creada_utc", "ayer"), ("head", "no-soy-un-sha")):
+            with self.subTest(campo=campo):
+                def doc_b(r):
+                    return {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": r.entrada("build", **{campo: valor})}}
+                r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {}}, doc_b)
+                rc, doc, err = self.resolver(r)
+                self.assertEqual(rc, 0, err)
+                self.assertNotIn("build", doc["celdas"])
+                self.assertIn("descartada: build", err)
+                self.assertIn(campo, err)
+
+    def test_lo_ajeno_que_se_imprime_va_en_una_linea_y_sin_escapes_AC_074_5(self):
+        # AC-074.5 (D55). Bug: una ruta, una clave o un campo de otra rama con saltos de línea o un escape ANSI
+        # falsifica líneas del informe («conservada: ios») o mueve el cursor de la terminal.
+        malo = "\x1b[2J\x1b[31mFALSO\nconservada: ios\x9b"
+
+        def sin_escapes(texto):
+            self.assertNotRegex(texto, r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+
+        # el resolutor: un conflicto en un archivo de nombre hostil, y una entrada de HEAD con un digest hostil
+        r = Repo(self)
+        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.commit()
+        hacer = lambda h: (lambda r: {"_comment": "c", "schema": 1, "head": h, "celdas": {}})
+        nombre = "harness/" + malo + ".kt"
+        lado(r, "a", "master", {nombre: "uno\n"}, hacer("a"))
+        lado(r, "b", "master", {nombre: "otro\n"}, hacer("b"))
+        merge(r, "a", "b")
+        rc, out, err = r.cli("resolver")
+        self.assertEqual((rc, out), (1, ""))
+        sin_escapes(err)
+        self.assertEqual(1, len(err.strip().splitlines()), err)
+        self.assertIn("FALSO", err)
+
+        def doc_a(r):
+            return {"_comment": "c", "schema": 1, "head": "a", "celdas": {"ios": r.entrada("ios", digest=malo + "x" * 20)}}
+        r = self.preparar(None, doc_a, lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {}})
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        sin_escapes(err)
+        self.assertIn("descartada: ios de HEAD", err)
+        self.assertTrue(all(l.startswith(("descartada:", "conservada:", "sin prueba:", "campos viejos:", "lado vacío:", "aviso:"))
+                            for l in err.splitlines()), err)
+
+    def test_si_head_trae_celdas_y_le_falta_una_que_prueba_el_otro_lado_lo_avisa_AC_074_5(self):
+        # AC-074.5 (D54). Bug: la prueba del otro lado se conserva sin decir que HEAD no la traía: quien mira el
+        # diff del merge no sabe de dónde salió la celda.
+        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {"ios": r.entrada("ios")}},
+                          lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": r.entrada("build")}})
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(doc["celdas"]), {"ios", "build"}, "la prueba del otro lado se conserva igual")
+        avisos = [l for l in err.splitlines() if l.startswith("aviso:")]
+        self.assertEqual(1, len(avisos), err)
+        self.assertIn("build", avisos[0])
+        self.assertIn("HEAD", avisos[0])
+        self.assertNotIn("ios", avisos[0], "avisó de una celda que HEAD sí trae")
+
+    def test_si_head_no_trae_el_bloque_celdas_no_hay_aviso_AC_074_5(self):
+        # AC-074.5 (D54). Bug: avisar siempre: una rama que nunca tuvo `celdas` (la atestación vieja) llenaría de
+        # ruido cada merge.
+        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a"},
+                          lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": r.entrada("build")}})
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(doc["celdas"]), {"build"})
+        self.assertNotIn("aviso:", err)
+
+    def test_sin_merge_en_curso_se_niega(self):
+        # AC-074.5. Bug: resolver fuera de un merge elegiría entre HEAD y nada, y devolvería un documento.
+        r = Repo(self)
+        rc, out, err = r.cli("resolver")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("MERGE_HEAD", err)
+
+    def test_otro_conflicto_pendiente_se_niega(self):
+        # AC-074.5. Bug: resolver con otros archivos en conflicto: se apura un merge a medio hacer.
+        r = Repo(self)
+        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.commit()
+        hacer = lambda h: (lambda r: {"_comment": "c", "schema": 1, "head": h, "celdas": {}})
+        lado(r, "a", "master", {HARNESS: "// uno\n"}, hacer("a"))
+        lado(r, "b", "master", {HARNESS: "// otro\n"}, hacer("b"))
+        merge(r, "a", "b")
+        self.assertIn(HARNESS, r.git("diff", "--name-only", "--diff-filter=U"))
+        rc, out, err = r.cli("resolver")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn(HARNESS, err)
+
+    def test_un_lado_sin_el_archivo_cuenta_como_vacio_y_lo_dice(self):
+        # AC-074.5. Bug: romper (o inventar entradas) cuando un lado nunca tuvo la atestación.
+        r = Repo(self)
+        lado(r, "a", "master", {SOLO_IOS: "// a\n"}, lambda r: {"_comment": "c", "schema": 1, "head": "a",
+                                                               "celdas": {"ios": r.entrada("ios")}})
+        lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, lambda r: None)
+        merge(r, "a", "b")
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(doc["celdas"]), {"ios"})
+        self.assertIn("lado vacío", err)
+
+    def test_un_lado_ilegible_cuenta_como_vacio_y_lo_dice(self):
+        # AC-074.5. Bug: un JSON roto de un lado que tira abajo el resolutor entero.
+        r = Repo(self)
+        lado(r, "a", "master", {SOLO_IOS: "// a\n"}, lambda r: {"_comment": "c", "schema": 1, "head": "a",
+                                                               "celdas": {"ios": r.entrada("ios")}})
+        lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, lambda r: {"x": 1})
+        r.escribir(ATESTACION, "{roto")
+        r.commit()
+        merge(r, "a", "b")
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(doc["celdas"]), {"ios"})
+
+    def test_auto_merge_que_mezcla_campos_no_se_acepta_y_el_resolutor_lo_arma_de_los_lados(self):
+        # AC-074.5. Bug: sin sello, git mezcla el digest de un lado con los segundos del otro y esa
+        # entrada híbrida pasa: «celda, digest, versiones, estado» tienen que cerrar juntos.
+        r = Repo(self)
+        base_e = r.entrada("build")
+        r.doc({"_comment": "c", "schema": 1, "celdas": {"build": base_e}})
+        r.commit("atestación base")
+        d0 = r.digests()["build"]
+
+        def doc_a(r):
+            return {"_comment": "c", "schema": 1, "celdas": {"build": r.entrada("build")}}
+
+        def doc_b(r):
+            e = dict(base_e, segundos=999)  # sello viejo: nadie lo recalculó
+            return {"_comment": "c", "schema": 1, "celdas": {"build": e}}
+        lado(r, "a", "master", {SOLO_BUILD: "// a\n"}, doc_a)
+        lado(r, "b", "master", {SOLO_IOS: "// b\n"}, doc_b)
+        out = merge(r, "a", "b")
+        self.assertEqual(r.git("diff", "--name-only", "--diff-filter=U"), "", out)
+        mezclado = r.leer_doc()["celdas"]["build"]
+        self.assertEqual((mezclado["segundos"], mezclado["digest"] == d0), (999, False))
+        rc, msg = r.cli("verificar", "build")[0], r.cli("verificar", "build")[1]
+        self.assertEqual(rc, 1)
+        self.assertIn("sello", msg)
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(doc["celdas"]["build"]["segundos"], 10)
+        self.assertEqual(doc["celdas"]["build"]["sello"], sellar("build", doc["celdas"]["build"]))
+
+    def _dos_validas(self, e_a, e_b):
+        # Los dos lados prueban cpp-tests-macos para el mismo árbol (A toca un archivo de ios, B uno de build).
+        r = Repo(self)
+        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.commit()
+        lado(r, "a", "master", {SOLO_IOS: "// a\n"},
+             lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {MACOS: r.entrada(MACOS, **e_a)}})
+        lado(r, "b", "master", {SOLO_BUILD: "// b\n"},
+             lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {MACOS: r.entrada(MACOS, **e_b)}})
+        merge(r, "a", "b")
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        return doc["celdas"][MACOS]
+
+    def test_dos_validas_gana_la_que_tiene_el_sf3_y_despues_la_mas_nueva(self):
+        # AC-074.5. Bug: ganar por orden (HEAD) en vez de por lo que probó (D45).
+        sin_sf3 = {"sf3": None, "creada_utc": "2026-12-11T00:00:00Z", "segundos": 1}
+        con_sf3 = {"creada_utc": "2026-12-09T00:00:00Z", "segundos": 2}
+        self.assertEqual(self._dos_validas(sin_sf3, con_sf3)["segundos"], 2)
+        self.assertEqual(self._dos_validas(con_sf3, sin_sf3)["segundos"], 2)
+        vieja = {"creada_utc": "2026-12-09T00:00:00Z", "segundos": 3}
+        nueva = {"creada_utc": "2026-12-10T00:00:00Z", "segundos": 4}
+        self.assertEqual(self._dos_validas(vieja, nueva)["segundos"], 4)
+        self.assertEqual(self._dos_validas(nueva, vieja)["segundos"], 4)
+
+    def test_los_campos_viejos_viajan_juntos_del_lado_que_coincide_con_gate_digest(self):
+        # AC-074.5. Bug: mezclar `digest` de un lado con `gates` del otro, o tomar siempre HEAD.
+        r = Repo(self)
+        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.commit()
+        lado(r, "a", "master", {PROSA: "// a\n"},
+             lambda r: {"_comment": "c", "schema": 1, "digest": "a" * 64, "gates": {"ios": {"status": "pass", "seconds": 1}},
+                        "versions": {"xcode": "A"}, "total_seconds": 1, "created_utc": "2026-12-01T00:00:00Z",
+                        "head": "a", "celdas": {}})
+
+        def doc_b(r):
+            legado = subprocess.run([sys.executable, "scripts/gate-digest.py"], cwd=r.d, env=_env(),
+                                    capture_output=True, text=True).stdout.strip()
+            return {"_comment": "c", "schema": 1, "digest": legado, "gates": {"build": {"status": "pass", "seconds": 2}},
+                    "versions": {"xcode": "B"}, "total_seconds": 2, "created_utc": "2026-12-02T00:00:00Z",
+                    "head": "b", "celdas": {}}
+        lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, doc_b)
+        # El árbol resultante tiene el cambio de código de B y la prosa de A: su digest viejo es el de B.
+        merge(r, "a", "b")
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((doc["versions"], doc["head"], doc["total_seconds"]), ({"xcode": "B"}, "b", 2))
+        self.assertEqual(doc["gates"], {"build": {"status": "pass", "seconds": 2}})
+        self.assertIn("campos viejos: de MERGE_HEAD", err)
+
+    def test_si_ningun_lado_coincide_los_campos_viejos_son_los_de_head(self):
+        # AC-074.5. Bug: inventar un digest viejo o mezclar lados cuando ninguno prueba el árbol resultante.
+        def viejos(letra):
+            return lambda r: {"_comment": "c", "schema": 1, "digest": letra * 64, "gates": {letra: {}},
+                              "versions": {"xcode": letra}, "total_seconds": 1, "created_utc": "x", "head": letra,
+                              "celdas": {}}
+        r = self.preparar(None, viejos("a"), viejos("b"))
+        rc, doc, err = self.resolver(r)
+        self.assertEqual((doc["digest"], doc["versions"], doc["head"]), ("a" * 64, {"xcode": "a"}, "a"))
+        self.assertIn("campos viejos: de HEAD", err)
+
+    def test_no_escribe_ni_commitea(self):
+        # AC-074.5. Bug: una segunda mano sobre el archivo y el índice (D45: lo hace gate.sh).
+        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "celdas": {}},
+                          lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {}})
+        antes = r.git("status", "--porcelain")
+        head = r.git("rev-parse", "HEAD")
+        self.resolver(r)
+        self.assertEqual((r.git("status", "--porcelain"), r.git("rev-parse", "HEAD")), (antes, head))
+
+
+class TestSalteados(unittest.TestCase):
+    @staticmethod
+    def bloque(i, n, nombre, salida, salteado):
+        razon = ("Test Pass Reason:\nSkip regular expression found in output. Regex=[\\[  SKIPPED \\]]\n"
+                 if salteado else "Test Passed.\n")
+        return ("%d/%d Testing: %s\n%d/%d Test: %s\nCommand: \"/x/t\"\nDirectory: /x\n\"%s\" start time: Dec 09 20:33 -03\n"
+                "Output:\n----------------------------------------------------------\n%s<end of output>\nTest time =   0.01 sec\n"
+                "----------------------------------------------------------\n%s\"%s\" end time: Dec 09 20:33 -03\n"
+                "----------------------------------------------------------\n\n") % (
+            i, n, nombre, i, n, nombre, nombre, salida, razon, nombre)
+
+    def log(self, casos):
+        """casos: [(nombre, mensaje de skip o None)]"""
+        n = len(casos)
+        partes = ["Start testing: Dec 09 20:33 -03\n----------------------------------------------------------\n"]
+        for i, (nombre, msg) in enumerate(casos, 1):
+            if msg is None:
+                salida = "[ RUN      ] %s\n[       OK ] %s (0 ms)\n" % (nombre, nombre)
+            else:
+                salida = "[ RUN      ] %s\nf.cpp:497: Skipped\n%s\n\n[  SKIPPED ] %s (0 ms)\n" % (nombre, msg, nombre)
+            partes.append(self.bloque(i, n, nombre, salida, msg is not None))
+        partes.append("End testing: Dec 09 20:33 -03\n")
+        return "".join(partes)
+
+    def correr(self, texto, resumen=None):
+        r = Repo(self)
+        ruta = os.path.join(r.raiz, "LastTest.log")
+        with open(ruta, "w", encoding="utf-8") as f:
+            f.write(texto)
+        args = ["salteados", ruta]
+        if resumen is not None:
+            rs = os.path.join(r.raiz, "ctest.txt")
+            with open(rs, "w", encoding="utf-8") as f:
+                f.write(resumen)
+            args += ["--resumen", rs]
+        rc, out, err = r.cli(*args)
+        return rc, (json.loads(out) if out else None), err
+
+    def test_cuenta_tests_y_separa_los_salteados_por_recurso_de_los_otros(self):
+        # AC-074.4. Bug: contar todo salteo como «recurso ausente» (un -O0 sería una suite sin .sf3) o ninguno.
+        casos = [("A.uno", None), ("A.dos", "sin GeneralUser_GS.sf3 — WMA_GENERALUSER_SF3 o el checkout hermano de NoisyPad"),
+                 ("A.tres", "el costo se mide en un build optimizado (este build es -O0)"),
+                 ("A.cuatro", "sin material del spec-test — corre scripts/fetch-spec-test.sh"), ("A.cinco", None)]
+        rc, out, err = self.correr(self.log(casos))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, {"tests": 5, "salteados_por_recurso": 2, "salteados_otros": 1})
+
+    def test_los_mensajes_por_recurso_ausente_de_los_tests_de_c_mas_dinamicos(self):
+        # AC-074.4. Bug: una regla que se queda corta con los mensajes armados en tiempo de corrida.
+        por_recurso = [
+            "sin GeneralUser_GS.sf3 (WMA_GENERALUSER_SF3 o el checkout hermano de NoisyPad)",
+            "sin material del spec-test — corre scripts/fetch-spec-test.sh",
+            "sin el material del spec-test (bash scripts/fetch-spec-test.sh)",
+            "sin referencia — corre scripts/render-spec-reference.sh",
+            "sin referencia con efectos — corre scripts/render-spec-reference.sh",
+            # test_latch_instrument.cpp: missingCorpusMessage(st) con cada estado del corpus
+            "sin corpus grabado (ausente o manifiesto vacio). Se baja con: bash scripts/fetch-corpus.sh — hasta entonces esto NO cuenta como cobertura",
+            "sin corpus grabado (checksum no coincide). Se baja con: bash scripts/fetch-corpus.sh — hasta entonces esto NO cuenta como cobertura",
+            "sin la toma real del g42 (take.json): S0 tareas 0.2/0.3. Esto NO cuenta como cobertura",
+            "sin AC4_OUT_DIR: la herramienta no escribe",
+        ]
+        otros = [
+            "el costo se mide en un build optimizado (este build es -O0)",
+            "esta plataforma no deja observar denormales",
+            "REGENERADO (no verificado): /x/y",
+            "el corpus esta y el oraculo corto de f0 no (x): esto FALLA",       # test_latch_instrument: c.skip
+            "ukelele_A4.wav: sin audio u oraculo",                              # empieza con el nombre del archivo
+            "el arnes no pudo renderizar",                                      # test_sf_spec_conformance: why
+            "referencia ilegible o a otro rate",
+            "[windows-not-run] el SO no abre un reparse point",
+            "medicion a pedido: WMA_MEASURE_OFFLINE_MEMORY=1 WMA_GENERALUSER_SF3=<ruta>",
+        ]
+        casos = [("R.%d" % i, m) for i, m in enumerate(por_recurso)] + [("O.%d" % i, m) for i, m in enumerate(otros)]
+        rc, out, err = self.correr(self.log(casos))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((out["salteados_por_recurso"], out["salteados_otros"]), (len(por_recurso), len(otros)))
+
+    def test_un_test_sin_mensaje_cuenta_como_otro(self):
+        # AC-074.4. Bug: un GTEST_SKIP() vacío contado como recurso ausente (o que rompa el parser).
+        texto = self.log([("A.x", "")])
+        rc, out, _ = self.correr(texto)
+        self.assertEqual((rc, out["salteados_otros"], out["salteados_por_recurso"]), (0, 1, 0))
+
+    def test_una_salida_con_la_palabra_skipped_no_es_un_salteo(self):
+        # AC-074.4. Bug: contar por la palabra y no por lo que ctest decidió (Skip regular expression).
+        texto = self.log([("A.x", None)]).replace("[       OK ] A.x (0 ms)", "f.cpp:1: Skipped\nsin nada\n[       OK ] A.x (0 ms)")
+        self.assertEqual(self.correr(texto)[1]["salteados_por_recurso"], 0)
+
+    def test_la_suma_tiene_que_cerrar_con_los_skipped_de_ctest(self):
+        # AC-074.4. Bug: un log truncado o de otra corrida que da un conteo plausible y falso.
+        texto = self.log([("A.x", None), ("A.y", "sin referencia — x"), ("A.z", "sin AC4_OUT_DIR: x")])
+        bien = ("100% tests passed, 0 tests failed out of 3\n\nThe following tests did not run:\n"
+                "\t  2 - A.y (Skipped)\n\t  3 - A.z (Skipped)\n")
+        self.assertEqual(self.correr(texto, bien)[0], 0)
+        falta = bien.replace("\t  3 - A.z (Skipped)\n", "")
+        rc, out, err = self.correr(texto, falta)
+        self.assertEqual((rc, out), (3, None))
+        self.assertIn("Skipped", err)
+        rc, out, err = self.correr(texto, bien.replace("out of 3", "out of 4"))
+        self.assertEqual((rc, out), (3, None))
+
+    def test_el_resumen_puede_ir_dentro_del_mismo_archivo(self):
+        # AC-074.4. Bug: el cruce sólo con --resumen: el que pega la salida entera no queda cubierto.
+        texto = self.log([("A.x", "sin referencia — x")]) + "100% tests passed, 0 tests failed out of 1\n"
+        self.assertEqual(self.correr(texto)[0], 3)
+        self.assertEqual(self.correr(texto + "The following tests did not run:\n\t  1 - A.x (Skipped)\n")[0], 0)
+
+    def test_un_log_vacio_o_ajeno_es_error(self):
+        # AC-074.4. Bug: «0 tests, 0 salteados» como éxito de una suite que no corrió.
+        rc, out, _ = self.correr("nada\n")
+        self.assertEqual((rc, out), (3, None))
+
+    def test_la_regla_alcanza_a_los_mensajes_reales_de_los_tests_de_cpp(self):
+        # AC-074.4. Bug: un GTEST_SKIP nuevo por recurso ausente que no empieza con «sin »: contaría
+        # como «otro» y el estado diría que se probó todo. Un mensaje literal nuevo obliga a mirar esto.
+        cpp = os.path.join(RAIZ, "audio", "src", "main", "cpp")
+        literales = []
+        for base, _dirs, archivos in os.walk(cpp):
+            if "build" in base.split(os.sep) or "thirdparty" in base.split(os.sep):
+                continue
+            for a in archivos:
+                if a.endswith((".cpp", ".h")):
+                    with open(os.path.join(base, a), encoding="utf-8", errors="replace") as f:
+                        for m in re.finditer(r'GTEST_SKIP\(\)\s*<<\s*"([^"]*)"', f.read()):
+                            literales.append(m.group(1))
+        self.assertGreater(len(literales), 20, "no encontré los GTEST_SKIP: ¿cambió el árbol de C++?")
+        conocidos_otros = (
+            "el costo se mide", "el costo no se mide", "esta plataforma no deja", "REGENERADO", "[windows-not-run]",
+            "size_t de 32 bits", "golden de 2.23.0", "la lectura fuera de limites", "linea de base", "medicion a pedido",
+            "no se regenera la linea de base", "el SO no abre", "ERROR_PRIVILEGE_NOT_HELD")
+        por_recurso = [m for m in literales if m.startswith("sin ")]
+        self.assertGreater(len(por_recurso), 8)
+        for m in literales:
+            if not m.startswith("sin "):
+                self.assertTrue(m.startswith(conocidos_otros), "mensaje de skip que no sé clasificar: %r" % m)
+        # y los tres sitios dinámicos de test_latch_instrument.cpp / test_sf_spec_conformance.cpp siguen así
+        with open(os.path.join(cpp, "analysis", "tests", "test_latch_instrument.cpp"), encoding="utf-8") as f:
+            latch = f.read()
+        self.assertIn('std::string("sin corpus grabado (")', latch)
+        with open(os.path.join(cpp, "core", "tests", "test_sf_spec_conformance.cpp"), encoding="utf-8") as f:
+            self.assertIn('"sin material del spec-test', f.read())
+
+
+class TestSf3(unittest.TestCase):
+    def preparar(self):
+        r = Repo(self)
+        carpeta = os.path.join(r.raiz, *"NoisyPad/core-soundfont-bundle/src/main/assets/soundfonts".split("/"))
+        os.makedirs(carpeta)
+        return r, os.path.join(carpeta, "GeneralUser_GS.sf3")
+
+    def sf3(self, r, env=None):
+        rc, out, err = r.cli("sf3", env=env)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(r.raiz, out + err)
+        return json.loads(out)
+
+    def test_el_checkout_hermano(self):
+        # AC-074.4. Bug: no mirar el hermano (los CMakeLists lo usan por default) o guardar su ruta.
+        r, sf3 = self.preparar()
+        with open(sf3, "wb") as f:
+            f.write(b"RIFF-sf3")
+        self.assertEqual(self.sf3(r), {"sha256": hashlib.sha256(b"RIFF-sf3").hexdigest(), "origen": "../NoisyPad"})
+
+    def test_la_variable_de_entorno_gana_sobre_el_hermano(self):
+        # AC-074.4. Bug: preferir el hermano: el test C++ hace `env ? env : DEFAULT`.
+        r, sf3 = self.preparar()
+        with open(sf3, "wb") as f:
+            f.write(b"hermano")
+        otro = os.path.join(r.raiz, "otro.sf3")
+        with open(otro, "wb") as f:
+            f.write(b"entorno")
+        self.assertEqual(self.sf3(r, {"WMA_GENERALUSER_SF3": otro}),
+                         {"sha256": hashlib.sha256(b"entorno").hexdigest(), "origen": "WMA_GENERALUSER_SF3"})
+
+    def test_una_variable_que_apunta_a_la_nada_no_cae_al_hermano(self):
+        # AC-074.4. Bug: declarar presente un recurso que el test C++ no abre (con la variable puesta no hay fallback).
+        r, sf3 = self.preparar()
+        with open(sf3, "wb") as f:
+            f.write(b"hermano")
+        self.assertIsNone(self.sf3(r, {"WMA_GENERALUSER_SF3": os.path.join(r.raiz, "no-existe.sf3")}))
+
+    def test_sin_el_recurso_o_vacio_es_null(self):
+        # AC-074.4. Bug: un archivo vacío cuenta como presente (los tests lo saltean: `bytes.empty()`).
+        r, sf3 = self.preparar()
+        self.assertIsNone(self.sf3(r))
+        open(sf3, "wb").close()
+        self.assertIsNone(self.sf3(r))
+
+
+class TestCli(unittest.TestCase):
+    def test_help_documenta_los_subcomandos_y_los_rc(self):
+        # AC-074.4. Bug: un contrato que sólo vive en la cabeza de quien lo escribió.
+        rc, out, _ = Repo(self).cli("--help")
+        self.assertEqual(rc, 0)
+        for s in ("digest", "verificar", "plan", "registrar", "estado", "resolver", "salteados", "sf3"):
+            self.assertIn(s, out)
+        self.assertIn("error interno", out)
+
+    def test_nada_de_lo_que_emite_lleva_una_ruta_absoluta(self):
+        # AC-074.4. Bug: el repo es público: ni la ruta ni el usuario de la máquina en la atestación.
+        r = Repo(self)
+        r.rama("f")
+        r.toca(CPP)
+        _, doc, err = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+        r.doc(doc)
+        salidas = [json.dumps(doc), err, r.estado()[0].__repr__(), json.dumps(r.plan())]
+        for s in salidas:
+            self.assertNotIn(r.raiz, s)
+            self.assertNotIn(os.path.expanduser("~"), s)
+
+    def test_fuera_de_un_repo_es_error_interno(self):
+        # AC-074.4. Bug: un cwd sin git que sale con 0 o 1 y se lee como «vigente»/«no vigente».
+        tmp = tempfile.mkdtemp(prefix="wma-gate-att-fuera.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        p = subprocess.run([sys.executable, SCRIPT, "digest"], cwd=tmp, env=_env(), capture_output=True, text=True)
+        self.assertEqual(p.returncode, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

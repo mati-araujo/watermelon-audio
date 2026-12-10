@@ -8,6 +8,7 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - Todo baseline es un TRINQUETE en las dos direcciones (deuda nueva o entrada que ya no se reproduce = rojo).
   Se redeclara con su comando y **su diff es la revisión**. Nunca agregues una entrada para acallar un rojo.
 - `.github/local-gate.json` lo escribe `gate.sh` y nadie más. Verificador: `bash scripts/test-attestation.sh`.
+  Cómo se atesta por celda: «La atestación por celda» más abajo.
 
 ## Sanitizers y nativo
 
@@ -27,6 +28,60 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - Si tocás la tabla: `python3 scripts/test-affected-gates.py` y `python3 scripts/mutate-affected-gates.py`
   (`--con-gradle` si tocás los inputs de Gradle). Su diff contra el banco es la revisión: no se ajusta una
   expectativa a lo que da.
+
+## La atestación por celda (REQ-074)
+
+- `gate.sh` atesta **por celda** (`build`, `ios`, `cpp-tests-macos`, `windows-cross`) en el bloque `celdas` de
+  `.github/local-gate.json`. Una sola implementación: `gate-attestation.py` (digest, plan, `registrar`, estado,
+  resolutor). Nada edita el JSON a mano: `gate.sh` lo escribe con tmp + `mv` lo que `registrar` emite.
+  `gate-attestation.py` compila y ejecuta los mismos bytes que comparó con el índice (sin leer ni escribir `.pyc`).
+  Cada línea del digest por celda termina en `\0` (cabecera `wma-gate-digest 2`): un nombre con salto de línea no
+  imita dos entradas. Lo ajeno que imprime (rutas, refs, campos de otra rama) va en una línea y sin escapes.
+  Una entrada con `creada_utc` que no es ISO UTC con `Z`, o `head` que no son 40 hexadecimales, no es vigente.
+- `bash scripts/gate.sh --afectados [base]` (default `origin/master`): árbol limpio; guardrails siempre, y después las
+  celdas afectadas, no vigentes, que esta máquina puede correr. Un rojo no frena a las demás (rc 1 al final).
+  Sin herramienta: «no corrido: falta X» (rc 0 acá, rc 1 en la completa). Pin propio distinto: corre y no se atesta.
+- `gate.sh` a secas corre las cuatro sin mirar la vigencia. Toda corrida que no es `--only` atesta lo que dio verde,
+  aunque otra celda o los guardrails den rojo; la celda roja borra su entrada. Con deriva (digest, índice, árbol,
+  ocultos, y HEAD o su rama, que se leen al arrancar y otra vez justo antes de escribir, también con `--no-amend`)
+  no escribe, no borra ni enmienda nada, también con `--only`; sus notas de `registrar` no se imprimen.
+  Un HEAD suelto (sin rama) anda; pasar de rama a suelto, o de una rama a otra sobre el mismo commit, es cambio.
+- `digest`, `gates` y `versions` (los que lee el CI) sólo los mueve una corrida con guardrails y las cuatro celdas
+  verdes y todos los pins al día, y sin ningún otro rojo (un sanitizer, por ejemplo). Una corrida parcial o con un
+  rojo los deja byte a byte, con una excepción (D53): si una celda da rojo sin deriva y el `digest` viejo prueba ese
+  mismo contenido, se quita `gates[celda]` (el verificador del CI ya no la da por probada) y nada más; el mensaje
+  final lo dice, y sólo dice que el CI ya no la da por probada si el archivo quedó commiteado. Con un `digest` viejo de otro contenido no se toca nada. El amend lleva **sólo**
+  `.github/local-gate.json` (`--only`): lo que otro tenga en el índice no viaja; si git add o el amend fallan, o el
+  commit no es el árbol probado, o HEAD o su rama cambiaron desde el re-chequeo, es rojo, no enmienda y no dice «commiteada» ni que
+  el CI va a saltear algo. Un commit ajeno hecho durante la corrida ya es deriva (HEAD se lee al arrancar): conserva su sha.
+- `--only X` no atesta ni enmienda. Si X da rojo con el árbol limpio y sin deriva, borra su entrada vigente (y su
+  `gates[X]` si el digest viejo prueba ese contenido) y lo dice.
+- `gate.sh --estado [base]`: una línea por cada una de las 8 celdas. No corre nada, no escribe, no exige árbol limpio.
+- Un merge que conflictúa **sólo** en `local-gate.json`: `bash scripts/gate.sh --resolver-atestacion`, que deja el
+  archivo en el índice (conserva de cada lado lo que prueba el árbol resultante), y después `git commit`.
+  Nunca «tomar un lado» ni editar los marcadores. Con otro conflicto, o sin merge, se niega y no toca nada.
+  Conserva la prueba del otro lado aunque HEAD no la traiga, y avisa por stderr (nombrando la celda) cuando HEAD
+  trae el bloque `celdas` sin ella; sin bloque en HEAD, no avisa. No guarda una marca de rojo.
+- El simulador es propio: `gate.sh` crea el suyo sólo si corre `ios`, lo usa por UDID y lo borra al salir por
+  cualquier camino; si lo cortó una señal o el techo en pleno `create`, lo busca por su nombre (único) y lo borra por
+  UDID. Nunca `shutdown all`, `killall` ni `pkill` sobre simuladores.
+- Toda llamada externa que puede colgarse (`simctl`, las herramientas observadas) se espera con `esperar_pid` (sondea
+  con `kill -0` y `sleep`: bash 3.2 pierde la señal que cae entre el fork y un `wait` bloqueante) y nunca dentro de un `$(...)` en
+  primer plano, que difiere el trap: la salida va a un archivo, o la observación entera a una subshell en segundo plano. Si el TERM del techo global no saca al gate, el watcher lo mata a los 10 s. El watcher y el heartbeat se
+  retiran solos en ~1 s si el gate deja de ser su padre (un SIGKILL no pasa por su trap) y lo comprueban justo antes de cada TERM y KILL (`hijo_de`, con `ps -o ppid=`).
+  `ps` que falla no es «ya no soy su hijo»: `hijo_de` distingue sí, no y «`ps` no contestó», `padre_confirmado` lo
+  reintenta, y si sigue mudo los watchers siguen vigilando y lo dicen por stderr una vez por corrida. Sin `ps` sólo
+  se retiran si `kill -0` ve que el gate no existe. Nunca se señala un pid sin haber confirmado que es el gate: si al
+  vencer el techo `ps` sigue mudo, el watcher avisa una vez y reintenta cada segundo hasta confirmarlo (y ahí señala) o
+  hasta que `kill -0` vea que el gate no existe; el techo se mide por reloj (`SECONDS`), no por tajadas. Con `ps` roto,
+  TERM y Ctrl-C matan al menos al hijo directo (`PASO_PID`) y dicen que no pudieron listar a los descendientes.
+- `run-cpp-tests.sh` deja el `LastTest.log` de la suite en `<build dir>/LastTest.suite.log` (su `ctest -N` pisa el
+  original con uno vacío); `gate.sh` lee esa copia.
+- Si tocás `gate.sh`, `gate-attestation.py` o `build-harness.sh`: `bash scripts/test-attestation.sh` (corre
+  también `test-gate-attestation.py` y `test-gate-stubs.py`, en un clon con los pasos caros en stubs) y los
+  mutantes `python3 scripts/mutate-gate.py` y `python3 scripts/mutate-gate-attestation.py`: 0 sobrevivientes.
+  Tardan: `test-attestation.sh` ~5,5 min, `mutate-gate-attestation.py` ~1 min, `mutate-gate.py` ~32 min (con la
+  máquina cargada, el doble); el detalle, en `docs/dev/lints.md`.
 
 ## Tiempo real y esperas
 

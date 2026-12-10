@@ -34,6 +34,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -355,8 +356,17 @@ def calcular_rango(base, head, cwd="."):
     return clasificar(rutas, cambio, "rango", mb[:12])
 
 
+def _ocultos_al_indice(top):
+    """Rutas marcadas `skip-worktree` (`S`) o `assume-unchanged` (minúscula) en `git ls-files -v`."""
+    return [e[2:] for e in _nul(_git(top, "ls-files", "-v", "-z")) if e[:1] == "S" or e[:1].islower()]
+
+
 def calcular_arbol(base, cwd="."):
     top = _toplevel(cwd)
+    ocultos = _ocultos_al_indice(top)
+    if ocultos:
+        raise Indeterminado("%d archivos con skip-worktree o assume-unchanged (git diff no ve sus cambios), "
+                            "p. ej. %s" % (len(ocultos), esc(ocultos[0])))
     base_sha, head_sha = _commit(top, base), _commit(top, "HEAD")
     mb = _merge_base(top, base_sha, head_sha)
     # La unión del árbol, el índice y los untracked: superconjunto de lo que compila el gate (el árbol).
@@ -409,8 +419,8 @@ AUDITORIA = {
     },
     "cpp-tests-macos": {
         # medido: 1 carpeta de 569 rutas; deps 534, inputs 319, traza 295 en caliente, 630 en frío; el mínimo caza un sandbox que no hereda, ≈ 0
-        # traza-tests (lecturas de procesos que no son python, cmake, ctest, bash/sh ni git: los ejecutables de test):
-        # medido 64 de 332 en caliente (traza4; las otras 267 son de python: check-windows-not-run.py)
+        # traza-tests (lecturas de los ejecutables que ctest registra en el build dir):
+        # medido 65 de 334 en caliente con `log stream` (2026-12-10; el resto lo leen python, cmake, ctest, ninja y git)
         "carpetas": (("suite de host", "audio/src/main/cpp/tests/build", 1, 300),),
         "minimos": {"ninja-deps": 300, "ninja-inputs": 190, "traza": 200, "traza-tests": 30},
         # medido: ctest corrió 2481 tests (2026-12-08); un comando que filtra o compila sin correr queda debajo
@@ -433,17 +443,52 @@ NO_CUBRE = {
     "ios": ("lo que lee el simulador al correr los tests (CoreSimulator lanza el proceso: el sandbox no hereda)", _IFDEF),
     "cpp-tests-macos": ("los tests salteados (sus lecturas no se observan)",
                         "lecturas de procesos que el sandbox no hereda",
+                        "lecturas que `log stream` puede perder sin avisar (medido: 392 a 400 de 400 en procesos cortos)",
                         "la lectura que bash hace de su propio script y de los .sh que ejecuta (el kernel no la registra)",
                         "lecturas fuera de la raíz del repo (p. ej. el .sf3 de NoisyPad)"),
     "windows-cross": ("lecturas en corrida: la celda sólo compila, no ejecuta", _IFDEF),
 }
 
-# Procesos de la traza que no son un ejecutable de test: el intérprete de python, cmake, ctest, bash/sh, git.
-PROCESOS_QUE_NO_SON_DE_TEST = ("python", "cmake", "ctest", "bash", "sh", "git")
+# El log del kernel trunca el nombre del proceso a MAXCOMLEN (16): un nombre de esa longitud es un prefijo.
+MAXCOMLEN = 16
 
 
-def _es_de_test(proceso):
-    return proceso.lower().rstrip("0123456789.") not in PROCESOS_QUE_NO_SON_DE_TEST
+def _ejecutable_del_comando(comando):
+    """El ejecutable de test de un `command` de ctest: `command[0]` si es directo, o el `TEST_EXECUTABLE=` del
+    `cmake -D ... -P` que `gtest_discover_tests` (PRE_TEST) registra. Otra forma no es un ejecutable: None."""
+    for a in comando:
+        if isinstance(a, str) and a.startswith("TEST_EXECUTABLE="):
+            return a[len("TEST_EXECUTABLE="):]
+    return comando[0]
+
+
+def ejecutables_de_test(carpetas, raiz):
+    """({nombres}, rojos): los ejecutables que ctest registra dentro de los build dirs de la celda
+    (`ctest --show-only=json-v1`: la lista no se desactualiza sola al sumar un target de test)."""
+    nombres, rojos = set(), []
+    for d in carpetas:
+        rel = os.path.relpath(d, raiz)
+        rc, out, err = _ejecutar(["ctest", "--test-dir", d, "--show-only=json-v1"], raiz, timeout=300)
+        try:
+            if rc != 0:
+                raise ValueError("salió con %s: %s" % (rc, err.strip()[:200]))
+            comandos = [_ejecutable_del_comando(t["command"]) for t in json.loads(out)["tests"] if t.get("command")]
+        except (ValueError, KeyError, TypeError, IndexError) as e:
+            rojos.append(_rojo("herramienta falló", "ctest --show-only=json-v1 no dio los tests: %s" % e,
+                               carpeta=rel, fuente="traza-tests"))
+            continue
+        base = os.path.realpath(d) + os.sep
+        propios = {os.path.basename(c) for c in comandos
+                   if isinstance(c, str) and os.path.realpath(c).startswith(base)}
+        if not propios:
+            rojos.append(_rojo("inventario vacío", "ctest no registra ningún ejecutable de test dentro de %s" % rel,
+                               carpeta=rel, fuente="traza-tests"))
+        nombres |= propios
+    return nombres, rojos
+
+
+def _es_de_test(proceso, ejecutables):
+    return proceso in ejecutables or (len(proceso) >= MAXCOMLEN and any(e.startswith(proceso) for e in ejecutables))
 
 
 # Lecturas de la traza que no son del test sino de quien sella el árbol.
@@ -618,6 +663,8 @@ def auditar_traza(celda, raiz, rastreados, carpetas, conocidas, archivo):
             rojos.append(_rojo("traza inválida", "la traza no es de este árbol: huella %r y el árbol actual da %r "
                                "(se trazó otro contenido: volver a correr --trazar)" % (cab.get("arbol"), actual),
                                fuente="traza"))
+    ejecutables, r_ctest = ejecutables_de_test(carpetas, raiz)
+    rojos += r_ctest
     excluidos = {p for _n, procs in EXCLUIDAS_DE_LA_TRAZA for p in procs}
     leidas, excluidas = {}, 0
     for abs_, procs in lecturas.items():
@@ -636,7 +683,7 @@ def auditar_traza(celda, raiz, rastreados, carpetas, conocidas, archivo):
     for r, quien in declaradas:
         if not any(r.fullmatch(x) for x in leidas):
             avisos.append("declarada y no trazada (¿un test salteado?): %s (%s)" % (r.pattern, quien))
-    return set(leidas), rojos, avisos, excluidas, tests, {r for r, procs in leidas.items() if any(_es_de_test(p) for p in procs)}
+    return set(leidas), rojos, avisos, excluidas, tests, {r for r, procs in leidas.items() if any(_es_de_test(p, ejecutables) for p in procs)}
 
 
 def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False, sin_traza=False):
@@ -661,6 +708,8 @@ def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False, sin_tra
             rojos.append(_rojo("falta la traza", "falta la traza de lecturas de la suite: --traza ARCHIVO "
                                "(o --sin-traza, explícito)", fuente="traza"))
     for fuente, por_carpeta in sorted(inv.items()):
+        if fuente == "traza-tests":  # subconjunto de `traza`: cruzarla repetiría cada rojo
+            continue
         for carpeta, rutas in sorted(por_carpeta.items()):
             for ruta in sorted(rutas):
                 regla, celdas, _ = regla_de(ruta)
@@ -733,17 +782,88 @@ def humano_auditoria(r):
     return "\n".join(lineas) + "\n"
 
 
+LOG_BIN = "/usr/bin/log"
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+CENTINELA_LIMITE = 30.0  # s para ver una centinela en el stream; sin ella no hay traza
+RX_LECTURA = re.compile(r"Sandbox: (\S+)\((\d+)\) allow file-read-data (/.*)$")
+# `log stream` lo imprime (sin --ignore-dropped) cuando el kernel descartó mensajes en vivo.
+AVISO_DE_PERDIDAS = "Messages dropped during live streaming"
+
+
+def _lecturas_del_stream(archivo):
+    """([(proceso, pid, ruta)], texto) de lo que `log stream` volcó hasta ahora."""
+    with open(archivo, encoding="utf-8", errors="replace") as f:
+        texto = f.read()
+    return [(m.group(1), int(m.group(2)), m.group(3)) for m in map(RX_LECTURA.search, texto.splitlines()) if m], texto
+
+
+def _matar(proc, espera=5.0):
+    """TERM y después KILL; no hace nada con un proceso que ya terminó."""
+    if proc is None or proc.poll() is not None:
+        return
+    for senal in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            proc.send_signal(senal)
+            proc.wait(timeout=espera)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            return
+
+
+def _es_centinela(lectura, pids, raiz):
+    """¿Esta lectura del stream es la de una centinela? Sólo si coinciden el pid de una lanzada, el proceso `head` y la
+    ruta `.git` de la raíz: un pid solo no alcanza, que el sistema los reutiliza."""
+    nombre, pid, ruta = lectura
+    punto_git = os.path.join(raiz, ".git")
+    return pid in pids and nombre == "head" and ruta in (punto_git, os.path.realpath(punto_git))
+
+
+def _esperar_centinela(raiz, ruta_perfil, archivo, stream, que):
+    """Lee `.git` bajo el mismo perfil, una y otra vez, hasta ver alguna de esas lecturas en el stream:
+    el stream tarda en estar listo y no avisa cuándo lo está. Devuelve los pids de las centinelas lanzadas."""
+    pids, fin = set(), time.monotonic() + CENTINELA_LIMITE
+    while time.monotonic() < fin:
+        if stream.poll() is not None:
+            raise Indeterminado("`log stream` terminó con %d antes de ver la centinela de %s" % (stream.returncode, que))
+        c = subprocess.Popen([SANDBOX_EXEC, "-f", ruta_perfil, "/usr/bin/head", "-c1", os.path.join(raiz, ".git")],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pids.add(c.pid)
+        c.wait()
+        time.sleep(0.3)
+        if any(_es_centinela(l, pids, raiz) for l in _lecturas_del_stream(archivo)[0]):
+            return pids
+    raise Indeterminado("sin la centinela de %s en `log stream` tras %g s: no se sabe si el stream ve las lecturas"
+                        % (que, CENTINELA_LIMITE))
+
+
 def trazar(raiz, comando, salida):
-    """Corre `comando` bajo sandbox-exec con las lecturas de `raiz` reportadas y escribe la traza."""
+    """Corre `comando` bajo sandbox-exec con las lecturas de `raiz` reportadas y escribe la traza.
+    Las lecturas salen de un `log stream` abierto ANTES del comando: `log show` las entrega con minutos de
+    retraso. Una centinela antes (el stream ya ve) y otra después (ya vio todo lo del comando) lo acotan."""
     antes = huella_arbol(raiz)
-    perfil = ('(version 1)\n(allow default)\n(allow file-read* (with report) (subpath "%s"))\n'
-              % raiz.replace("\\", "\\\\").replace('"', '\\"'))
+    q = raiz.replace("\\", "\\\\").replace('"', '\\"')
+    perfil = '(version 1)\n(allow default)\n(allow file-read* (with report) (subpath "%s"))\n' % q
     fd, ruta_perfil = tempfile.mkstemp(suffix=".sb", prefix="wma-traza-")
+    fd_log, ruta_log = tempfile.mkstemp(suffix=".log", prefix="wma-traza-")
+    stream = proc = None
+    previos = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+
+    def _terminar(signum, _frame):
+        raise SystemExit(128 + signum)
+
     try:
+        for s in previos:
+            signal.signal(s, _terminar)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(perfil)
-        t0 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 2))
-        proc = subprocess.Popen(["/usr/bin/sandbox-exec", "-f", ruta_perfil, *comando], cwd=raiz,
+        with os.fdopen(fd_log, "w") as f_log:
+            stream = subprocess.Popen([LOG_BIN, "stream", "--style", "compact", "--predicate",
+                                       'eventMessage CONTAINS "allow file-read-data %s/"' % q],
+                                      stdout=f_log, stderr=subprocess.STDOUT)
+        centinelas = _esperar_centinela(raiz, ruta_perfil, ruta_log, stream, "apertura")
+        proc = subprocess.Popen([SANDBOX_EXEC, "-f", ruta_perfil, *comando], cwd=raiz,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, errors="replace")
         salida_del_comando = []
         for linea in proc.stdout:
@@ -751,25 +871,34 @@ def trazar(raiz, comando, salida):
             sys.stdout.flush()
             salida_del_comando.append(linea)
         rc = proc.wait()
+        if stream.poll() is not None:
+            raise Indeterminado("`log stream` terminó con %d antes que el comando: faltan lecturas" % stream.returncode)
+        centinelas |= _esperar_centinela(raiz, ruta_perfil, ruta_log, stream, "cierre")
+        _matar(stream)
+        vistas, texto = _lecturas_del_stream(ruta_log)
+        if AVISO_DE_PERDIDAS in texto:
+            raise Indeterminado("`log stream` avisó de mensajes perdidos: la traza estaría incompleta")
     finally:
-        os.unlink(ruta_perfil)
-    time.sleep(3)  # el log del kernel se vuelca con un pequeño retraso
-    p = subprocess.run(["/usr/bin/log", "show", "--start", t0, "--style", "compact", "--predicate",
-                        'eventMessage CONTAINS "allow file-read-data %s/"' % raiz],
-                       capture_output=True, text=True, errors="replace")
-    if p.returncode != 0:
-        raise Indeterminado("`log show` salió con %d: %s" % (p.returncode, p.stderr.strip()[:200]))
+        _matar(proc)
+        _matar(stream)
+        if proc is not None:
+            proc.stdout.close()
+        for s, h in previos.items():
+            signal.signal(s, h)
+        for r in (ruta_perfil, ruta_log):
+            try:
+                os.unlink(r)
+            except OSError:
+                pass
     despues = huella_arbol(raiz)
     if despues != antes:
         raise Indeterminado("el árbol cambió durante la corrida trazada (%s -> %s): la traza no sería de un árbol" % (antes, despues))
     m = RX_TESTS.findall("".join(salida_del_comando))
     corridos = m[-1] if m else "?"
-    rx = re.compile(r"Sandbox: (\S+)\(\d+\) allow file-read-data (/.*)$")
     lecturas = {}
-    for l in p.stdout.splitlines():
-        m = rx.search(l)
-        if m:
-            lecturas.setdefault(m.group(2), set()).add(m.group(1))
+    for nombre, pid, ruta in vistas:
+        if not _es_centinela((nombre, pid, ruta), centinelas, raiz):
+            lecturas.setdefault(ruta, set()).add(nombre)
     with open(salida, "w", encoding="utf-8") as f:
         f.write("%s\n# raiz: %s\n# arbol: %s\n# comando: %s\n# rc: %d\n# tests: %s\n"
                 % (TRAZA_VERSION, raiz, despues, " ".join(comando), rc, corridos))
@@ -920,7 +1049,7 @@ def _a_stderr(texto):
 
 def _salida_invalida(raiz, salida):
     """Una --salida dentro de la raíz y no ignorada cambia la huella del árbol que la traza sella."""
-    ruta = os.path.join(os.path.realpath(os.path.dirname(os.path.abspath(salida))), os.path.basename(salida))
+    ruta = os.path.realpath(salida)  # todo el camino, el archivo incluido: un symlink o un `..` tras un symlink escribe donde apunta
     if os.path.commonpath([raiz, ruta]) != raiz:
         return None
     p = subprocess.run(["git", "check-ignore", "-q", "--", os.path.relpath(ruta, raiz)], cwd=raiz, capture_output=True)

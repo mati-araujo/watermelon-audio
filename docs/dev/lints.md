@@ -36,10 +36,153 @@ la revisión: quien lo lee ve exactamente qué deuda entró o salió.
 ## Atestación
 
 `.github/local-gate.json` lo escribe `gate.sh` y nadie más (ver el `CLAUDE.md` raíz): con él el CI del PR
-saltea los jobs que el gate ya corrió. `bash scripts/test-attestation.sh` verifica la atestación contra árboles
-mutados (~10 s). El diseño, en [ci/local_first.md](../ci/local_first.md). Una consecuencia: con `ios`
-atestándose en segundos, los tres jobs de ubuntu (`cpp-tests`, `-asan`, `-tsan`) **son** el camino crítico de
-un PR atestado (`local_first.md` §2).
+saltea los jobs que el gate ya corrió. El diseño del camino rápido, en [ci/local_first.md](../ci/local_first.md).
+Una consecuencia: con `ios` atestándose en segundos, los tres jobs de ubuntu (`cpp-tests`, `-asan`, `-tsan`)
+**son** el camino crítico de un PR atestado (`local_first.md` §2).
+
+### Una prueba por celda (REQ-074)
+
+El archivo sigue en `schema: 1`: CI y release todavía deciden con los campos de siempre (`digest`, `gates`,
+`versions`, `total_seconds`, `created_utc`, `head`) y no se tocan. Al lado, el bloque `celdas` lleva una entrada
+por celda local (`build`, `ios`, `cpp-tests-macos`, `windows-cross`; `lints` y las de Linux no se atestan):
+
+| campo | qué es |
+|---|---|
+| `estado`, `digest` | `pass`, y el digest de **esa** celda: sólo los archivos que el filtro le da, más el propio filtro (`affected-gates.py` y `gate-attestation.py` entran en las cuatro: cambiar la tabla invalida todo) |
+| `versiones` | las herramientas **de esa celda** (mapa pin → celda en `gate-attestation.py`): un MinGW distinto no invalida a `ios` |
+| `segundos`, `creada_utc`, `head` | cuánto tardó, cuándo y sobre qué commit. `creada_utc` es ISO UTC con `Z` y `head` son 40 hexadecimales: con otro formato la entrada no es vigente (el sello no tiene clave, y estos campos llegan a la terminal y al orden entre dos lados) |
+| `sello` | sha256 del JSON canónico de la entrada con el nombre de su celda: detecta una mezcla o un auto-merge de campos, no una falsificación |
+| `tests`, `salteados_por_recurso`, `salteados_otros`, `sf3` | sólo `cpp-tests-macos` (D40): qué se salteó por un recurso ausente y el sha256 del `.sf3` con su origen (`../NoisyPad` o `WMA_GENERALUSER_SF3`), nunca la ruta |
+
+El digest sale del **índice** (modo, blob, ruta), como `gate-digest.py`, pero cada línea termina en `\0` y no en
+`\n` (cabecera `wma-gate-digest 2`): con `\n`, un archivo llamado `a\n100644 <blob> b` daba los mismos bytes que los
+archivos `a` y `b` (D55). `gate-digest.py`, que lee el CI, no cambia. `gate-attestation.py` es la única
+implementación (digest, sello, plan, `registrar`, estado, resolutor) y **no escribe nunca** el archivo: imprime
+el documento y `gate.sh` lo escribe con tmp + `mv`. Se niega a calcular si él mismo o el filtro difieren del
+índice, porque el digest lo calcularía código que no es el digerido; y del filtro y de `gate-digest.py` compila y
+ejecuta **los mismos bytes** que comparó con el índice, en una sola lectura y sin pasar por el cargador de archivos
+de Python, que reusaría un `.pyc` de igual mtime y tamaño que la fuente y lo escribiría. Todo lo ajeno que imprime
+(rutas, refs, claves y campos de la atestación de otra rama) pasa por una sola línea sin caracteres de control ni
+escapes ANSI. Ayuda y rc: `python3 scripts/gate-attestation.py --help`.
+
+### Los modos de `gate.sh`
+
+| modo | qué corre | qué escribe |
+|---|---|---|
+| `gate.sh` | guardrails y las cuatro celdas, sin mirar la vigencia | las celdas verdes; los campos viejos sólo si guardrails y las cuatro dieron verde con todos los pins al día |
+| `--afectados [base]` | guardrails y las celdas afectadas respecto de `base` (default `origin/master`) que no estén vigentes y que esta máquina pueda correr | las verdes; los campos viejos como la completa (una corrida que dejó celdas vigentes sin correr nunca es completa) |
+| `--only CELDA` | una celda | nada, y no enmienda; si da rojo con el árbol limpio y sin deriva, borra su entrada vigente y quita su `gates[celda]` de los campos viejos si el `digest` viejo es el de este contenido (D53) |
+| `--estado [base]` | nada | nada: una línea por cada una de las 8 celdas; no observa el toolchain ni llama a Gradle ni exige árbol limpio |
+| `--resolver-atestacion` | nada | el archivo, ya en el índice, sin commitear |
+
+Las reglas que no se ven en la tabla, y por qué:
+
+- **Un rojo no frena a los demás** (D42). La prueba de una celda no depende de los guardrails, que el CI corre
+  siempre, y el filtro está en todos los digests. Lo verde se atesta aunque otra celda o los guardrails den rojo;
+  una celda roja **borra** su entrada, porque un rojo conocido no puede convivir con un `pass` del mismo digest.
+- **Una roja también quita su `gates[celda]`** (D53, enmienda de D36 y D42) si el `digest` viejo es el del contenido
+  actual: sin eso el verificador del CI seguía diciendo `VALIDA` sobre un rojo conocido y el PR salteaba el job. Vale
+  en la completa, en `--afectados` y en `--only`; el resto de los campos viejos queda como está y el mensaje final
+  dice qué se quitó. Con un `digest` viejo de otro contenido no se toca nada, y si no hay `gates[celda]`, el archivo
+  no cambia. `windows-cross` también está en `gates` aunque el CI no la verifique.
+- **Con deriva no se escribe nada**, tampoco un borrado: ni digest viejo, ni digest de celda, ni índice, ni árbol,
+  ni archivos ocultos (`skip-worktree`, `assume-unchanged`) pueden haber cambiado desde el arranque. Sin eso no se
+  sabe sobre qué contenido dio el rojo. Es el re-chequeo de siempre (`local_first.md` §7.12), antes de escribir.
+- **HEAD y su rama se leen al arrancar** (D52), junto a los digests, y también cuentan: si cambian cuando se
+  releen —justo antes de escribir, también con `--no-amend`— es deriva, con `--only` también. Con varias sesiones en un worktree, un commit ajeno (de prosa, que no mueve ningún
+  digest, o vacío) hecho durante la corrida se enmendaba y se perdía su sha. Un HEAD suelto es un estado válido y
+  pasar de rama a suelto, o a otra rama sobre el mismo commit, es cambio. La guarda del amend se queda y mira
+  también la rama: si HEAD o su rama cambiaron desde esa relectura es rojo y no enmienda.
+- **Herramienta ausente** (versión vacía): la celda no corre, dice «no corrido: falta X» y no borra su entrada.
+  Rc 0 en `--afectados`, rc 1 en la completa, que promete las cuatro. **Pin propio distinto**: la celda corre y no
+  se atesta, con el motivo; un pin de otra celda no la frena. «No corrido» se imprime y no se guarda: `--estado`
+  lo deriva (una lista guardada se olvida).
+- **Plan ilegible, vacío o con rc ≠ 0**: corren todas las celdas. El plan sale de `gate-attestation.py plan`
+  (vigencia, filtro, herramientas, pins); si no se lee, no se adivina.
+- **Si `registrar` falla** es rojo y no se escribe nada. Si el documento que emite es igual al que está, no se
+  escribe ni se enmienda. El amend es el de siempre (`--no-amend` lo omite).
+- **Los campos viejos viajan juntos** y sólo los mueve una corrida que en esa misma pasada dio verdes los
+  guardrails y las cuatro celdas con todos los pins al día. Cuatro entradas vigentes juntadas de corridas
+  distintas no alcanzan (D36): con el filtro todavía sin decidir en el CI, sería dejarlo decidir. La única excepción
+  es D53: un rojo sobre el mismo contenido que prueba el `digest` viejo quita `gates[celda]` y nada más.
+- El resumen final nombra cada celda con **su** palabra: `atestada`, `vigente`, `no-afectada`, `no corrido: …`,
+  `corrida sin atestar: …` o `roja`. Nunca «verde» ni «pass» por algo que no corrió.
+
+### `cpp-tests-macos`: lo que la suite salteó (D40)
+
+Dieciséis archivos de test leen `GeneralUser_GS.sf3` de `../NoisyPad` (o `WMA_GENERALUSER_SF3`) y se saltean si
+falta; desde un worktree `../NoisyPad` no existe. El mismo digest probaría cosas distintas, así que la celda
+guarda cuántos tests se saltearon por recurso ausente y, si el `.sf3` está, su sha256. `run-cpp-tests.sh` copia el
+`LastTest.log` de la suite a `LastTest.suite.log` en su build dir (su `ctest -N` pisa el original con uno vacío) y
+borra la copia anterior al arrancar; `gate.sh` borra además esa copia antes de la suite (para que sea la de **esta**
+corrida), la lee con
+`gate-attestation.py salteados` y lo cruza con la salida de ctest: la suma de salteados tiene que cerrar con los
+`(Skipped)` que ctest lista. Si el log, el cruce o el `.sf3` no se pueden obtener, la celda es roja.
+
+### Resolver un conflicto de la atestación (AC-074.5)
+
+Un merge casi siempre conflictúa en `local-gate.json` (los dos lados agregan celdas en el mismo lugar). Con ese
+como único conflicto, `bash scripts/gate.sh --resolver-atestacion` lee la atestación de `HEAD` y de cada
+`MERGE_HEAD` (no el texto con marcadores), calcula los digests del **índice** del árbol resultante y conserva de
+cada lado sólo la entrada cuyo digest, sello y versiones lo prueban. Si los dos lados prueban una celda, gana
+la que tiene el `.sf3` y después la más nueva. La prueba verde del otro lado se conserva aunque `HEAD` no la
+traiga; si `HEAD` trae el bloque `celdas` sin esa celda, el resolutor lo avisa por stderr nombrándola (D54). No se
+guarda una marca de rojo: sería un estado nuevo en el esquema para un caso raro. Los campos viejos viajan juntos de un solo lado: el que coincide
+con el árbol resultante o, si ninguno, el de `HEAD` (el verificador viejo lo rechaza solo). Deja el archivo en el
+índice y no commitea. Con otro archivo en conflicto, o sin merge en curso, se niega y no toca nada. Sirve también
+si git auto-mergeó el archivo sin conflicto (`git merge --no-commit`).
+
+### El simulador es propio (AC-074.12)
+
+Reiniciar CoreSimulator es la cura medida de sus cuelgues, pero apaga los simuladores de las otras sesiones de la
+máquina. Por eso `gate.sh` crea el suyo (`simctl create wma-gate-<pid>-…`, con el runtime del pin), lo pasa por
+UDID a Gradle (`-Pwma.simulatorUdid`) y a `build-harness.sh` (`WMA_SIMULATOR_UDID`) y lo borra al salir por
+cualquier camino (verde, rojo, Ctrl-C, TERM, HUP, techo global). Lo crea sólo si corre `ios`. Cada paso corre en
+segundo plano y se espera con `esperar_pid` (sondea con `kill -0` y `sleep`: bash 3.2 pierde la señal que
+cae entre el fork y un `wait` bloqueante) para que las señales maten sólo los descendientes propios; lo mismo vale para toda
+llamada externa que pueda colgarse, que nunca va dentro de un `$(...)` en primer plano (difiere el trap). Si un `create` quedó a medias por una señal o por su techo, la limpieza busca el
+simulador por su nombre exacto y lo borra por UDID (reintenta unos segundos por si CoreSimulator termina después). El
+reintento borra el propio y
+crea otro. Con CoreSimulator colgado el gate da rojo con el comando manual en el mensaje. Un `kill -9` al gate
+deja un simulador huérfano: la corrida siguiente lo nombra con el comando para borrarlo y no lo borra.
+
+El techo global y el heartbeat son subshells del gate. Si el gate muere por un `kill -9`, no pasa por su trap y
+ellos quedarían huérfanos con un pid que otro proceso puede heredar: por eso se retiran solos si el gate deja de ser
+su padre y lo comprueban justo antes de cada señal. Esa comprobación usa `ps`, y un `ps` que falla una vez no es «el
+gate ya no es mi padre»: `hijo_de` distingue sí, no y «`ps` no contestó»; la consulta se reintenta y, si sigue
+muda, los watchers no se retiran: siguen vigilando y lo dicen por stderr una sola vez. Sin `ps` sólo se retiran si
+`kill -0` ve que el gate ya no existe. Nunca se señala un pid sin haber confirmado que es el gate: si al vencer el
+techo `ps` sigue mudo, no hay TERM ni KILL: se dice una vez y se reintenta cada segundo hasta confirmarlo, también
+antes del KILL de la escalada.
+
+**Un rojo sólo queda registrado si la corrida llega a atestar.** Si cortás con Ctrl-C después de ver un FALLO, o corrés
+un segundo `--only` con `local-gate.json` ya modificado por el primero, el `pass` anterior de esa celda sobre el
+mismo contenido sigue en el archivo. Para borrarlo, dejá terminar la corrida con el árbol limpio.
+
+### Tests y mutantes
+
+Sin toolchain, sólo git, bash y python3 (corren también en el job `cpp-tests` de ubuntu): `bash scripts/test-attestation.sh`
+verifica el verificador contra árboles mutados, el guardián de `gate.sh` (digest de arranque, comparación y
+re-chequeo del árbol antes de escribir, y que se pone rojo si se saca cada pieza), el XCFramework y llama a:
+
+- `python3 scripts/test-gate-attestation.py` y `python3 scripts/mutate-gate-attestation.py`: el módulo, en repos
+  git descartables con el filtro real.
+- `python3 scripts/test-gate-stubs.py [Clase.caso]` y `python3 scripts/mutate-gate.py`: `gate.sh` en un clon con los
+  pasos caros en stubs commiteados en el clon y un `PATH` con `xcrun`, `xcodebuild`, `cmake`, `ninja`, el `g++` de
+  MinGW y compañía falsos; `gate.sh` no sabe que corre así. El stub de la suite deja el log y una salida de ctest
+  con la forma de los reales, y reproduce el pisado del `ctest -N`. Sin argumentos reparte los casos en procesos. La cabecera trae el recetario
+  para agregar uno. `mutate-gate.py` aplica una sustitución por mutante y exige que el test nombrado se ponga rojo.
+
+Cuánto tardan, medido el 2026-12-10 en la Mac de 10 núcleos con carga de 2 a 4 (con la máquina muy cargada, el
+doble o más; un timeout con carga alta es infraestructura, no se sube el techo):
+
+| comando | tarda |
+|---|---|
+| `test-gate-attestation.py` (117 casos) | 58 s |
+| `mutate-gate-attestation.py` (93 mutantes) | 1 min |
+| `test-gate-stubs.py` (138 casos, un proceso por CPU) | 4,3 min con 10 procesos |
+| `mutate-gate.py` (131 mutantes, 3 en paralelo) | 32 min |
+| `test-attestation.sh` entero | 5,5 min |
 
 ## Sanitizers locales (MINI-056)
 
@@ -78,6 +221,17 @@ dirs, los inputs que Gradle mismo resuelve y la traza de la suite bajo `sandbox-
 `--trazar --salida T -- bash scripts/run-cpp-tests.sh`. Da rc 1 si una celda usa una ruta que la tabla le
 excluye. Falla cerrado (build dir o `.ninja_deps` ausente, inventario vacío o bajo el mínimo, traza de otro
 árbol) y el resumen dice qué **no** cubre.
+
+Las lecturas las junta un `log stream` abierto **antes** del comando, no un `log show` después: `log show`
+entrega los reportes del sandbox con minutos de retraso y perdía casi todos (0 a 5 de 29; con 400 procesos
+cortos, 89 a 225), mientras que el stream los ve a los 2 s. Una lectura centinela (`head` sobre `.git`, bajo el
+mismo perfil, repetida hasta verla) confirma que el stream ve antes de arrancar la suite, y otra después
+confirma que ya entregó todo lo del comando; las centinelas no cuentan como lecturas de la celda, y sólo es
+centinela la lectura que coincide en pid, proceso `head` y ruta `.git` (un pid solo se reutiliza). Sin
+centinela dentro del límite, con el stream muerto antes que el comando o con su aviso de mensajes perdidos, no
+hay traza (rc 1, con el motivo). `log stream` puede perder alguna lectura sin avisar (medido: 392 a 400 de 400),
+y el resumen lo declara en NO CUBRE. `log stream` muere siempre, también con TERM, INT o HUP; un KILL directo a
+`affected-gates.py` lo deja huérfano, y por eso `gate.sh` mata a los descendientes del paso.
 
 **Los tests.** `python3 scripts/test-affected-gates.py [Clase.test]` usa un banco de 32 PR reales
 (`affected-gates-banco.json`, sin red); `AFFECTED_GATES=<copia>` lo apunta a otro script. Tarda de 2 a 5 min con
