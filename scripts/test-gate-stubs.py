@@ -54,6 +54,8 @@ FUENTE = os.environ.get("GATE_STUBS_FUENTE") or REPO
 BAJO_PRUEBA = ("scripts/gate.sh", "scripts/build-harness.sh", "audio/build.gradle.kts")
 AJENO = "00000000-0000-4000-8000-0000000000AA"
 CELDAS = ("build", "ios", "cpp-tests-macos", "windows-cross")
+CAROS = ("gradlew", "build-ios.sh", "build-harness.sh", "run-cpp-tests.sh", "windows-cross/check.py")
+OCHO = ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "build", "windows-cross", "cpp-tests-macos", "ios")
 
 _bash_del_path = shutil.which("bash") or "bash"
 BASHES = ["bash"]
@@ -248,6 +250,46 @@ def affected_gates(argv):
     return ejecutar(accion("affected-gates:auditar", argv))
 
 
+def ctest_falso(args):
+    """Lo que deja ctest: su salida y Testing/Temporary/LastTest.log. Args: tests:por_recurso:otros[:sinlog,cuenta]."""
+    n, por_recurso, otros = int(args[0]), int(args[1]), int(args[2])
+    flags = args[3].split(",") if len(args) > 3 else []
+    msgs = {}
+    for i in range(por_recurso):
+        msgs[i] = "sin GeneralUser_GS.sf3 (WMA_GENERALUSER_SF3 o el checkout hermano de NoisyPad)"
+    for i in range(por_recurso, por_recurso + otros):
+        msgs[i] = "el costo se mide en un build optimizado (este build es -O0)"
+    log = ["Start testing: Dec 09 20:33 -03\n----------------------------------------------------------\n"]
+    sal = ["Test project %s/audio/src/main/cpp/tests/build\n" % os.getcwd()]
+    for i in range(n):
+        nombre = "Suite.caso%d" % (i + 1)
+        if i in msgs:
+            salida = "[ RUN      ] %s\nf.cpp:497: Skipped\n%s\n\n[  SKIPPED ] %s (0 ms)\n" % (nombre, msgs[i], nombre)
+            razon = "Test Pass Reason:\nSkip regular expression found in output. Regex=[\\[  SKIPPED \\]]\n"
+            sal.append("%d/%d Test #%d: %s ...***Skipped   0.01 sec\n" % (i + 1, n, i + 1, nombre))
+        else:
+            salida = "[ RUN      ] %s\n[       OK ] %s (0 ms)\n" % (nombre, nombre)
+            razon = "Test Passed.\n"
+            sal.append("%d/%d Test #%d: %s ........   Passed    0.01 sec\n" % (i + 1, n, i + 1, nombre))
+        log.append(("%d/%d Testing: %s\n%d/%d Test: %s\nCommand: \"/x/t\"\nDirectory: /x\n\"%s\" start time: Dec 09 20:33 -03\n"
+                    "Output:\n----------------------------------------------------------\n%s<end of output>\nTest time =   0.01 sec\n"
+                    "----------------------------------------------------------\n%s\"%s\" end time: Dec 09 20:33 -03\n"
+                    "----------------------------------------------------------\n\n") % (
+            i + 1, n, nombre, i + 1, n, nombre, nombre, salida, razon, nombre))
+    log.append("End testing: Dec 09 20:33 -03\n")
+    if "sinlog" not in flags:
+        d = "audio/src/main/cpp/tests/build/Testing/Temporary"
+        os.makedirs(d, exist_ok=True)
+        open(d + "/LastTest.log", "w").write("".join(log))
+    sal.append("\n100%% tests passed, 0 tests failed out of %d\n\nTotal Test time (real) =   0.05 sec\n" % (n + (1 if "cuenta" in flags else 0)))
+    if msgs:
+        sal.append("\nThe following tests did not run:\n")
+        for i in sorted(msgs):
+            sal.append("\t%3d - Suite.caso%d (Skipped)\n" % (i + 1, i + 1))
+    sys.stdout.write("".join(sal))
+    return 0
+
+
 def main(clave, argv):
     registrar(clave, argv)
     p = pins()
@@ -278,6 +320,11 @@ def main(clave, argv):
         for i in range(120):
             print("0000000000000000 T _wma_f%d" % i)
         return 0
+    if clave == "run-cpp-tests.sh":
+        acc = accion(clave, argv)
+        if acc.startswith("ctest:") or acc == "ok":
+            return ctest_falso((acc[6:] if acc != "ok" else "5:0:0").split(":"))
+        return ejecutar(acc)
     return ejecutar(accion(clave, argv))
 
 
@@ -289,12 +336,22 @@ STUB_SH = '#!/usr/bin/env bash\nexec python3 "$STUB_LIB" %s "$@"\n'
 STUB_PY = ('#!/usr/bin/env python3\nimport os, sys\n'
            'os.execv(sys.executable, [sys.executable, os.environ["STUB_LIB"], %r] + sys.argv[1:])\n')
 ENVUELTO = '''#!/usr/bin/env python3
-# --auditar y --trazar son del stub; lo demás, el filtro real.
+# --auditar y --trazar son del stub; lo demás, el filtro real. Importado como módulo (lo hace
+# gate-attestation.py) expone el del filtro real.
 import os, sys
 aqui = os.path.dirname(os.path.abspath(__file__))
-if "--auditar" in sys.argv or "--trazar" in sys.argv:
-    os.execv(sys.executable, [sys.executable, os.environ["STUB_LIB"], "affected-gates"] + sys.argv[1:])
-os.execv(sys.executable, [sys.executable, os.path.join(aqui, "affected-gates-real.py")] + sys.argv[1:])
+real = os.path.join(aqui, "affected-gates-real.py")
+if __name__ == "__main__":
+    if "--auditar" in sys.argv or "--trazar" in sys.argv:
+        os.execv(sys.executable, [sys.executable, os.environ["STUB_LIB"], "affected-gates"] + sys.argv[1:])
+    os.execv(sys.executable, [sys.executable, real] + sys.argv[1:])
+else:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("affected_gates_real", real)
+    modulo = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = modulo
+    spec.loader.exec_module(modulo)
+    globals().update({k: v for k, v in vars(modulo).items() if not k.startswith("__")})
 '''
 
 # archivo del clon -> clave del stub
@@ -479,6 +536,42 @@ class Clon:
         _escribir(ruta, texto, 0o755)
         git("commit", "--quiet", "-am", "techos bajados", cwd=self.raiz)
 
+
+    # --- la rama de trabajo y la atestación
+    def partir_de_master(self):
+        """origin/master es el HEAD de ahora: lo que se commitee después es «la rama»."""
+        git("update-ref", "refs/remotes/origin/master", "HEAD", cwd=self.raiz)
+
+    def cambiar(self, archivos, mensaje="cambio de la rama"):
+        for rel, texto in archivos.items():
+            _escribir(os.path.join(self.raiz, rel), texto, 0o644)
+        git("add", "-A", cwd=self.raiz)
+        git("commit", "--quiet", "-m", mensaje, cwd=self.raiz)
+
+    def ruta_doc(self):
+        return os.path.join(self.raiz, ".github/local-gate.json")
+
+    def texto_doc(self):
+        return _leer(self.ruta_doc())
+
+    def doc(self):
+        return _json(self.ruta_doc())
+
+    def sin_herramienta(self, nombre):
+        """La herramienta no existe para el gate: su versión sale vacía. (Un `rm` dejaría pasar la de la máquina.)"""
+        _escribir(os.path.join(self.bin, nombre), "#!/bin/sh\nexit 1\n")
+
+    def pins_con(self, **cambios):
+        """El env de un clon cuyas herramientas observadas difieren del pin: los stubs leen otros pins."""
+        pins = _json(os.path.join(self.raiz, ".github/toolchain-pins.json"))
+        pins.update(cambios)
+        ruta = os.path.join(self.dir, "pins-observados.json")
+        _guardar(ruta, pins)
+        return {"STUB_PINS": ruta}
+
+    def caros(self):
+        return [l["clave"] for l in self.llamadas() if l["clave"] in CAROS]
+
     # --- correr
     def env(self, **extra):
         e = {k: v for k, v in os.environ.items()
@@ -633,6 +726,42 @@ class TestCorridaVerde(Base):
         for celda in ("build", "ios", "windows-cross"):
             otra = next(l for l in self.c.llamadas("affected-gates:auditoria") if l["celda"] == celda)
             self.assertNotIn("--traza", otra["argv"])
+
+    def test_la_completa_atesta_cada_celda_con_su_entrada_AC_074_4(self):
+        doc = _json(os.path.join(self.c.raiz, ".github/local-gate.json"))
+        self.assertEqual(sorted(CELDAS), sorted(doc["celdas"]))
+        for celda, e in doc["celdas"].items():
+            self.assertEqual("pass", e["estado"], celda)
+            self.assertEqual(64, len(e["sello"]), celda)
+            self.assertEqual(e["digest"], self.c_digest(celda), "el digest de %s no es el del índice" % celda)
+        macos = doc["celdas"]["cpp-tests-macos"]
+        self.assertEqual((5, 0, 0, None), (macos["tests"], macos["salteados_por_recurso"], macos["salteados_otros"], macos["sf3"]))
+        self.assertEqual(["atestada"] * 4, [palabras(self.r.salida)[c] for c in CELDAS])
+        self.assertIn("campos viejos: escritos", self.r.salida)
+
+    def c_digest(self, celda):
+        p = subprocess.run([sys.executable, "scripts/gate-attestation.py", "digest", celda], cwd=self.c.raiz,
+                           capture_output=True, text=True)
+        return p.stdout.strip()
+
+    def test_la_atestacion_no_publica_rutas_ni_usuario_AC_074_4(self):
+        texto = self.c.texto_doc()
+        for ajeno in (self.c.dir, os.path.expanduser("~"), os.environ.get("USER", "\0")):
+            self.assertNotIn(ajeno, texto)
+
+    def test_el_verificador_viejo_acepta_la_corrida_completa_AC_074_4(self):
+        for gate in ("ios", "build", "cpp-tests-macos"):
+            salida = os.path.join(self.c.dir, "out-" + gate)
+            open(salida, "w").close()
+            p = subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=self.c.raiz, capture_output=True, text=True,
+                               env=dict(os.environ, GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME="pull_request"))
+            self.assertIn("valid=true", _leer(salida), p.stdout)
+
+    def test_la_atestacion_de_cada_celda_esta_vigente_AC_074_5(self):
+        for celda in CELDAS:
+            p = subprocess.run([sys.executable, "scripts/gate-attestation.py", "verificar", celda], cwd=self.c.raiz,
+                               capture_output=True, text=True)
+            self.assertEqual(0, p.returncode, p.stdout + p.stderr)
 
     def test_no_deja_archivos_temporales(self):
         self.assertEqual([], [f for f in os.listdir(self.c.tmp) if f.startswith("wma-gate") and not f.endswith(".log")])
@@ -899,6 +1028,487 @@ class TestBuildHarness(Base):
         self.assertEqual([], self.operaciones(c), "tomó un simulador que no era suyo")
         self.assertIn("WMA_SIMULATOR_UDID", r.salida)
         self.assertIn("NO verificado", r.salida)
+
+
+# ---------------------------------------------------------------------------
+# Lo que comparten los casos de la atestación por celda
+# ---------------------------------------------------------------------------
+def palabras(salida):
+    """{celda: lo que el resumen dice de ella}, de la sección «celdas»."""
+    cola = salida.split("=== celdas", 1)[1] if "=== celdas" in salida else ""
+    res = {}
+    for linea in cola.splitlines():
+        m = re.match(r"^  (build|ios|cpp-tests-macos|windows-cross) +(\S.*)$", linea)
+        if m:
+            res[m.group(1)] = m.group(2)
+    return res
+
+
+def sin_celdas(texto):
+    """El documento sin su bloque por celda, serializado como lo escribe el gate: lo que vale en el esquema viejo."""
+    d = json.loads(texto)
+    d.pop("celdas", None)
+    return json.dumps(d, indent=2, ensure_ascii=False) + "\n"
+
+
+class BaseAtestacion(Base):
+    def rama(self, archivos):
+        """Un clon cuya rama (un commit sobre origin/master) toca `archivos`."""
+        c = self.clon()
+        c.partir_de_master()
+        c.cambiar(archivos)
+        return c
+
+    def celdas(self, c):
+        return sorted(c.doc().get("celdas", {}))
+
+    def sin_sucio(self, c):
+        self.assertEqual("", c.sh("git status --porcelain").stdout)
+
+
+HARNESS_NUEVO = {"harness/Nuevo.kt": "fun nuevo() = 1\n"}
+CPP_NUEVO = {"audio/src/main/cpp/core/nuevo_afectados.cpp": "int nuevo_afectados;\n"}
+CPP_SIN_IOS = {"audio/src/main/cpp/core/tests/test_nuevo_afectados.cpp": "int test_nuevo_afectados;\n"}
+
+
+# ---------------------------------------------------------------------------
+# AC-074.4: gate.sh --afectados [base] y la atestación por celda de toda corrida que atesta
+# ---------------------------------------------------------------------------
+class TestAfectados(BaseAtestacion):
+    def test_una_rama_que_solo_toca_harness_corre_guardrails_build_e_ios_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        antes, head0 = c.texto_doc(), c.head()
+        r = c.correr("--afectados")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual(["build", "ios"], self.celdas(c))
+        w = palabras(r.salida)
+        self.assertEqual(["atestada", "atestada"], [w["build"], w["ios"]])
+        for celda in ("cpp-tests-macos", "windows-cross"):
+            self.assertTrue(w[celda].startswith("no-afectada"), w)
+        self.assertTrue(c.llamadas("check:check-rt-safety.py"), "los guardrails corren siempre")
+        self.assertEqual([], c.llamadas("run-cpp-tests.sh") + c.llamadas("windows-cross/check.py"))
+        self.assertEqual(1, len(c.creados()), "el simulador se crea porque ios corre")
+        self.verificar_aislamiento(c)
+        self.assertNotEqual(head0, c.head(), "no enmendó el commit")
+        self.assertEqual(antes, sin_celdas(c.texto_doc()), "una corrida parcial movió los campos viejos")
+
+    def test_el_simulador_se_crea_solo_si_ios_corre_AC_074_4(self):
+        c = self.rama(CPP_SIN_IOS)
+        r = c.correr("--afectados")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual([], c.creados())
+        self.assertEqual([], [a for a in c.simctl() if a[0] != "list"])
+        self.assertEqual([], c.llamadas("build-ios.sh"))
+        self.assertTrue(palabras(r.salida)["ios"].startswith("no-afectada"), r.salida)
+
+    def test_una_mac_sin_mingw_y_un_cambio_de_cpp_atesta_tres_y_nombra_la_cuarta_AC_074_4(self):
+        c = self.rama(CPP_NUEVO)
+        c.sin_herramienta("x86_64-w64-mingw32-g++")
+        r = c.correr("--afectados")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual(["build", "cpp-tests-macos", "ios"], self.celdas(c))
+        self.assertEqual("no corrido: falta MinGW", palabras(r.salida)["windows-cross"])
+        self.assertEqual([], c.llamadas("windows-cross/check.py"))
+        self.assertNotIn("windows-cross", c.doc()["celdas"], "«no corrido» no se guarda")
+
+    def test_segunda_corrida_todo_vigente_no_corre_celdas_ni_enmienda_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        self.assertEqual(0, c.correr("--afectados").rc)
+        head1, texto1, caros1 = c.head(), c.texto_doc(), c.caros()
+        guardrails1 = len(c.llamadas("check:check-rt-safety.py"))
+        r = c.correr("--afectados")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual(caros1, c.caros(), "corrió una celda vigente")
+        self.assertEqual(2 * guardrails1, len(c.llamadas("check:check-rt-safety.py")), "los guardrails corren siempre")
+        self.assertEqual(head1, c.head(), "enmendó sin que el documento cambiara")
+        self.assertEqual(texto1, c.texto_doc())
+        w = palabras(r.salida)
+        self.assertTrue(w["build"].startswith("vigente") and w["ios"].startswith("vigente"), w)
+        self.sin_sucio(c)
+
+    def test_un_pin_de_otra_celda_no_frena_y_uno_propio_si_AC_074_4(self):
+        c = self.rama(CPP_NUEVO)
+        r = c.correr("--afectados", env=c.env(**c.pins_con(mingw_w64_gcc="0.0.1")))
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual(["build", "cpp-tests-macos", "ios"], self.celdas(c), "el MinGW de otra celda frenó a las demás")
+        w = palabras(r.salida)
+        self.assertTrue(w["windows-cross"].startswith("corrida sin atestar: pin propio distinto"), w)
+        self.assertIn("mingw_w64_gcc", w["windows-cross"])
+        self.assertTrue(c.llamadas("windows-cross/check.py"), "la celda con pin propio distinto tiene que correr")
+        c2 = self.rama(HARNESS_NUEVO)
+        r2 = c2.correr("--afectados", env=c2.env(**c2.pins_con(ios_sdk="0.0")))
+        self.assertEqual(0, r2.rc, r2.salida[-3000:])
+        self.assertEqual(["build"], self.celdas(c2))
+        self.assertTrue(palabras(r2.salida)["ios"].startswith("corrida sin atestar: pin propio distinto"), r2.salida)
+
+    def test_una_roja_da_rc_distinto_de_cero_y_las_otras_se_atestan_AC_074_4(self):
+        c = self.rama(CPP_NUEVO)
+        c.plan("run-cpp-tests.sh", "", "fail")
+        r = c.correr("--afectados")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertEqual(["build", "ios", "windows-cross"], self.celdas(c), "un rojo frenó a las demás o se atestó")
+        self.assertEqual("roja", palabras(r.salida)["cpp-tests-macos"])
+        self.assertTrue(c.llamadas("gradlew") and c.llamadas("windows-cross/check.py"), "las demás tienen que correr")
+
+    def test_una_roja_borra_su_entrada_previa_y_deja_los_campos_viejos_AC_074_4(self):
+        c = self.rama(CPP_NUEVO)
+        c.plan("run-cpp-tests.sh", "", "ok", "fail")
+        self.assertEqual(0, c.correr().rc)
+        self.assertEqual(["build", "cpp-tests-macos", "ios", "windows-cross"], self.celdas(c))
+        viejos = sin_celdas(c.texto_doc())
+        r = c.correr()
+        self.assertNotEqual(0, r.rc)
+        self.assertEqual(["build", "ios", "windows-cross"], self.celdas(c), "la roja conservó su entrada")
+        self.assertEqual(viejos, sin_celdas(c.texto_doc()), "una corrida roja movió los campos viejos")
+
+    def test_guardrails_rojos_atestan_las_verdes_y_dejan_los_campos_viejos_AC_074_4(self):
+        c = self.clon()
+        viejos = c.texto_doc()
+        c.plan("check:check-rt-safety.py", "", "fail")
+        r = c.correr()
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertEqual(["build", "cpp-tests-macos", "ios", "windows-cross"], self.celdas(c))
+        self.assertEqual(viejos, sin_celdas(c.texto_doc()), "guardrails rojos movieron los campos viejos")
+
+    def test_arbol_sucio_no_corre_nada_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        with open(os.path.join(c.raiz, "README.md"), "a") as f:
+            f.write("sucio\n")
+        texto, head = c.texto_doc(), c.head()
+        r = c.correr("--afectados")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("README.md", r.salida)
+        self.assertEqual([], c.caros(), "corrió pasos sobre un árbol sucio")
+        self.assertEqual((texto, head), (c.texto_doc(), c.head()))
+
+    def test_deriva_a_mitad_de_la_corrida_no_escribe_nada_AC_074_4(self):
+        casos = [("el índice", "echo extra > harness/Extra.kt && git add harness/Extra.kt"),
+                 ("el árbol", "echo extra >> README.md")]
+        for nombre, accion in casos:
+            with self.subTest(deriva=nombre):
+                c = self.rama(HARNESS_NUEVO)
+                texto, head = c.texto_doc(), c.head()
+                c.plan("gradlew", "testDebugUnitTest", "sh:" + accion)
+                r = c.correr("--afectados")
+                self.assertEqual(0, r.rc, r.salida[-3000:])
+                self.assertIn("SIN atestacion", r.salida)
+                self.assertEqual((texto, head), (c.texto_doc(), c.head()), "atestó con deriva")
+                w = palabras(r.salida)
+                self.assertTrue(w["build"].startswith("corrida sin atestar"), w)
+
+    def test_una_deriva_tampoco_borra_la_entrada_de_una_roja_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.plan("gradlew", "testDebugUnitTest", "ok", "fail")
+        c.plan("windows-cross/check.py", "--dll", "ok", "sh:echo extra > harness/Extra.kt && git add harness/Extra.kt")
+        self.assertEqual(0, c.correr().rc)
+        texto, head = c.texto_doc(), c.head()
+        self.assertIn("build", c.doc()["celdas"])
+        r = c.correr()
+        self.assertNotEqual(0, r.rc)
+        self.assertEqual((texto, head), (c.texto_doc(), c.head()), "escribió (o borró) con deriva")
+
+    def test_una_base_inexistente_corre_todas_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        r = c.correr("--afectados", "no-existe/esta-base")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual(["build", "cpp-tests-macos", "ios", "windows-cross"], self.celdas(c))
+
+    def test_la_base_se_pasa_como_argumento_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.sh("git update-ref refs/heads/otra-base HEAD")
+        head = c.head()
+        r = c.correr("--afectados", "otra-base")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual([], c.caros(), "sin cambios sobre su base no hay celda afectada")
+        self.assertEqual([], self.celdas(c))
+        self.assertEqual(head, c.head(), "enmendó sin nada que atestar")
+
+    def test_only_verde_no_atesta_ni_enmienda_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        texto, head = c.texto_doc(), c.head()
+        r = c.correr("--only", "build")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual((texto, head), (c.texto_doc(), c.head()))
+        self.sin_sucio(c)
+        self.assertTrue(palabras(r.salida)["build"].startswith("corrida sin atestar"), r.salida)
+
+    def test_only_rojo_borra_su_entrada_vigente_y_lo_dice_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.plan("gradlew", "testDebugUnitTest", "ok", "fail")
+        self.assertEqual(0, c.correr("--afectados").rc)
+        self.assertEqual(["build", "ios"], self.celdas(c))
+        head = c.head()
+        r = c.correr("--only", "build")
+        self.assertNotEqual(0, r.rc)
+        self.assertEqual(["ios"], self.celdas(c), "una roja conviviendo con su pass")
+        self.assertEqual(head, c.head(), "--only enmendó")
+        self.assertRegex(r.salida, r"borr")
+        self.assertEqual(" M .github/local-gate.json", c.sh("git status --porcelain").stdout.rstrip("\n"))
+
+    def test_only_rojo_con_arbol_sucio_no_toca_la_atestacion_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.plan("gradlew", "testDebugUnitTest", "ok", "fail")
+        self.assertEqual(0, c.correr("--afectados").rc)
+        texto = c.texto_doc()
+        with open(os.path.join(c.raiz, "README.md"), "a") as f:
+            f.write("sucio\n")
+        r = c.correr("--only", "build")
+        self.assertNotEqual(0, r.rc)
+        self.assertEqual(texto, c.texto_doc(), "borró con un árbol sucio")
+
+    def test_si_registrar_falla_es_rojo_y_no_escribe_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        c.sh("printf '{ no soy json' > .github/local-gate.json && git commit -qam roto")
+        texto, head = c.texto_doc(), c.head()
+        r = c.correr("--afectados")
+        self.assertNotEqual(0, r.rc)
+        self.assertEqual((texto, head), (c.texto_doc(), c.head()))
+
+    def test_no_amend_escribe_y_no_commitea_AC_074_4(self):
+        c = self.rama(HARNESS_NUEVO)
+        head = c.head()
+        r = c.correr("--afectados", "--no-amend")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual(head, c.head())
+        self.assertEqual(["build", "ios"], self.celdas(c))
+        self.assertEqual(" M .github/local-gate.json", c.sh("git status --porcelain").stdout.rstrip("\n"))
+
+    def test_con_bash_32_AC_074_4(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                c = self.rama(HARNESS_NUEVO)
+                r = c.correr("--afectados", bash=bash)
+                self.assertEqual(0, r.rc, r.salida[-3000:])
+                self.assertEqual(["build", "ios"], self.celdas(c))
+
+
+class TestCorridaCompleta(BaseAtestacion):
+    def test_completa_sin_una_herramienta_es_rc_1_y_deja_los_campos_viejos_AC_074_4(self):
+        c = self.clon()
+        c.sin_herramienta("x86_64-w64-mingw32-g++")
+        viejos = c.texto_doc()
+        r = c.correr()
+        self.assertEqual(1, r.rc, r.salida[-3000:])
+        self.assertEqual("no corrido: falta MinGW", palabras(r.salida)["windows-cross"])
+        self.assertEqual(["build", "cpp-tests-macos", "ios"], self.celdas(c), "lo verde se atesta aunque falte una")
+        self.assertEqual(viejos, sin_celdas(c.texto_doc()))
+        self.assertNotIn("GATE VERDE", r.salida)
+
+    def test_completa_con_pin_distinto_sale_0_atesta_lo_demas_y_no_toca_lo_viejo_AC_074_4(self):
+        c = self.clon()
+        viejos = c.texto_doc()
+        r = c.correr(env=c.env(**c.pins_con(mingw_w64_gcc="0.0.1")))
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual(["build", "cpp-tests-macos", "ios"], self.celdas(c))
+        self.assertTrue(palabras(r.salida)["windows-cross"].startswith("corrida sin atestar: pin propio distinto"), r.salida)
+        self.assertEqual(viejos, sin_celdas(c.texto_doc()))
+        self.assertRegex(r.salida, r"campos viejos: intactos")
+
+    def test_la_completa_corre_las_cuatro_sin_mirar_la_vigencia_AC_074_4(self):
+        c = self.clon()
+        self.assertEqual(0, c.correr().rc)
+        n = len(c.llamadas("run-cpp-tests.sh"))
+        self.assertEqual(0, c.correr().rc)
+        self.assertEqual(2 * n, len(c.llamadas("run-cpp-tests.sh")), "una completa no repite sólo lo no vigente")
+
+
+# ---------------------------------------------------------------------------
+# D40: lo que la entrada de cpp-tests-macos dice de la suite que corrió
+# ---------------------------------------------------------------------------
+class TestSuiteMacos(BaseAtestacion):
+    def entrada(self, c):
+        return c.doc()["celdas"]["cpp-tests-macos"]
+
+    def test_la_entrada_trae_los_tests_y_el_recurso_ausente_AC_074_4(self):
+        c = self.clon()
+        c.plan("run-cpp-tests.sh", "", "ctest:6:2:1")
+        self.assertEqual(0, c.correr("--afectados", "no-existe").rc)
+        e = self.entrada(c)
+        self.assertEqual((6, 2, 1, None), (e["tests"], e["salteados_por_recurso"], e["salteados_otros"], e["sf3"]))
+
+    def test_con_el_sf3_la_entrada_guarda_su_sha256_y_de_donde_salio_nunca_la_ruta_AC_074_4(self):
+        c = self.clon()
+        sf3 = os.path.join(c.dir, "GeneralUser_GS.sf3")
+        with open(sf3, "wb") as f:
+            f.write(b"RIFF falso")
+        import hashlib
+        r = c.correr("--afectados", "no-existe", env=c.env(WMA_GENERALUSER_SF3=sf3))
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual({"sha256": hashlib.sha256(b"RIFF falso").hexdigest(), "origen": "WMA_GENERALUSER_SF3"},
+                         self.entrada(c)["sf3"])
+        self.assertNotIn(c.dir, c.texto_doc(), "la atestación publica una ruta de esta máquina")
+        self.assertNotIn(os.path.expanduser("~"), c.texto_doc())
+
+    def test_el_log_tiene_que_ser_el_de_esta_corrida_AC_074_4(self):
+        c = self.clon()
+        c.plan("run-cpp-tests.sh", "", "ctest:5:0:0", "ctest:5:0:0:sinlog")
+        self.assertEqual(0, c.correr("--only", "cpp-tests-macos").rc)
+        self.assertTrue(os.path.exists(os.path.join(c.raiz, "audio/src/main/cpp/tests/build/Testing/Temporary/LastTest.log")))
+        r = c.correr("--only", "cpp-tests-macos")
+        self.assertNotEqual(0, r.rc, "tomó el LastTest.log de la corrida anterior")
+        self.assertIn("GATE ROJO", r.salida)
+
+    def test_si_el_log_y_el_resumen_no_cierran_la_celda_es_roja_AC_074_4(self):
+        c = self.clon()
+        c.plan("run-cpp-tests.sh", "", "ctest:5:2:1:cuenta")
+        r = c.correr("--only", "cpp-tests-macos")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("cpp-tests-macos:salteados", r.salida)
+
+    def test_si_no_se_puede_obtener_el_sf3_la_celda_es_roja_AC_074_4(self):
+        c = self.clon()
+        ruta = os.path.join(c.raiz, "scripts/gate-attestation.py")
+        texto = _leer(ruta)
+        roto = texto.replace("def cmd_sf3(a):\n", "def cmd_sf3(a):\n    raise ErrorInterno('sf3 de mentira')\n", 1)
+        self.assertNotEqual(texto, roto)
+        c.cambiar({"scripts/gate-attestation.py": roto})
+        r = c.correr("--only", "cpp-tests-macos")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("cpp-tests-macos:sf3", r.salida)
+
+
+# ---------------------------------------------------------------------------
+# AC-074.8: gate.sh --estado
+# ---------------------------------------------------------------------------
+class TestEstado(BaseAtestacion):
+    def test_estado_imprime_las_ocho_celdas_y_no_toca_nada_AC_074_8(self):
+        c = self.rama(HARNESS_NUEVO)
+        self.assertEqual(0, c.correr("--afectados").rc)
+        with open(os.path.join(c.raiz, "README.md"), "a") as f:
+            f.write("sucio\n")
+        texto, head = c.texto_doc(), c.head()
+        antes = len(c.llamadas())
+        r = c.correr("--estado")
+        self.assertEqual(0, r.rc, r.salida)
+        lineas = [l for l in r.salida.splitlines() if re.match(r"^[a-z-]+: ", l)]
+        self.assertEqual(list(OCHO), [l.split(":")[0] for l in lineas])
+        estados = {l.split(": ")[0]: l.split(": ")[1] for l in lineas}
+        self.assertEqual("atestada", estados["build"])
+        self.assertEqual("atestada", estados["ios"])
+        self.assertEqual("no-afectada", estados["cpp-tests-macos"])
+        self.assertEqual((texto, head), (c.texto_doc(), c.head()))
+        self.assertEqual(antes, len(c.llamadas()), "--estado llamó a una herramienta")
+        self.assertEqual([], c.llamadas("gradlew") + c.llamadas("xcodebuild") + c.llamadas("xcrun"))
+        self.assertEqual(" M README.md", c.sh("git status --porcelain").stdout.rstrip("\n"), "--estado escribió")
+
+    def test_estado_sin_atestacion_nombra_lo_pendiente_AC_074_8(self):
+        c = self.rama(CPP_NUEVO)
+        r = c.correr("--estado")
+        self.assertEqual(0, r.rc, r.salida)
+        estados = dict(l.split(": ", 2)[:2] for l in r.salida.splitlines() if re.match(r"^[a-z-]+: ", l))
+        for celda in ("ios", "cpp-tests-macos", "windows-cross"):
+            self.assertEqual("pendiente", estados[celda])
+        self.assertEqual("falta", estados["build"])
+        self.assertNotIn("atestada", estados.values())
+
+
+# ---------------------------------------------------------------------------
+# Las combinaciones sin sentido y la ayuda
+# ---------------------------------------------------------------------------
+class TestUso(BaseAtestacion):
+    def test_las_combinaciones_sin_sentido_son_rc_2_y_no_corren_nada_AC_074_4(self):
+        casos = [("--only", "ios", "--afectados"), ("--afectados", "--only", "ios"), ("--only", "ios", "--estado"),
+                 ("--estado", "--with-sanitizers"), ("--afectados", "--estado"), ("--estado", "--no-amend"),
+                 ("--afectados", "--with-sanitizers"), ("--only", "ios", "--no-amend"),
+                 ("--only", "ios", "--with-sanitizers"), ("--resolver-atestacion", "--no-amend"),
+                 ("--resolver-atestacion", "--afectados"), ("--resolver-atestacion", "--only", "ios"),
+                 ("--resolver-atestacion", "--estado"), ("--only"), ("--only", "no-existe"), ("--no-existe",)]
+        for args in casos:
+            with self.subTest(args=args):
+                c = self.clon()
+                head = c.head()
+                r = c.correr(*((args,) if isinstance(args, str) else args))
+                self.assertEqual(2, r.rc, r.salida)
+                self.assertEqual([], c.llamadas(), "corrió algo con argumentos sin sentido")
+                self.assertEqual(head, c.head())
+
+    def test_la_ayuda_nombra_los_modos_AC_074_4(self):
+        c = self.clon()
+        r = c.correr("-h")
+        self.assertEqual(0, r.rc)
+        for modo in ("--afectados", "--estado", "--resolver-atestacion", "--only", "--no-amend", "--with-sanitizers"):
+            self.assertIn(modo, r.salida)
+        self.assertNotIn("set -uo", r.salida)
+
+
+# ---------------------------------------------------------------------------
+# AC-074.5: gate.sh --resolver-atestacion, con merges de verdad
+# ---------------------------------------------------------------------------
+class TestResolver(BaseAtestacion):
+    def dos_ramas(self, extra_b=None):
+        """lado-a (harness) y lado-b (contrato de C++, y `extra_b`), cada una con su atestación, partiendo de la misma base."""
+        c = self.clon()
+        c.partir_de_master()
+        c.sh("git checkout -q -b base-comun")
+        for lado, archivos in (("lado-a", {"harness/A.kt": "fun a() = 1\n"}),
+                               ("lado-b", dict({"docs/tuner/accuracy_contract.md": "contrato de la rama b\n"}, **(extra_b or {})))):
+            c.sh("git checkout -q -b %s base-comun" % lado)
+            c.cambiar(archivos)
+            r = c.correr("--afectados")
+            self.assertEqual(0, r.rc, r.salida[-3000:])
+        c.sh("git checkout -q lado-a")
+        m = c.sh("git merge --no-edit lado-b")
+        self.assertIn(".github/local-gate.json", c.sh("git ls-files -u").stdout, "el caso supone un conflicto en la atestación:\n" + m.stdout + m.stderr)
+        return c
+
+    def test_conserva_lo_que_prueba_el_arbol_resultante_y_queda_solo_commitear_AC_074_5(self):
+        c = self.dos_ramas()
+        head = c.head()
+        r = c.correr("--resolver-atestacion")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual("", c.sh("git ls-files -u").stdout, "quedó el conflicto")
+        self.assertEqual(head, c.head(), "commiteó")
+        self.assertEqual(0, c.sh("git rev-parse -q --verify MERGE_HEAD").returncode, "terminó el merge")
+        self.assertIn(".github/local-gate.json", c.sh("git diff --cached --name-only").stdout)
+        self.assertEqual(["build", "cpp-tests-macos", "ios", "windows-cross"], self.celdas(c))
+        self.assertEqual(0, c.sh("git commit -q --no-edit").returncode)
+        for celda in CELDAS:
+            v = c.sh("python3 scripts/gate-attestation.py verificar %s" % celda)
+            self.assertEqual(0, v.returncode, v.stdout + v.stderr)
+
+    def test_descarta_lo_que_el_otro_lado_invalida_AC_074_5(self):
+        c = self.dos_ramas(extra_b={"harness/B.kt": "fun b() = 1\n"})
+        r = c.correr("--resolver-atestacion")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual(["cpp-tests-macos", "windows-cross"], self.celdas(c), "conservó un pass de otro árbol")
+
+    def test_con_otro_conflicto_se_niega_y_no_toca_nada_AC_074_5(self):
+        c = self.clon()
+        c.partir_de_master()
+        c.sh("git checkout -q -b base-comun")
+        for lado in ("lado-a", "lado-b"):
+            c.sh("git checkout -q -b %s base-comun" % lado)
+            c.cambiar({"harness/%s.kt" % lado: "x\n"})
+            with open(os.path.join(c.raiz, "README.md"), "a") as f:
+                f.write("%s\n" % lado)
+            c.sh("git commit -qam readme")
+            self.assertEqual(0, c.correr("--afectados").rc)
+        c.sh("git checkout -q lado-a")
+        c.sh("git merge --no-edit lado-b")
+        self.assertIn("README.md", c.sh("git ls-files -u").stdout)
+        antes = (c.sh("git ls-files -u").stdout, c.texto_doc(), c.sh("git status --porcelain").stdout)
+        r = c.correr("--resolver-atestacion")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("README.md", r.salida)
+        self.assertEqual(antes, (c.sh("git ls-files -u").stdout, c.texto_doc(), c.sh("git status --porcelain").stdout))
+
+    def test_sin_merge_en_curso_se_niega_y_no_toca_nada_AC_074_5(self):
+        c = self.rama(HARNESS_NUEVO)
+        self.assertEqual(0, c.correr("--afectados").rc)
+        texto, head = c.texto_doc(), c.head()
+        r = c.correr("--resolver-atestacion")
+        self.assertNotEqual(0, r.rc)
+        self.assertEqual((texto, head), (c.texto_doc(), c.head()))
+        self.sin_sucio(c)
+        self.assertEqual([], [f for f in os.listdir(os.path.join(c.raiz, ".github")) if "tmp" in f], "dejó un temporal")
+
+    def test_resolver_no_corre_ninguna_celda_AC_074_5(self):
+        c = self.dos_ramas()
+        antes = c.caros()
+        self.assertEqual(0, c.correr("--resolver-atestacion").rc)
+        self.assertEqual(antes, c.caros())
 
 
 # ---------------------------------------------------------------------------
