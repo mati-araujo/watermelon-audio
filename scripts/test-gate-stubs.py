@@ -1662,7 +1662,7 @@ def main(argv):
         unittest.main(verbosity=2, argv=[sys.argv[0]] + argv)
         return 0
     ids = _ids()
-    trabajadores = int(os.environ.get("GATE_STUBS_TRABAJADORES") or min(6, os.cpu_count() or 1))
+    trabajadores = int(os.environ.get("GATE_STUBS_TRABAJADORES") or min(10, os.cpu_count() or 1))
     grupos = _repartir(ids, max(1, trabajadores))
     t0 = time.time()
     tmp = tempfile.mkdtemp(prefix="wma-gate-stubs-run.")
