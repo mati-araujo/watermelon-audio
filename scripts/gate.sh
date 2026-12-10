@@ -308,7 +308,7 @@ nap_de_hijo() {
 # `cleanup` habria hecho; el SIGKILL se salta el trap, asi que lo hace esta funcion. `$2` es el pid de la subshell
 # que la corre (ver `mi_pid`).
 escalar_techo() {
-    local gate="$1" yo="$2" i=0 pids
+    local gate="$1" yo="$2" i=0 pids avisado=0
     while [ "$i" -lt "$ESCALA_ESPERA" ]; do
         kill -0 "$gate" 2>/dev/null || return 0
         padre_confirmado "$gate" "$yo"
@@ -316,14 +316,19 @@ escalar_techo() {
         sleep 1
         i=$(( i + 1 ))
     done
-    pids="$(descendants "$gate" | grep -vx "$yo")"
-    padre_confirmado "$gate" "$yo"
-    case $? in
-        0) ;;
-        1) return 0 ;;
-        *) printf '\n!! `ps` no contesta: no se puede confirmar que %s sigue siendo el gate, asi que no se lo mata ni se borra su simulador\n' "$gate" >&2
-           return 0 ;;
-    esac
+    # Con `ps` mudo se reintenta, igual que en `vigilar_techo`: rendirse dejaria al gate atascado y sin techo.
+    while :; do
+        pids="$(descendants "$gate" | grep -vx "$yo")"
+        padre_confirmado "$gate" "$yo"
+        case $? in
+            0) break ;;
+            1) return 0 ;;
+            *) [ "$avisado" -eq 1 ] || printf '\n!! `ps` no contesta: no se puede confirmar que %s sigue siendo el gate, asi que todavia no se lo mata; se reintenta cada segundo\n' "$gate" >&2
+               avisado=1
+               kill -0 "$gate" 2>/dev/null || return 0 ;;
+        esac
+        sleep 1
+    done
     printf '\n!! el gate no salio %ss despues del TERM — se lo mata y se borra su simulador por nombre\n' "$ESCALA_ESPERA" >&2
     # shellcheck disable=SC2086
     kill -9 $pids "$gate" 2>/dev/null
@@ -574,7 +579,11 @@ rs=[r["version"] for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iO
 print(sorted(rs, key=lambda v: [int(x) for x in v.split(".")])[-1] if rs else "")' 2>/dev/null)"
     versiones_json
     ) > "$1" 2>/dev/null &
-    esperar_pid $!
+    PASO_PID=$!
+    local rc
+    esperar_pid "$PASO_PID"; rc=$?
+    PASO_PID=""
+    return "$rc"
 }
 
 json_str() { printf '%s' "$1" | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }

@@ -152,7 +152,12 @@ su padre y lo comprueban justo antes de cada señal. Esa comprobación usa `ps`,
 gate ya no es mi padre»: `hijo_de` distingue sí, no y «`ps` no contestó»; la consulta se reintenta y, si sigue
 muda, los watchers no se retiran: siguen vigilando y lo dicen por stderr una sola vez. Sin `ps` sólo se retiran si
 `kill -0` ve que el gate ya no existe. Nunca se señala un pid sin haber confirmado que es el gate: si al vencer el
-techo `ps` sigue mudo, no hay TERM ni KILL y se dice.
+techo `ps` sigue mudo, no hay TERM ni KILL: se dice una vez y se reintenta cada segundo hasta confirmarlo, también
+antes del KILL de la escalada.
+
+**Un rojo sólo queda registrado si la corrida llega a atestar.** Si cortás con Ctrl-C después de ver un FALLO, o corrés
+un segundo `--only` con `local-gate.json` ya modificado por el primero, el `pass` anterior de esa celda sobre el
+mismo contenido sigue en el archivo. Para borrarlo, dejá terminar la corrida con el árbol limpio.
 
 ### Tests y mutantes
 
@@ -175,8 +180,8 @@ doble o más; un timeout con carga alta es infraestructura, no se sube el techo)
 |---|---|
 | `test-gate-attestation.py` (117 casos) | 58 s |
 | `mutate-gate-attestation.py` (93 mutantes) | 1 min |
-| `test-gate-stubs.py` (126 casos, un proceso por CPU) | 4,3 min con 10 procesos |
-| `mutate-gate.py` (113 mutantes, 3 en paralelo) | 32 min |
+| `test-gate-stubs.py` (137 casos, un proceso por CPU) | 4,3 min con 10 procesos |
+| `mutate-gate.py` (129 mutantes, 3 en paralelo) | 32 min |
 | `test-attestation.sh` entero | 5,5 min |
 
 ## Sanitizers locales (MINI-056)
