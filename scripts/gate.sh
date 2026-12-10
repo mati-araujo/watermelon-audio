@@ -299,13 +299,12 @@ iniciar_tic() {
     ( while kill -0 "$1" 2>/dev/null; do sleep 1; kill -USR1 "$1" 2>/dev/null; done ) >/dev/null 2>&1 &
 }
 
-# Una llamada que produce salida, en segundo plano y a un archivo (`$1`): con un `$(...)` en primer plano el trap
-# de una señal espera a que la llamada vuelva, y una llamada colgada no vuelve. Sin stderr: es lo que hacian
-# las llamadas que usan esto.
+# Una llamada a `simctl` que produce salida, a un archivo (`$1`) y SIN `$(...)`: la sustitucion corre en una subshell
+# y el trap de una señal espera a que vuelva, y una llamada colgada no vuelve; `simctl` en cambio corre en esta shell
+# y se espera con `esperar_pid`. Sin stderr: es lo que hacian las llamadas que usan esto.
 capturar() {
     local salida="$1"; shift
-    "$@" > "$salida" 2>/dev/null &
-    esperar_pid $!
+    "$@" > "$salida" 2>/dev/null
 }
 
 # Dormir en tajadas de 1 s, y NO en un `sleep` largo. La diferencia importa

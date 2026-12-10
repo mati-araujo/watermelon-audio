@@ -1799,7 +1799,7 @@ echo FIN
     def test_ningun_wait_pelado_fuera_de_esperar_pid_AC_074_12(self):
         codigo = ejecutable(_leer(os.path.join(FUENTE, "scripts/gate.sh")))
         sin = codigo.replace(funcion_de_gate("esperar_pid"), "")
-        self.assertEqual([], re.findall(r"(?m)(?:^|[;&|({]\s*|\bdo\s+|\bthen\s+)wait\b.*", sin),
+        self.assertEqual([], re.findall(r"(?m)(?:^[ \t]*|[;&|({][ \t]*|\bdo\s+|\bthen\s+)wait\b.*", sin),
                          "un `wait` suelto vuelve a depender de un único wait")
 
 
