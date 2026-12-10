@@ -296,7 +296,7 @@ MUTANTES = [
      [('        if [ -z "$ahora" ] || [ "$tocados" != "$ATTESTATION" ]; then', "        if false; then")],
      [REV + "test_si_el_commit_enmendado_no_es_el_arbol_probado_es_rojo_y_lo_dice_AC_074_4"]),
     ("observar el toolchain se deja interrumpir (punto 6)", "observe_versions en primer plano", GATE,
-     [('    ) > "$1" 2>/dev/null &\n    esperar_pid $!\n}', '    ) > "$1" 2>/dev/null\n}')],
+     [('    ) > "$1" 2>/dev/null &\n    PASO_PID=$!\n    local rc\n    esperar_pid "$PASO_PID"; rc=$?\n    PASO_PID=""\n    return "$rc"\n}', '    ) > "$1" 2>/dev/null\n}')],
      [REV + "test_term_durante_la_observacion_del_toolchain_sale_sin_esperar_a_simctl_AC_074_12"]),
     ("el create se deja interrumpir (punto 6)", "create dentro de un `$(...)` en primer plano", GATE,
      [('''    capturar "$WORK_DIR/create.out" simctl create "$SIM_NAME-$SIM_SEQ" "$SIM_DEVICE_TYPE" "$runtime" || :
@@ -319,11 +319,10 @@ MUTANTES = [
      [('        padre_confirmado "$gate" "$yo"\n        [ $? -eq 1 ] && return 0\n        sleep 1', "        sleep 1")],
      [WAT + "test_escalar_techo_no_mata_a_un_proceso_que_no_es_el_gate_AC_074_12"]),
     ("la escalada comprueba el padre justo antes del KILL (punto 11)", "KILL sin la comprobación final", GATE,
-     [('    pids="$(descendants "$gate" | grep -vx "$yo")"\n    padre_confirmado "$gate" "$yo"\n    case $? in\n        0) ;;\n        1) return 0 ;;\n        *) printf \'\\n!! `ps` no contesta: no se puede confirmar que %s sigue siendo el gate, asi que no se lo mata ni se borra su simulador\\n\' "$gate" >&2\n           return 0 ;;\n    esac\n',
-       '    pids="$(descendants "$gate" | grep -vx "$yo")"\n')],
+     [('        padre_confirmado "$gate" "$yo"; padre=$?\n', '        padre=0\n')],
      [WAT + "test_escalar_techo_comprueba_el_padre_justo_antes_del_KILL_AC_074_12"]),
     ("el watcher comprueba el padre justo antes del TERM (punto 11)", "TERM sin la comprobación final", GATE,
-     [('            0) break ;;\n            1) return 0 ;;', '            0|1) break ;;')],
+     [('            0) break ;;\n            1) return 0 ;;\n            *) if', '            0|1) break ;;\n            *) if')],
      [WAT + "test_el_watcher_comprueba_el_padre_justo_antes_del_TERM_AC_074_12"]),
     # --- D52: HEAD y la rama al arrancar
     ("HEAD de arranque contra el del re-chequeo (D52)", "un commit ajeno a mitad de la corrida no es deriva", GATE,
@@ -396,7 +395,7 @@ MUTANTES = [
      [WAT + "test_con_ps_mudo_el_watcher_sigue_y_lo_dice_una_sola_vez_AC_074_12",
       REV + "test_con_ps_mudo_al_vencer_el_techo_nadie_recibe_una_senal_y_se_dice_AC_074_12"]),
     ("sin confirmar el pid no hay TERM (punto 6)", "con ps mudo al vencer el techo se manda TERM", GATE,
-     [('            0) break ;;', '            0|2) break ;;')],
+     [('            0) break ;;\n            1) return 0 ;;\n            *) if', '            0|2) break ;;\n            1) return 0 ;;\n            *) if')],
      [WAT + "test_con_ps_mudo_al_vencer_el_techo_no_se_senala_a_nadie_y_se_dice_AC_074_12",
       WAT + "test_con_ps_mudo_un_rato_al_vencer_el_techo_se_reintenta_y_se_senala_al_volver_AC_074_12",
       REV + "test_con_ps_mudo_al_vencer_el_techo_nadie_recibe_una_senal_y_se_dice_AC_074_12"]),
@@ -431,20 +430,22 @@ MUTANTES = [
      [('    pid=$!\n    PASO_PID="$pid"\n    esperar_pid "$pid"; rc=$?', '    pid=$!\n    esperar_pid "$pid"; rc=$?')],
      [REV + "test_con_ps_roto_la_senal_mata_al_hijo_directo_y_dice_que_no_pudo_listar_AC_074_12"]),
     ("sin confirmar el pid no hay KILL (punto 6)", "con ps mudo la escalada mata igual", GATE,
-     [("todavia no se lo mata; se reintenta cada segundo\\n' \"$gate\" >&2\n               avisado=1\n               kill -0 \"$gate\" 2>/dev/null || return 0 ;;",
-       "todavia no se lo mata; se reintenta cada segundo\\n' \"$gate\" >&2\n               break ;;")],
+     [('        [ "$padre" -eq 0 ] && [ "$lista" -eq 0 ] && break\n', '        break\n')],
      [WAT + "test_con_ps_mudo_la_escalada_no_mata_y_se_dice_AC_074_12"]),
+    ("sin confirmar el pid no hay KILL (punto 6)", "con ps mudo la escalada no lo dice", GATE,
+     [('        [ "$avisado" -eq 1 ] || printf ', '        : ')],
+     [WAT + "test_con_ps_mudo_la_escalada_no_mata_y_se_dice_AC_074_12"]),
+    ("sin la lista de descendientes no hay KILL (review final)", "mata al gate y deja vivo su paso", GATE,
+     [('        [ "$padre" -eq 0 ] && [ "$lista" -eq 0 ] && break\n', '        [ "$padre" -eq 0 ] && break\n')],
+     [WAT + "test_si_ps_no_pudo_listar_la_escalada_vuelve_a_listar_antes_de_matar_AC_074_12"]),
     ("la escalada reintenta con ps mudo (review final)", "se rinde tras avisar, como antes", GATE,
-     [("todavia no se lo mata; se reintenta cada segundo\\n' \"$gate\" >&2\n               avisado=1\n               kill -0 \"$gate\" 2>/dev/null || return 0 ;;",
-       "todavia no se lo mata; se reintenta cada segundo\\n' \"$gate\" >&2\n               return 0 ;;")],
+     [('        avisado=1\n        kill -0 "$gate" 2>/dev/null || return 0\n', '        return 0\n')],
      [WAT + "test_con_ps_mudo_un_rato_la_escalada_reintenta_y_mata_al_volver_AC_074_12"]),
     ("la escalada sale si el gate murió (review final)", "reintenta sin mirar `kill -0`", GATE,
-     [("todavia no se lo mata; se reintenta cada segundo\\n' \"$gate\" >&2\n               avisado=1\n               kill -0 \"$gate\" 2>/dev/null || return 0 ;;",
-       "todavia no se lo mata; se reintenta cada segundo\\n' \"$gate\" >&2\n               avisado=1 ;;")],
+     [('        avisado=1\n        kill -0 "$gate" 2>/dev/null || return 0\n', '        avisado=1\n')],
      [WAT + "test_con_ps_mudo_la_escalada_sale_si_el_gate_ya_no_existe_AC_074_12"]),
     ("el aviso de la escalada va una vez (review final)", "se avisa en cada reintento", GATE,
-     [("todavia no se lo mata; se reintenta cada segundo\\n' \"$gate\" >&2\n               avisado=1\n",
-       "todavia no se lo mata; se reintenta cada segundo\\n' \"$gate\" >&2\n")],
+     [('        avisado=1\n        kill -0 "$gate" 2>/dev/null || return 0\n', '        kill -0 "$gate" 2>/dev/null || return 0\n')],
      [WAT + "test_con_ps_mudo_la_escalada_no_mata_y_se_dice_AC_074_12"]),
     ("la observación anota a su hijo (review final)", "el hijo de la observación no se anota", GATE,
      [('    PASO_PID=$!\n    local rc\n    esperar_pid "$PASO_PID"; rc=$?', '    local rc\n    esperar_pid $!; rc=$?')],
@@ -562,9 +563,28 @@ def nombres_validos(tests):
     return malos
 
 
+def anclas_rotas():
+    """Los mutantes cuya ancla no aparece exactamente una vez. Se mira antes de correr nada: un cambio en gate.sh que
+    corre un ancla se ve en un segundo y no después de media hora de tests."""
+    rotas = []
+    for guarda, nombre, archivo, cambios, _ in MUTANTES:
+        with open(os.path.join(REPO, archivo), encoding="utf-8") as f:
+            texto = f.read()
+        for ancla, reemplazo in cambios:
+            if texto.count(ancla) != 1:
+                rotas.append("%s: el ancla aparece %d veces" % (nombre, texto.count(ancla)))
+                break
+            texto = texto.replace(ancla, reemplazo)
+    return rotas
+
+
 def main(argv):
     if argv not in ([], ["--lista"]):
         print("uso: mutate-gate.py [--lista]", file=sys.stderr)
+        return 2
+    rotas = anclas_rotas()
+    if rotas:
+        print("ERROR del corredor: anclas rotas:\n  %s" % "\n  ".join(rotas), file=sys.stderr)
         return 2
     if argv:
         for m in MUTANTES:

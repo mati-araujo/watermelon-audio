@@ -180,8 +180,8 @@ doble o más; un timeout con carga alta es infraestructura, no se sube el techo)
 |---|---|
 | `test-gate-attestation.py` (117 casos) | 58 s |
 | `mutate-gate-attestation.py` (93 mutantes) | 1 min |
-| `test-gate-stubs.py` (137 casos, un proceso por CPU) | 4,3 min con 10 procesos |
-| `mutate-gate.py` (129 mutantes, 3 en paralelo) | 32 min |
+| `test-gate-stubs.py` (138 casos, un proceso por CPU) | 4,3 min con 10 procesos |
+| `mutate-gate.py` (131 mutantes, 3 en paralelo) | 32 min |
 | `test-attestation.sh` entero | 5,5 min |
 
 ## Sanitizers locales (MINI-056)

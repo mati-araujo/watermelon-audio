@@ -2078,7 +2078,7 @@ class TestWatchers(unittest.TestCase):
     # Espera a que el watcher diga algo en su stderr: se sincroniza por lo que pasó y no por cuánto tardó (REQ-002).
     ESPERAR_EN = ('ERR="$(dirname "$WORK_DIR")/err"; : > "$ERR"\n'
                   'esperar_en() { local n=0; until grep -q "$1" "$ERR"; do n=$((n+1)); '
-                  '[ "$n" -gt 200 ] && { echo "no apareció: $1" >&2; return 1; }; sleep 0.2; done; }\n')
+                  '[ "$n" -gt 200 ] && { echo "esperar_en: se agotó la espera" >&2; return 1; }; sleep 0.2; done; }\n')
 
     def watcher(self, bash, modo, cuerpo, timeout=60):
         return self.correr_bash(bash, 'PS_MODO=%s\n%s%sgate=$$\n' % (modo, self.PS_FALSO, self.ESPERAR_EN) + cuerpo, timeout)
@@ -2193,6 +2193,18 @@ class TestWatchers(unittest.TestCase):
                                                         '( mi_pid "$WORK_DIR/w.pid"; escalar_techo "$gate" "$MI_PID" ) 2> "$ERR"\ncat "$ERR" >&2\n')
                 self.assertIn("con-ps -9", log, p.stdout + p.stderr)
                 self.assertNotIn("sin-ps -9", log, "mató sin haber confirmado el pid")
+                self.assertEqual(1, p.stderr.count("no se puede confirmar"), p.stderr)
+
+    def test_si_ps_no_pudo_listar_la_escalada_vuelve_a_listar_antes_de_matar_AC_074_12(self):
+        # AC-074.12. Bug: `ps` falla al listar y enseguida confirma al padre: moría sólo el gate y el paso que lo atascó
+        # quedaba vivo, sin nadie que lo vigile.
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                p, log = self.correr_bash(bash, 'kill() { echo "kill $*" >> "$LOG"; }\nhijo_de() { true; }\n'
+                                                'descendants() { [ -f "$WORK_DIR/../listo" ] && { echo 5151; return 0; }; : > "$WORK_DIR/../listo"; return 1; }\n'
+                                                '( escalar_techo 4242 77 )\n')
+                self.assertIn("kill -9 5151 4242", log, p.stdout + p.stderr)
+                self.assertEqual(1, log.count("kill -9"), log)
 
     def test_con_ps_mudo_la_escalada_sale_si_el_gate_ya_no_existe_AC_074_12(self):
         # AC-074.12. Bug: reintentar sin mirar `kill -0`: con `ps` roto y el gate muerto la escalada no terminaba nunca.
@@ -2203,6 +2215,7 @@ class TestWatchers(unittest.TestCase):
                                                          'esperar_en "no se puede confirmar"; kill -9 "$g"; wait "$g" 2>/dev/null\n'
                                                          'wait "$w"\necho "rc=$?"\ncat "$ERR" >&2\n')
                 self.assertEqual("rc=0", p.stdout.strip(), p.stdout + p.stderr)
+                self.assertEqual(1, p.stderr.count("no se puede confirmar"), p.stderr)
                 self.assertNotIn("se lo mata y se borra", p.stderr)
 
 
@@ -2651,8 +2664,9 @@ class TestCierreDeRevision(BaseAtestacion):
                 if vivo(pid):
                     os.kill(pid, signal.SIGKILL)
         salida = c.salida_de(p)
-        self.assertRegex(salida, r"sólo se mata al hijo directo \(pid \d+\)")
-        self.assertNotIn("pid ninguno", salida)
+        m = re.search(r"sólo se mata al hijo directo \(pid (\d+)\)", salida)
+        self.assertTrue(m, salida[-1500:])
+        self.assertFalse(ejecutando(int(m.group(1))), "el hijo directo sobrevivió a la señal")
 
     # ---- punto 9: lo que se dice de la atestación es lo que pasó
     def test_con_deriva_y_rojo_no_dice_que_se_atesto_igual_AC_074_4(self):

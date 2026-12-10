@@ -308,7 +308,7 @@ nap_de_hijo() {
 # `cleanup` habria hecho; el SIGKILL se salta el trap, asi que lo hace esta funcion. `$2` es el pid de la subshell
 # que la corre (ver `mi_pid`).
 escalar_techo() {
-    local gate="$1" yo="$2" i=0 pids avisado=0
+    local gate="$1" yo="$2" i=0 pids lista padre avisado=0
     while [ "$i" -lt "$ESCALA_ESPERA" ]; do
         kill -0 "$gate" 2>/dev/null || return 0
         padre_confirmado "$gate" "$yo"
@@ -316,19 +316,19 @@ escalar_techo() {
         sleep 1
         i=$(( i + 1 ))
     done
-    # Con `ps` mudo se reintenta, igual que en `vigilar_techo`: rendirse dejaria al gate atascado y sin techo.
+    # Con `ps` mudo se reintenta, igual que en `vigilar_techo`: rendirse dejaria al gate atascado y sin techo. Tambien si
+    # no pudo listar: matar al gate sin su lista dejaria vivo, y sin nadie que lo vigile, al paso que lo atasco.
     while :; do
-        pids="$(descendants "$gate" | grep -vx "$yo")"
-        padre_confirmado "$gate" "$yo"
-        case $? in
-            0) break ;;
-            1) return 0 ;;
-            *) [ "$avisado" -eq 1 ] || printf '\n!! `ps` no contesta: no se puede confirmar que %s sigue siendo el gate, asi que todavia no se lo mata; se reintenta cada segundo\n' "$gate" >&2
-               avisado=1
-               kill -0 "$gate" 2>/dev/null || return 0 ;;
-        esac
+        pids="$(descendants "$gate")"; lista=$?
+        padre_confirmado "$gate" "$yo"; padre=$?
+        [ "$padre" -eq 1 ] && return 0
+        [ "$padre" -eq 0 ] && [ "$lista" -eq 0 ] && break
+        [ "$avisado" -eq 1 ] || printf '\n!! `ps` no contesta: no se puede confirmar que %s sigue siendo el gate, asi que todavia no se lo mata; se reintenta cada segundo\n' "$gate" >&2
+        avisado=1
+        kill -0 "$gate" 2>/dev/null || return 0
         sleep 1
     done
+    pids="$(printf '%s\n' "$pids" | grep -vx "$yo")"
     printf '\n!! el gate no salio %ss despues del TERM — se lo mata y se borra su simulador por nombre\n' "$ESCALA_ESPERA" >&2
     # shellcheck disable=SC2086
     kill -9 $pids "$gate" 2>/dev/null
