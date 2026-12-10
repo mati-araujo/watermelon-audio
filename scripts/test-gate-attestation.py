@@ -461,12 +461,13 @@ class TestVerificar(unittest.TestCase):
         r = Repo(self)
         with open(os.path.join(r.d, ".github/toolchain-pins.json"), encoding="utf-8") as f:
             pins = json.load(f)
+        anterior = pins["mingw_w64_gcc"]
         pins["mingw_w64_gcc"] = "99.0.0"
         r.escribir(".github/toolchain-pins.json", json.dumps(pins))
         r.commit()
         r.pins["mingw_w64_gcc"] = "99.0.0"
         vieja = r.entrada("windows-cross")
-        vieja["versiones"]["mingw_w64_gcc"] = "16.2.0"
+        vieja["versiones"]["mingw_w64_gcc"] = anterior
         vieja["sello"] = sellar("windows-cross", vieja)
         r.doc({"schema": 1, "celdas": {"build": r.entrada("build"), "windows-cross": vieja}})
         self.assertEqual(self.verificar(r, "build")[0], 0)
