@@ -76,6 +76,12 @@ if [[ "${CLEAN:-0}" == "1" ]]; then
     rm -rf "$BUILD_DIR"
 fi
 
+# El LastTest.log de ESTA corrida de la suite, en una copia propia dentro del build dir: el `ctest -N`
+# de mas abajo (y cualquier `ctest --show-only`) lo pisa con uno vacio, y quien lee el log (gate.sh) lo
+# necesita entero. La copia anterior se borra al arrancar para que nunca sea la de otra corrida.
+SUITE_LOG="$BUILD_DIR/LastTest.suite.log"
+rm -f "$SUITE_LOG"
+
 # The "${arr[@]+"${arr[@]}"}" dance is required, not decorative: macOS ships
 # bash 3.2, where `set -u` treats an empty array as unbound and aborts the
 # script. GEN_ARGS is empty whenever ninja is absent, and SAN_ARGS is empty on
@@ -144,6 +150,11 @@ cmake --build "$BUILD_DIR" -j"$JOBS"
 rc=0
 WMA_TEST_WAIT_TRACE="$TRACE_DIR" \
     ctest --test-dir "$BUILD_DIR" --output-on-failure -j "${CTEST_JOBS:-$JOBS}" "$@" || rc=$?
+
+if [[ -f "$BUILD_DIR/Testing/Temporary/LastTest.log" ]]; then
+    cp "$BUILD_DIR/Testing/Temporary/LastTest.log" "$SUITE_LOG" \
+        || echo "run-cpp-tests: no se pudo copiar el LastTest.log a $SUITE_LOG" >&2
+fi
 
 if [[ $rc -eq 0 && $filtered -eq 0 ]]; then
     stamp="$(tree_stamp)"
