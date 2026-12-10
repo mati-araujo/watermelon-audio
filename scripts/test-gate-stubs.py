@@ -2093,6 +2093,79 @@ class TestCierreDeRevision(BaseAtestacion):
         self.assertEqual("commit ajeno", c.sh("git log -1 --format=%s").stdout.strip(), "el gate enmendó el commit ajeno")
         self.assertEqual("", c.sh("git show --name-only --format= HEAD").stdout.strip(), "el commit ajeno se llevó la atestación")
 
+    # ---- D52: HEAD y la rama se leen al arrancar; si cambian a mitad de la corrida no se escribe, ni se borra, ni se enmienda
+    def _no_toca_lo_ajeno(self, c, r, head_ajeno, texto, motivo, nombres):
+        self.assertIn(motivo, r.salida)
+        self.assertIn("SIN atestacion" if r.rc == 0 else "GATE ROJO", r.salida)
+        self.assertNotIn("commiteada en", r.salida)
+        self.assertEqual(texto, c.texto_doc(), "escribió o borró con HEAD cambiado")
+        self.assertEqual(head_ajeno, c.head(), "enmendó el commit ajeno (su sha cambió)")
+        self.assertEqual(nombres, c.sh("git show --name-only --format= HEAD").stdout.split(), "el commit ajeno se llevó la atestación")
+        self.sin_sucio(c)
+
+    def test_un_commit_ajeno_a_mitad_de_la_corrida_no_se_enmienda_ni_se_atesta_ni_se_borra_AC_074_4(self):
+        # AC-074.4 (D52). Bug: HEAD se leía recién en el re-chequeo, así que un commit de otra sesión hecho durante la
+        # corrida (de prosa: no mueve ningún digest; o vacío) era «el commit probado» y el amend lo reescribía.
+        guardar = ' && git rev-parse HEAD > "$STUB_STATE/ajeno.sha"'  # el sha del commit ajeno, para ver que nadie lo reescribe
+        casos = [("de prosa", "echo ajeno >> README.md && git commit -qam 'docs: ajeno'" + guardar, ["README.md"]),
+                 ("vacío", "git commit -q --allow-empty -m 'ajeno vacio'" + guardar, [])]
+        for modo in ("completa", "--afectados", "--only"):
+            for nombre, accion, nombres in casos:
+                with self.subTest(modo=modo, commit=nombre):
+                    c = self.rama(HARNESS_NUEVO)
+                    texto = c.texto_doc()
+                    if modo == "--only":  # rojo: es el único camino de --only que escribe (borra su entrada)
+                        c.plan("gradlew", "compileKotlinDesktop", "sh:" + accion)
+                        c.plan("gradlew", "assembleDebug", "fail")
+                    else:
+                        c.plan("gradlew", "testDebugUnitTest", "sh:" + accion)
+                    args = () if modo == "completa" else (modo, "build") if modo == "--only" else (modo,)
+                    r = c.correr(*args)
+                    self.assertEqual(["ajeno vacio" if not nombres else "docs: ajeno"], c.sh("git log -1 --format=%s").stdout.splitlines())
+                    self._no_toca_lo_ajeno(c, r, _leer(os.path.join(c.estado, "ajeno.sha")).strip(), texto,
+                                           "HEAD cambio MIENTRAS corrian los gates", nombres)
+
+    def test_un_cambio_de_rama_sobre_el_mismo_commit_a_mitad_de_la_corrida_es_deriva_AC_074_4(self):
+        # AC-074.4 (D52). Bug: comparar sólo el sha: `git checkout -b otra` deja el mismo commit y la corrida
+        # enmendaba (y movía) una rama que no es la que arrancó.
+        for modo in ("completa", "--afectados", "--only"):
+            with self.subTest(modo=modo):
+                c = self.rama(HARNESS_NUEVO)
+                texto, head = c.texto_doc(), c.head()
+                if modo == "--only":
+                    c.plan("gradlew", "compileKotlinDesktop", "sh:git checkout -q -b otra")
+                    c.plan("gradlew", "assembleDebug", "fail")
+                else:
+                    c.plan("gradlew", "testDebugUnitTest", "sh:git checkout -q -b otra")
+                r = c.correr(*(() if modo == "completa" else (modo, "build") if modo == "--only" else (modo,)))
+                self.assertEqual("otra", c.sh("git symbolic-ref --short HEAD").stdout.strip())
+                self._no_toca_lo_ajeno(c, r, head, texto, "la rama de HEAD cambio MIENTRAS corrian los gates",
+                                       c.sh("git show --name-only --format= %s" % head).stdout.split())
+
+    def test_con_HEAD_suelto_la_corrida_atesta_y_enmienda_y_pasar_de_rama_a_suelto_es_deriva_AC_074_4(self):
+        # AC-074.4 (D52). Bug: leer la rama con `git symbolic-ref` sin distinguir «suelto» de «no se pudo leer», o
+        # comparar «sin rama» contra «sin rama» como un error: un HEAD suelto es un estado válido.
+        c = self.rama(HARNESS_NUEVO)
+        c.sh("git checkout -q --detach")
+        head0 = c.head()
+        r = c.correr("--afectados")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertIn("commiteada en", r.salida)
+        self.assertNotEqual(head0, c.head(), "con HEAD suelto no enmendó")
+        self.assertEqual(["build", "ios"], self.celdas(c))
+        for desde, accion, a_donde in (("rama", "git checkout -q --detach", "(suelto)"), ("suelto", "git checkout -q -b nueva", "nueva")):
+            with self.subTest(desde=desde):
+                c = self.rama(HARNESS_NUEVO)
+                rama0 = c.sh("git symbolic-ref --short HEAD").stdout.strip()
+                if desde == "suelto":
+                    c.sh("git checkout -q --detach")
+                motivo = "la rama de HEAD cambio MIENTRAS corrian los gates (era %s, ahora %s)" % (
+                    rama0 if desde == "rama" else "(suelto)", a_donde)
+                texto, head = c.texto_doc(), c.head()
+                c.plan("gradlew", "testDebugUnitTest", "sh:" + accion)
+                r = c.correr("--afectados")
+                self._no_toca_lo_ajeno(c, r, head, texto, motivo, c.sh("git show --name-only --format= %s" % head).stdout.split())
+
     def test_con_no_amend_el_cierre_no_promete_que_el_CI_saltea_AC_074_4(self):
         c = self.clon()
         r = c.correr("--no-amend")

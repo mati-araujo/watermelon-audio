@@ -472,6 +472,20 @@ DIGEST_T0=""
 START_DIGESTS="$(python3 scripts/gate-attestation.py digest 2>/dev/null)" || START_DIGESTS=""
 [ "$MODE" != only ] && DIGEST_T0="$(python3 scripts/gate-digest.py 2>/dev/null)"
 
+# D52 — HEAD y la rama a la que apunta, tambien al arrancar: otra sesion en este worktree puede commitear, o cambiar de
+# rama sobre el mismo commit, mientras corren los gates, y lo que el amend reescribiria seria trabajo de otro.
+# `(suelto)` es un HEAD sin rama (un estado valido: `git symbolic-ref` sale 1); vacio, que git no pudo contestar.
+rama_de_head() {
+    local ref rc
+    ref="$(git symbolic-ref -q HEAD 2>/dev/null)"; rc=$?
+    case "$rc" in
+        0) printf '%s' "$ref" ;;
+        1) printf '(suelto)' ;;
+    esac
+}
+HEAD_T0="$(git rev-parse HEAD 2>/dev/null)"
+REF_T0="$(rama_de_head)"
+
 # Versiones de herramienta observadas, ya como el JSON que va a `$1`. Una herramienta ausente da una version vacia:
 # la celda que la usa no corre (D43). Lo que se compara con los pins de CADA celda lo decide `gate-attestation.py plan`.
 # Corre en segundo plano y con `wait`: cualquiera de estas herramientas puede colgarse (CoreSimulator, Gradle) y un
@@ -1088,8 +1102,35 @@ enmendar() {
     printf '  commiteada en %s\n' "$(git rev-parse --short HEAD)"
 }
 
+# Lo que se dice de una deriva: con `--only` la entrada no se toca; en las demas, no se escribe nada. Lee DRIFT, y los
+# DIGEST, DIRT y HIDDEN de `atestar` (que la llama).
+informar_deriva() {
+    ATT_MOTIVO="$DRIFT"
+    if [ "$MODE" = only ]; then
+        printf '  la entrada de %s no se toca: %s.\n' "$ONLY" "$DRIFT"
+    else
+        printf '  no se escribe nada: %s.\n' "$DRIFT"
+        if [ -n "$DIGEST_T0" ] && [ -n "$DIGEST" ] && [ "$DIGEST" != "$DIGEST_T0" ]; then
+            printf '    al arrancar : %s\n    ahora       : %s\n' "$DIGEST_T0" "$DIGEST"
+        fi
+        [ -n "$DIRT" ] && { git status --short; [ -n "$HIDDEN" ] && printf '%s\n' "$HIDDEN"; }
+    fi
+}
+
+# D52 — ¿HEAD o su rama cambiaron entre el arranque y el re-chequeo? Imprime el motivo, o nada. Un HEAD que no se
+# pudo leer en uno de los dos momentos es vacio contra un sha: cambio. Ni el commit ni el HEAD suelto son un problema,
+# lo es que cambien.
+deriva_de_head() {
+    if [ "$HEAD_T" != "$HEAD_T0" ]; then
+        printf 'HEAD cambio MIENTRAS corrian los gates (era %s, ahora %s): otro commit entro en el medio' "${HEAD_T0:0:12}" "${HEAD_T:0:12}"
+    elif [ "$REF_T" != "$REF_T0" ]; then
+        printf 'la rama de HEAD cambio MIENTRAS corrian los gates (era %s, ahora %s)' "${REF_T0#refs/heads/}" "${REF_T#refs/heads/}"
+    fi
+}
+
 AMENDADO=0       # 1: la atestacion esta commiteada en HEAD (el CI la ve)
-HEAD_T=""        # HEAD en el re-chequeo: el commit cuyo arbol probaron los gates y que el amend enmienda
+HEAD_T=""        # HEAD en el re-chequeo; si es el de arranque, el amend enmienda ese commit y no uno ajeno
+REF_T=""         # la rama de HEAD en el re-chequeo
 ATT_OK=0         # 1: el documento en disco es el que sale de esta corrida
 ATT_MOTIVO=""    # por que no se atesto
 DRIFT=""
@@ -1129,6 +1170,7 @@ atestar() {
     local DIGEST DIRT HIDDEN
     DIGEST="$(python3 scripts/gate-digest.py)"
     HEAD_T="$(git rev-parse HEAD 2>/dev/null)"
+    REF_T="$(rama_de_head)"
     DIRT="$(git status --porcelain --untracked-files=normal)"
     HIDDEN="$(hidden_changes)"
     [ -n "$HIDDEN" ] && DIRT="$DIRT${DIRT:+$'\n'}$HIDDEN"
@@ -1153,19 +1195,7 @@ atestar() {
         DRIFT="el arbol de trabajo se ensucio MIENTRAS corrian los gates"
     fi
 
-    if [ -n "$DRIFT" ]; then
-        ATT_MOTIVO="$DRIFT"
-        if [ "$MODE" = only ]; then
-            printf '  la entrada de %s no se toca: %s.\n' "$ONLY" "$DRIFT"
-        else
-            printf '  no se escribe nada: %s.\n' "$DRIFT"
-            if [ -n "$DIGEST_T0" ] && [ -n "$DIGEST" ] && [ "$DIGEST" != "$DIGEST_T0" ]; then
-                printf '    al arrancar : %s\n    ahora       : %s\n' "$DIGEST_T0" "$DIGEST"
-            fi
-            [ -n "$DIRT" ] && { git status --short; [ -n "$HIDDEN" ] && printf '%s\n' "$HIDDEN"; }
-        fi
-        return 0
-    fi
+    if [ -n "$DRIFT" ]; then informar_deriva; return 0; fi
 
     armar_corrida > "$WORK_DIR/corrida.json"
     local reg_rc
@@ -1183,6 +1213,10 @@ atestar() {
         FALLOS="${FALLOS:+$FALLOS, }atestacion:registrar"
         return 0
     fi
+
+    # Despues de `registrar`, que dice primero la deriva de un digest; antes de escribir, que es lo que importa.
+    DRIFT="$(deriva_de_head)"
+    if [ -n "$DRIFT" ]; then informar_deriva; return 0; fi
 
     if [ -f "$ATTESTATION" ] && cmp -s "$WORK_DIR/nuevo.json" "$ATTESTATION"; then
         ATT_OK=1
