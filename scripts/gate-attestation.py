@@ -292,6 +292,16 @@ class Contexto:
         self.filtro, self.motivo_filtro = cargar_modulo(self.top, self.entradas, FILTRO, "affected_gates")
         self.digests = calcular_digests(self.entradas, self.filtro)
         self._pins = None
+        self._legado = None
+
+    def legado(self):
+        """El digest viejo (gate-digest.py) del índice de ahora, calculado una vez."""
+        if self._legado is None:
+            mod, motivo = cargar_modulo(self.top, self.entradas, LEGADO, "gate_digest")
+            if mod is None:
+                raise ErrorInterno("no se puede armar el digest viejo: %s" % motivo)
+            self._legado = mod.digest(mod.tracked_entries())
+        return self._legado
 
     @property
     def pins(self):
@@ -539,12 +549,16 @@ def cmd_registrar(a):
         if c not in CELDAS_LOCALES:
             notas.append("descartada: %s (no es una celda local)" % c)
     verdes_al_dia = {}
+    quitadas = []
     for c, r in res.items():
         if r["resultado"] == "rojo":
             if entradas.pop(c, None) is not None:
                 notas.append("borrada: %s (dio rojo sobre su digest)" % c)
             else:
                 notas.append("roja: %s (no había entrada vigente)" % c)
+            if _quitar_gate_viejo(ctx, doc, c):
+                quitadas.append(c)
+                notas.append("campos viejos: gates[%s] quitado (dio rojo sobre el contenido que su digest prueba)" % c)
         elif r["resultado"] == "no-corrida":
             notas.append("no corrida: %s (no se toca)" % c)
         else:
@@ -567,7 +581,8 @@ def cmd_registrar(a):
         doc.update(viejos)
         notas.append("campos viejos: escritos (corrida completa, guardrails y las cuatro celdas verdes)")
     else:
-        notas.append("campos viejos: intactos (la corrida no fue completa con guardrails y las cuatro celdas verdes)")
+        notas.append("campos viejos: %s (la corrida no fue completa con guardrails y las cuatro celdas verdes)" % (
+            "el resto, intactos" if quitadas else "intactos"))
     nuevas = {c: entradas[c] for c in CELDAS_LOCALES if c in entradas}
     if nuevas or "celdas" in doc or not existia:
         doc["celdas"] = nuevas
@@ -580,11 +595,20 @@ def a_cadena(valor, defecto):
     return valor if isinstance(valor, str) and valor else defecto
 
 
+def _quitar_gate_viejo(ctx, doc, celda):
+    """D53: si el digest viejo prueba este mismo contenido, `gates[celda]` no puede seguir diciendo pass tras un rojo.
+    Con un digest viejo de otro contenido no prueba nada de este árbol y no se toca."""
+    gates = doc.get("gates")
+    if not isinstance(doc.get("digest"), str) or not isinstance(gates, dict) or celda not in gates:
+        return False
+    if doc["digest"] != ctx.legado():
+        return False
+    del gates[celda]
+    return True
+
+
 def _campos_viejos(ctx, corrida, arranque, res, ahora, head):
-    mod, motivo = cargar_modulo(ctx.top, ctx.entradas, LEGADO, "gate_digest")
-    if mod is None:
-        raise ErrorInterno("no se puede armar el digest viejo: %s" % motivo)
-    actual = mod.digest(mod.tracked_entries())
+    actual = ctx.legado()
     if arranque.get("legado") != actual:
         raise Rechazo("deriva: el digest viejo al arrancar (%s) no es el actual (%s): no se escribe nada" % (
             str(arranque.get("legado"))[:12], actual[:12]))

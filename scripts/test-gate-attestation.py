@@ -993,6 +993,59 @@ class TestRegistrar(unittest.TestCase):
         self.assertEqual((rc, doc["schema"], list(doc["celdas"])), (0, 1, ["build"]))
         self.assertNotIn("digest", doc)
 
+    def _valida_para_el_ci(self, r, gate):
+        salida = os.path.join(r.raiz, "out-%s-%d" % (gate, len(os.listdir(r.raiz))))
+        subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=r.d, capture_output=True, text=True,
+                       env=_env({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": salida}))
+        with open(salida) as f:
+            return f.read().strip() == "valid=true"
+
+    def test_una_roja_sobre_el_contenido_del_digest_viejo_quita_su_gate_AC_074_4(self):
+        # AC-074.4 (D53). Bug: la celda roja borra su entrada nueva y deja `gates[celda]` en pass: el verificador del CI
+        # sigue diciendo VALIDA sobre un rojo conocido y el PR saltea el job.
+        for roja in LOCALES:
+            with self.subTest(roja=roja):
+                r = Repo(self)
+                _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+                r.doc(doc)
+                for gate in ("ios", "build", "cpp-tests-macos"):
+                    self.assertTrue(self._valida_para_el_ci(r, gate), "el fixture parte de un documento que el CI acepta: " + gate)
+                rc, nuevo, err = r.registrar(r.corrida({roja: "rojo"}))
+                self.assertEqual(rc, 0, err)
+                esperado = json.loads(json.dumps(doc))
+                del esperado["gates"][roja]
+                del esperado["celdas"][roja]
+                self.assertEqual(nuevo, esperado, "cambió algo más que la celda roja")
+                self.assertIn("campos viejos: gates[%s] quitado" % roja, err)
+                self.assertIn("el resto, intactos", err)
+                r.doc(nuevo)
+                for gate in ("ios", "build", "cpp-tests-macos"):
+                    self.assertEqual(self._valida_para_el_ci(r, gate), gate != roja, "%s con %s roja" % (gate, roja))
+
+    def test_una_roja_con_el_digest_viejo_de_otro_contenido_no_toca_los_campos_viejos_AC_074_4(self):
+        # AC-074.4 (D53). Bug: quitar `gates[celda]` de una prueba que no es de este contenido: el digest viejo ya
+        # no prueba este árbol, y lo que dice de la celda tampoco.
+        r = Repo(self)
+        _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+        doc["digest"] = "f" * 64
+        r.doc(doc)
+        rc, nuevo, err = r.registrar(r.corrida({"ios": "rojo"}))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({k: nuevo[k] for k in nuevo if k != "celdas"}, {k: doc[k] for k in doc if k != "celdas"})
+        self.assertNotIn("quitado", err)
+        self.assertNotIn("ios", nuevo["celdas"])
+
+    def test_una_roja_sin_gate_viejo_que_quitar_deja_el_documento_como_estaba_AC_074_4(self):
+        # AC-074.4 (D53). Bug: reescribir `gates` aunque no tenga la celda (el documento cambiaría sin motivo).
+        r = Repo(self)
+        _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
+        del doc["gates"]["ios"]
+        r.doc(doc)
+        rc, nuevo, err = r.registrar(r.corrida({"ios": "rojo"}))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({k: nuevo[k] for k in nuevo if k != "celdas"}, {k: doc[k] for k in doc if k != "celdas"})
+        self.assertNotIn("quitado", err)
+
     def test_una_clave_ajena_hostil_se_avisa_en_una_linea_y_sin_escapes_AC_074_4(self):
         # AC-074.4 (D55). Bug: la clave de una «celda» de otra rama se imprime tal cual.
         r = Repo(self)
