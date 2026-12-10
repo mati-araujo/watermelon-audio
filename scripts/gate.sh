@@ -1254,17 +1254,28 @@ fi
 
 ATESTADAS="$(for c in $CELDAS_LOCALES; do [ "$(palabra_de "$c")" = atestada ] && printf '%s ' "$c"; done)"
 
+# D53: una celda roja sobre el contenido que prueba el digest viejo quita su `gates[celda]` (registrar lo dice en su
+# salida). Sólo se lo nombra donde el documento quedo escrito (ver `que_paso_con_la_atestacion`).
+GATES_QUITADOS=""
+if [ -f "$WORK_DIR/registrar.err" ]; then
+    GATES_QUITADOS="$(sed -n 's/^campos viejos: gates\[\([a-z-]*\)\] quitado.*/\1/p' "$WORK_DIR/registrar.err" | tr '\n' ',' | sed -e 's/,$//' -e 's/,/, /g')"
+fi
+quito_gates() {
+    [ -n "$GATES_QUITADOS" ] || return 0
+    printf ' Quito gates[%s] de los campos viejos: el CI ya no da esa celda por probada; el resto de los campos viejos queda intacto.' "$GATES_QUITADOS"
+}
+
 # Lo que paso con la atestacion en una corrida roja, dicho como fue: «se atesto igual» sólo si se atesto.
 que_paso_con_la_atestacion() {
     if [ "$MODE" = only ]; then
-        if [ "$ATT_OK" -eq 1 ]; then printf -- '--only no atesta: borro la entrada vigente de %s, si la habia.' "$ONLY"
+        if [ "$ATT_OK" -eq 1 ]; then printf -- '--only no atesta: borro la entrada vigente de %s, si la habia.%s' "$ONLY" "$(quito_gates)"
         else printf -- '--only no atesta%s.' "${ATT_MOTIVO:+; la entrada de $ONLY no se toco: $ATT_MOTIVO}"; fi
     elif [ "$ATT_OK" -ne 1 ]; then
         printf 'No se atesto nada: %s.' "${ATT_MOTIVO:-no se escribio la atestacion}"
     elif [ -n "$ATESTADAS" ]; then
-        printf 'Se atesto: %s; lo rojo y lo no corrido, no.' "${ATESTADAS% }"
+        printf 'Se atesto: %s; lo rojo y lo no corrido, no.%s' "${ATESTADAS% }" "$(quito_gates)"
     else
-        printf 'No se atesto ninguna celda.'
+        printf 'No se atesto ninguna celda.%s' "$(quito_gates)"
     fi
 }
 

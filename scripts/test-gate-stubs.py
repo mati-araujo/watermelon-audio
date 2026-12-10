@@ -593,6 +593,10 @@ class Clon:
     def doc(self):
         return _json(self.ruta_doc())
 
+    def escribir_doc(self, doc):
+        """El documento serializado como lo escribe gate-attestation.py: lo que el gate compara byte a byte."""
+        _escribir(self.ruta_doc(), json.dumps(doc, indent=2, ensure_ascii=False) + "\n", 0o644)
+
     def sin_herramienta(self, nombre):
         """La herramienta no existe para el gate: su versión sale vacía. (Un `rm` dejaría pasar la de la máquina.)"""
         _escribir(os.path.join(self.bin, nombre), "#!/bin/sh\nexit 1\n")
@@ -1131,6 +1135,22 @@ def sin_celdas(texto):
     return json.dumps(d, indent=2, ensure_ascii=False) + "\n"
 
 
+def sin_gate(texto, celda):
+    """`sin_celdas` y además sin `gates[celda]`: lo que D53 quita de los campos viejos cuando `celda` da rojo."""
+    d = json.loads(texto)
+    del d["gates"][celda]
+    return sin_celdas(json.dumps(d))
+
+
+def valido_para_el_ci(c, gate):
+    """Lo que el verificador del CI (el real) dice de `gate` sobre el documento de ahora, en un pull_request."""
+    salida = os.path.join(c.dir, "out-%s-%d" % (gate, len(os.listdir(c.dir))))
+    open(salida, "w").close()
+    subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=c.raiz, capture_output=True, text=True,
+                   env=dict(os.environ, GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME="pull_request"))
+    return "valid=true" in _leer(salida)
+
+
 class BaseAtestacion(Base):
     def rama(self, archivos):
         """Un clon cuya rama (un commit sobre origin/master) toca `archivos`."""
@@ -1240,7 +1260,78 @@ class TestAfectados(BaseAtestacion):
         r = c.correr()
         self.assertNotEqual(0, r.rc)
         self.assertEqual(["build", "ios", "windows-cross"], self.celdas(c), "la roja conservó su entrada")
-        self.assertEqual(viejos, sin_celdas(c.texto_doc()), "una corrida roja movió los campos viejos")
+        self.assertEqual(sin_gate(viejos, "cpp-tests-macos"), sin_celdas(c.texto_doc()),
+                         "una corrida roja movió los campos viejos más allá de gates[cpp-tests-macos] (D53)")
+
+    def test_una_roja_quita_su_gate_viejo_y_el_CI_ya_no_la_da_por_probada_AC_074_4(self):
+        # AC-074.4 (D53). Bug: la celda roja borra su entrada nueva y deja `gates[celda]` en pass: el verificador del CI
+        # sigue diciendo VALIDA sobre un rojo conocido y el PR saltea el job. En la completa, en --afectados y en --only.
+        def completa_roja(c, celda):
+            c.plan("run-cpp-tests.sh", "", "fail")
+            return c.correr()
+
+        def afectados_roja(c, celda):
+            doc = c.doc()
+            del doc["celdas"][celda]  # la celda ya no está vigente: --afectados la corre
+            c.escribir_doc(doc)
+            c.sh("git commit -qam 'sin la entrada'")
+            c.plan("gradlew", "iosSimulatorArm64Test", "fail")
+            return c.correr("--afectados")
+
+        def only_rojo(c, celda):
+            c.plan("gradlew", "iosSimulatorArm64Test", "fail")
+            return c.correr("--only", celda)
+
+        for nombre, correr, celda in (("completa", completa_roja, "cpp-tests-macos"), ("--afectados", afectados_roja, "ios"),
+                                      ("--only", only_rojo, "ios")):
+            with self.subTest(modo=nombre):
+                c = self.rama(CPP_NUEVO)
+                self.assertEqual(0, c.correr().rc)
+                for gate in ("ios", "build", "cpp-tests-macos"):
+                    self.assertTrue(valido_para_el_ci(c, gate), "el fixture parte de un documento que el CI acepta")
+                antes = c.doc()
+                r = correr(c, celda)
+                self.assertNotEqual(0, r.rc, r.salida[-3000:])
+                despues = c.doc()
+                self.assertNotIn(celda, despues["gates"])
+                esperado = dict(antes["gates"])
+                del esperado[celda]
+                self.assertEqual(esperado, despues["gates"], "quitó más que la celda roja")
+                self.assertEqual({k: antes[k] for k in antes if k not in ("gates", "celdas")},
+                                 {k: despues[k] for k in despues if k not in ("gates", "celdas")}, "movió otro campo viejo")
+                self.assertIn("Quito gates[%s] de los campos viejos" % celda, r.salida)
+                self.assertIn("el resto de los campos viejos queda intacto", r.salida)
+                for gate in ("ios", "build", "cpp-tests-macos"):
+                    self.assertEqual(gate != celda, valido_para_el_ci(c, gate), "%s con %s roja (%s)" % (gate, celda, nombre))
+
+    def test_una_roja_con_el_digest_viejo_de_otro_contenido_no_quita_nada_AC_074_4(self):
+        # AC-074.4 (D53). Bug: quitar `gates[celda]` de una prueba que no es de este contenido, o decirlo igual.
+        c = self.rama(CPP_NUEVO)
+        self.assertEqual(0, c.correr().rc)
+        c.cambiar({"audio/src/main/cpp/core/otro_afectados.cpp": "int otro_afectados;\n"})
+        c.plan("gradlew", "iosSimulatorArm64Test", "fail")
+        antes = c.texto_doc()
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc)
+        self.assertEqual(json.loads(antes)["gates"], c.doc()["gates"])
+        self.assertNotIn("Quito gates", r.salida)
+
+    def test_una_roja_sin_gate_viejo_que_quitar_no_reescribe_el_archivo_AC_074_4(self):
+        # AC-074.4 (D53). Bug: reescribir el documento (y ensuciar el árbol) cuando no había nada que quitar.
+        c = self.rama(CPP_NUEVO)
+        self.assertEqual(0, c.correr().rc)
+        doc = c.doc()
+        del doc["gates"]["ios"]
+        del doc["celdas"]["ios"]
+        c.escribir_doc(doc)
+        c.sh("git commit -qam 'sin ios'")
+        c.plan("gradlew", "iosSimulatorArm64Test", "fail")
+        texto, head = c.texto_doc(), c.head()
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc)
+        self.assertEqual((texto, head), (c.texto_doc(), c.head()), "tocó el archivo")
+        self.sin_sucio(c)
+        self.assertNotIn("Quito gates", r.salida)
 
     def test_guardrails_rojos_atestan_las_verdes_y_dejan_los_campos_viejos_AC_074_4(self):
         c = self.clon()
