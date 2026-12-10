@@ -41,6 +41,7 @@
 # mutada de los archivos bajo prueba.
 # ============================================================================
 import atexit
+import glob
 import json
 import os
 import re
@@ -462,6 +463,12 @@ def base():
         if nombre.startswith("check-") and nombre.endswith((".py", ".sh")):
             plantilla = STUB_SH if nombre.endswith(".sh") else STUB_PY
             _escribir(os.path.join(clon, "scripts", nombre), plantilla % ("check:" + nombre))
+    # Los casos parten de un documento sin entradas por celda (el esquema viejo): el que gate.sh enmienda en una rama
+    # real ya las trae, y entonces «no hay entrada que borrar» y «los campos viejos quedan como estaban» no se podrían probar.
+    ruta_doc = os.path.join(clon, ".github/local-gate.json")
+    doc = _json(ruta_doc)
+    doc.pop("celdas", None)
+    _escribir(ruta_doc, json.dumps(doc, indent=2, ensure_ascii=False) + "\n", 0o644)
     git("add", "-A", cwd=clon)
     git("commit", "--quiet", "-m", "stubs", cwd=clon)
     _BASE.append(clon)
@@ -603,11 +610,17 @@ class Clon:
         corrida. Cada comportamiento es un archivo en el estado del caso:
           ensuciar-indice     antes de todo `git commit`, un archivo ajeno entra al indice (otra terminal)
           alterar-tras-commit después del `git commit`, otro commit cambia README.md
-          lock-en-commit      antes de todo `git commit`, existe .git/index.lock"""
+          lock-en-commit      antes de todo `git commit`, existe .git/index.lock
+          commit-ajeno        antes de la primera lectura de HEAD con la atestación ya escrita (la del amend), otra
+                              terminal commitea: HEAD deja de ser el que probaron los gates"""
         real = shutil.which("git")
         _escribir(os.path.join(self.bin, "git"), """#!/bin/sh
 REAL=%s
 E="$STUB_STATE"
+if [ "$1" = rev-parse ] && [ "$2" = HEAD ] && [ -f "$E/commit-ajeno" ] && [ ! -f "$E/commit-ajeno-hecho" ] \\
+    && ! "$REAL" diff --quiet HEAD -- .github/local-gate.json; then
+    : > "$E/commit-ajeno-hecho"; "$REAL" commit -q --allow-empty -m "commit ajeno"
+fi
 if [ "$1" = commit ] && [ -f "$E/ensuciar-indice" ]; then echo ajeno > ajeno.txt; "$REAL" add ajeno.txt; fi
 if [ "$1" = commit ] && [ -f "$E/lock-en-commit" ]; then : > .git/index.lock; fi
 if [ "$1" = commit ] && [ -f "$E/alterar-tras-commit" ]; then
@@ -693,6 +706,12 @@ def vivo(pid):
     except ProcessLookupError:
         return False
     return True
+
+
+def ejecutando(pid):
+    """Vivo y no zombi: en un contenedor sin init nadie recoge al huérfano muerto."""
+    r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return r.returncode == 0 and bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
 
 
 class Base(unittest.TestCase):
@@ -1823,6 +1842,55 @@ echo FIN
                          "un `wait` suelto vuelve a depender de un único wait")
 
 
+class TestWatchers(unittest.TestCase):
+    """Punto 11: el watcher del techo global sólo señala al gate si sigue siendo su padre (las funciones REALES de gate.sh)."""
+    FUNCIONES = ("mi_pid", "hijo_de", "nap_de_hijo", "descendants", "escalar_techo", "vigilar_techo")
+
+    def correr_bash(self, bash, cuerpo, timeout=60):
+        d = tempfile.mkdtemp(prefix="wma-watchers.")
+        self.addCleanup(shutil.rmtree, d, True)
+        trabajo = os.path.join(d, "trabajo")  # `escalar_techo` lo borra entero
+        os.makedirs(trabajo)
+        previa = 'WORK_DIR="%s"; LOG="%s/log"; ESCALA_ESPERA=1; GLOBAL_TIMEOUT=1; SIM_LIMPIEZA_INTENTOS=1\n' % (trabajo, d)
+        previa += 'STEP_FILE="%s/paso"; RESULTS="%s/res"\nborrar_por_nombre() { echo borrado >> "$LOG"; }\n' % (d, d)
+        ruta = os.path.join(d, "watchers.sh")
+        _escribir(ruta, previa + "".join(funcion_de_gate(f) for f in self.FUNCIONES) + cuerpo)
+        p = subprocess.run([bash, ruta], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        log = _leer(os.path.join(d, "log")) if os.path.exists(os.path.join(d, "log")) else ""
+        return p, log
+
+    def test_escalar_techo_no_mata_a_un_proceso_que_no_es_el_gate_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                t0 = time.time()
+                p, log = self.correr_bash(bash, 'sleep 300 &\nvictima=$!\nESCALA_ESPERA=30\n'
+                                                '( mi_pid "$WORK_DIR/w.pid"; escalar_techo "$victima" "$MI_PID" )\n'
+                                                'kill -0 "$victima" 2>/dev/null && echo VIVA || echo MUERTA\nkill "$victima"\n')
+                self.assertIn("VIVA", p.stdout, p.stdout + p.stderr)
+                self.assertEqual("", log, "escaló sobre algo que no es su gate")
+                self.assertLess(time.time() - t0, 10, "el watcher esperó la escalada entera en vez de retirarse al ver que el gate no es su padre")
+
+    def test_escalar_techo_comprueba_el_padre_justo_antes_del_KILL_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                # el padre es el gate durante la espera y deja de serlo justo después: no hay KILL
+                p, log = self.correr_bash(bash, 'sleep 300 &\nvictima=$!\nn=0\nhijo_de() { n=$((n+1)); [ "$n" -le 1 ]; }\n'
+                                                '( escalar_techo "$victima" 4242 )\n'
+                                                'kill -0 "$victima" 2>/dev/null && echo VIVA || echo MUERTA\nkill "$victima"\n')
+                self.assertIn("VIVA", p.stdout, p.stdout + p.stderr)
+                self.assertEqual("", log)
+
+    def test_el_watcher_comprueba_el_padre_justo_antes_del_TERM_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash, caso="deja de ser su padre"):
+                p, log = self.correr_bash(bash, 'kill() { echo "kill $*" >> "$LOG"; }\nn=0\n'
+                                                'hijo_de() { n=$((n+1)); [ "$n" -le 1 ]; }\n( vigilar_techo 4242 )\n')
+                self.assertEqual("", log, p.stdout + p.stderr)
+            with self.subTest(bash=bash, caso="sigue siendo su padre"):
+                p, log = self.correr_bash(bash, 'kill() { echo "kill $*" >> "$LOG"; }\nhijo_de() { true; }\n( vigilar_techo 4242 )\n')
+                self.assertIn("kill -TERM 4242", log, p.stdout + p.stderr)
+
+
 class TestCierreDeRevision(BaseAtestacion):
     # ---- punto 1: el LastTest.log sobrevive al `ctest -N`
     def test_la_suite_atesta_aunque_ctest_N_pise_el_log_AC_074_4(self):
@@ -1847,8 +1915,18 @@ class TestCierreDeRevision(BaseAtestacion):
         self.assertIn("campos viejos: intactos", r.salida)
 
     # ---- punto 4: el simulador de un `create` interrumpido
+    def _de_otro_gate(self, c):
+        """El simulador de OTRO gate vivo (su pid no es el de esta corrida): la búsqueda por nombre no puede llevárselo."""
+        return c.agregar_sim("wma-gate-%d-%d-4242-1" % (os.getpid(), int(time.time())), "Booted")
+
+    def _sigue_el_de_otro_gate(self, c, udid):
+        propios = {s["udid"]: s for s in c.sims()}
+        self.assertIn(udid, propios, "la limpieza por nombre borró el simulador de otro gate")
+        self.assertEqual("Booted", propios[udid]["state"], "la limpieza por nombre apagó el simulador de otro gate")
+
     def _create_con_señal(self, bash, accion):
         c = self.clon()
+        otro = self._de_otro_gate(c)
         c.plan("xcrun simctl create", "", accion)
         p = c.iniciar("--only", "ios", bash=bash)
         c.esperar(lambda: bool(c.colgados()))
@@ -1862,6 +1940,7 @@ class TestCierreDeRevision(BaseAtestacion):
         for pid in c.colgados():
             self.assertFalse(vivo(pid), "el create colgado sobrevivió")
         self.verificar_aislamiento(c)
+        self._sigue_el_de_otro_gate(c, otro)
 
     def test_term_durante_create_borra_el_simulador_que_se_creo_AC_074_12(self):
         for bash in BASHES:
@@ -1878,12 +1957,14 @@ class TestCierreDeRevision(BaseAtestacion):
             for bash in BASHES:
                 with self.subTest(accion=accion, bash=bash):
                     c = self.clon()
+                    otro = self._de_otro_gate(c)
                     c.techos(simctl=5)
                     c.plan("xcrun simctl create", "", accion)
                     r = c.correr("--only", "ios", bash=bash)
                     self.assertNotEqual(0, r.rc)
                     self.assertIn("no se pudo crear el simulador propio", r.salida)
                     self.verificar_aislamiento(c)
+                    self._sigue_el_de_otro_gate(c, otro)
 
     # ---- punto 5 y 8: el amend
     def test_el_amend_lleva_solo_la_atestacion_y_deja_el_indice_ajeno_AC_074_4(self):
@@ -1907,6 +1988,32 @@ class TestCierreDeRevision(BaseAtestacion):
         self.assertIn("README.md", r.salida)
         self.assertNotIn("commiteada en", r.salida)
         self.assertIn("GATE ROJO", r.salida)
+
+    def test_si_otra_terminal_commitea_antes_del_amend_es_rojo_sin_enmendar_y_lo_dice_AC_074_4(self):
+        c = self.clon()
+        c.git_falso("commit-ajeno")
+        r = c.correr()
+        self.assertNotEqual(0, r.rc, r.salida[-3000:])
+        self.assertTrue(os.path.exists(os.path.join(c.estado, "commit-ajeno-hecho")), "el git falso no hizo el commit ajeno")
+        self.assertIn("HEAD cambio desde el re-chequeo", r.salida)
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertNotIn("commiteada en", r.salida)
+        self.assertNotIn("va a saltear", r.salida)
+        self.assertEqual("commit ajeno", c.sh("git log -1 --format=%s").stdout.strip(), "el gate enmendó el commit ajeno")
+        self.assertEqual("", c.sh("git show --name-only --format= HEAD").stdout.strip(), "el commit ajeno se llevó la atestación")
+
+    def test_con_no_amend_el_cierre_no_promete_que_el_CI_saltea_AC_074_4(self):
+        c = self.clon()
+        r = c.correr("--no-amend")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertNotIn("va a saltear", r.salida)
+        self.assertIn("SIN commitear", r.salida)
+
+    def test_con_el_amend_hecho_el_cierre_dice_que_el_CI_saltea_AC_074_4(self):
+        c = self.clon()
+        r = c.correr()
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertIn("va a saltear", r.salida)
 
     def test_si_git_add_falla_es_rojo_con_su_mensaje_y_no_dice_commiteada_AC_074_4(self):
         c = self.rama(HARNESS_NUEVO)
@@ -1962,6 +2069,29 @@ class TestCierreDeRevision(BaseAtestacion):
         for pid in c.colgados():
             self.assertFalse(vivo(pid), "lo que colgó sobrevivió a la escalada")
         self.verificar_aislamiento(c)
+
+    # ---- punto 11: un SIGKILL al gate no deja watchers que le manden señales a nadie
+    def test_un_SIGKILL_al_gate_no_deja_watcher_ni_heartbeat_vivos_AC_074_12(self):
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                c = self.clon()
+                c.techos(global_=300)  # el watcher dormiría 5 min: que termine en segundos es cosa suya, no del techo
+                c.plan("gradlew", "iosSimulatorArm64Test", "hang")
+                p = c.iniciar("--only", "ios", bash=bash)
+                c.esperar(c.hay_colgados)
+                pids = []
+                for nombre in ("watcher.pid", "heartbeat.pid"):
+                    rutas = glob.glob(os.path.join(c.tmp, "wma-gate-work.*", nombre))
+                    self.assertEqual(1, len(rutas), "el gate no dejó %s: %r" % (nombre, rutas))
+                    pids.append(int(_leer(rutas[0]).strip()))
+                for pid in pids:
+                    self.assertTrue(ejecutando(pid), "el pid %d de %r no es un proceso vivo antes del SIGKILL" % (pid, pids))
+                os.kill(p.pid, signal.SIGKILL)
+                p.wait(timeout=30)
+                try:
+                    c.esperar(lambda: not any(ejecutando(x) for x in pids), timeout=20)
+                except AssertionError:
+                    self.fail("el watcher o el heartbeat sobrevivieron al SIGKILL del gate: %r" % ([x for x in pids if ejecutando(x)],))
 
     # ---- punto 9: lo que se dice de la atestación es lo que pasó
     def test_con_deriva_y_rojo_no_dice_que_se_atesto_igual_AC_074_4(self):
