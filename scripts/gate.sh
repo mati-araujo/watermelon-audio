@@ -231,26 +231,66 @@ kill_descendants() {
     return 0
 }
 
+# Los watchers (el techo global y el heartbeat) son subshells del gate, y un SIGKILL al gate no pasa por su trap: quedan
+# huerfanos. Un huerfano que sigue con `kill` le mandaria TERM y KILL a quien tenga ahora el pid del gate. Por eso
+# cada uno comprueba, cada segundo y justo antes de cada señal, que su padre real sigue siendo el gate.
+# BASHPID no existe en bash 3.2: el pid de la subshell lo da un `sh` lanzado directo (sin `$(...)`, que sumaria otra
+# subshell), cuyo padre es ella; queda en MI_PID.
+mi_pid() {
+    sh -c 'echo $PPID' > "$1" 2>/dev/null
+    MI_PID="$(cat "$1" 2>/dev/null)"
+}
+
+# ¿El padre de `$2` es `$1`? Sin pid propio o sin `ps`, no: ante la duda el watcher se retira.
+hijo_de() {
+    [ -n "$2" ] && [ "$(ps -o ppid= -p "$2" 2>/dev/null | tr -d '[:space:]')" = "$1" ]
+}
+
+# Duerme `$1` s en tajadas de 1 s y se retira (rc 1) en cuanto el gate (`$2`) deja de ser el padre de la subshell `$3`.
+# Tajadas y no un `sleep` largo: `kill` sobre la subshell no mata a su `sleep` hijo, que queda huerfano con el stdout
+# del script y sostiene el pipe hasta vencer (medido: 45 min colgados tras un gate verde de 2m37s).
+nap_de_hijo() {
+    local left="$1"
+    while [ "$left" -gt 0 ]; do
+        hijo_de "$2" "$3" || return 1
+        sleep 1
+        left=$(( left - 1 ))
+    done
+}
+
 # El TERM del techo global no alcanza si el gate esta atascado en algo que no deja correr su trap. Este watcher
 # sigue vivo sólo si `cleanup` nunca corrio (lo mata al empezar, como a todo descendiente): `ESCALA_ESPERA`
 # segundos despues del TERM mata lo que arranco el gate, mata al gate y borra su simulador por nombre. Es lo que
-# `cleanup` habria hecho; el SIGKILL se salta el trap, asi que lo hace esta funcion.
+# `cleanup` habria hecho; el SIGKILL se salta el trap, asi que lo hace esta funcion. `$2` es el pid de la subshell
+# que la corre (ver `mi_pid`).
 escalar_techo() {
-    local gate="$1" i=0 yo
+    local gate="$1" yo="$2" i=0 pids
     while [ "$i" -lt "$ESCALA_ESPERA" ]; do
         kill -0 "$gate" 2>/dev/null || return 0
+        hijo_de "$gate" "$yo" || return 0
         sleep 1
         i=$(( i + 1 ))
     done
-    # El pid de esta subshell: `$$` es el del gate y BASHPID no existe en bash 3.2. Un `sh` que lo cuenta,
-    # lanzado directo (sin `$(...)`) para que su padre sea esta subshell.
-    sh -c 'echo $PPID' > "$WORK_DIR/watcher.pid"
-    yo="$(cat "$WORK_DIR/watcher.pid")"
     printf '\n!! el gate no salio %ss despues del TERM — se lo mata y se borra su simulador por nombre\n' "$ESCALA_ESPERA" >&2
-    # shellcheck disable=SC2046
-    kill -9 $(descendants "$gate" | grep -vx "$yo") "$gate" 2>/dev/null
+    pids="$(descendants "$gate" | grep -vx "$yo")"
+    hijo_de "$gate" "$yo" || return 0
+    # shellcheck disable=SC2086
+    kill -9 $pids "$gate" 2>/dev/null
     borrar_por_nombre "$SIM_LIMPIEZA_INTENTOS"
     rm -rf "$STEP_FILE" "$RESULTS" "$WORK_DIR"
+}
+
+# El techo global, en la subshell que lo corre: espera, manda TERM y escala. Cada señal va precedida de la comprobacion
+# de que el gate sigue siendo su padre.
+vigilar_techo() {
+    local gate="$1" yo
+    mi_pid "$WORK_DIR/watcher.pid"
+    yo="$MI_PID"
+    nap_de_hijo "$GLOBAL_TIMEOUT" "$gate" "$yo" || return 0
+    hijo_de "$gate" "$yo" || return 0
+    printf '\n!! el gate supero el techo global de %ss — abortando\n' "$GLOBAL_TIMEOUT" >&2
+    kill -TERM "$gate" 2>/dev/null
+    escalar_techo "$gate" "$yo"
 }
 
 # Sale por cualquier camino (verde, rojo, INT, TERM, HUP, techo global): mata lo que arranco y borra
@@ -303,33 +343,14 @@ capturar() {
     "$@" > "$salida" 2>/dev/null
 }
 
-# Dormir en tajadas de 1 s, y NO en un `sleep` largo. La diferencia importa
-# porque estos watchers se matan cuando el gate termina:
-#
-#   `kill` sobre la subshell NO mata a su `sleep` hijo. El hijo queda huerfano
-#   y ademas HEREDA EL STDOUT del script, asi que sigue sosteniendo el pipe
-#   hasta que vence. Con `sleep 2700` eso son 45 minutos DESPUES de que el gate
-#   ya salio verde: medido, un `--only ios` que termino en 2m37s con los 6 pasos
-#   en rc=0 dejo colgado el pipeline 45m02s exactos — o sea GLOBAL_TIMEOUT.
-#   Redirigir a archivo lo esquivaba; cualquiera que pipeara `gate.sh` se comia
-#   los 45 min creyendo que el gate seguia corriendo.
-#
-# Durmiendo de a 1 s el huerfano vive <= 1 s. Es la misma forma que ya usaba
-# `run_with_timeout` mas abajo, que por eso nunca tuvo el problema.
-nap() {
-    local left="$1"
-    while [ "$left" -gt 0 ]; do
-        sleep 1
-        left=$(( left - 1 ))
-    done
-}
-
 # El heartbeat: imprime cada 30 s en que paso esta y hace cuanto. Sin esto, un
 # cuelgue es 37 minutos de pantalla vacia.
 start_heartbeat() {
     (
+        mi_pid "$WORK_DIR/heartbeat.pid"
+        local yo="$MI_PID"
         while :; do
-            nap "$HEARTBEAT"
+            nap_de_hijo "$HEARTBEAT" "$$" "$yo" || exit 0
             [ -f "$STEP_FILE" ] || exit 0
             printf '    ... [%s] %s\n' "$(fmt_elapsed $(( $(date +%s) - START_EPOCH )))" "$(cat "$STEP_FILE" 2>/dev/null)"
         done
@@ -954,15 +975,14 @@ start_heartbeat
 # El techo global. Si el gate entero se pasa de 45 min, algo se colgo de una
 # forma que los timeouts de simctl no cubren.
 #
-# `nap` y no `sleep`, por lo explicado alla arriba: era ESTE watcher el que
+# `nap_de_hijo` y no `sleep`, por lo explicado en su comentario: era ESTE watcher el que
 # dejaba el huerfano de 45 min sosteniendo el stdout del gate. Y `>/dev/null`
 # porque no escribe una sola linea a stdout —su aviso va a stderr—, asi que
 # ademas le sacamos la posibilidad estructural de retener el pipe.
 #
 # Manda TERM, no `kill -9`: un SIGKILL se salta el trap y deja el simulador propio vivo y los pasos
 # huerfanos. Con TERM el trap mata a los descendientes, borra el simulador y sale con rc != 0.
-( nap "$GLOBAL_TIMEOUT"; printf '\n!! el gate supero el techo global de %ss — abortando\n' "$GLOBAL_TIMEOUT" >&2; kill -TERM $$ 2>/dev/null
-  escalar_techo $$ ) >/dev/null &
+( vigilar_techo $$ ) >/dev/null &
 GLOBAL_WATCHER=$!
 
 : > "$CELDAS_FILE"
@@ -1041,8 +1061,10 @@ armar_corrida() {
 enmendar() {
     local antes ahora tocados motivo=""
     antes="$(git rev-parse HEAD 2>/dev/null)"
-    if [ -z "$antes" ]; then
+    if [ -z "$antes" ] || [ -z "$HEAD_T" ]; then
         motivo="no se pudo leer HEAD antes de enmendar"
+    elif [ "$antes" != "$HEAD_T" ]; then
+        motivo="HEAD cambio desde el re-chequeo (era ${HEAD_T:0:12}, ahora ${antes:0:12}): otro commit entro en el medio y no se lo enmienda"
     elif ! git add -- "$ATTESTATION"; then
         motivo="git add $ATTESTATION fallo: la atestacion quedo escrita y sin commitear"
     elif ! git commit --amend --no-edit --quiet --only -- "$ATTESTATION"; then
@@ -1062,9 +1084,12 @@ enmendar() {
         printf '  %s\n' "$motivo" >&2
         return 0
     fi
+    AMENDADO=1
     printf '  commiteada en %s\n' "$(git rev-parse --short HEAD)"
 }
 
+AMENDADO=0       # 1: la atestacion esta commiteada en HEAD (el CI la ve)
+HEAD_T=""        # HEAD en el re-chequeo: el commit cuyo arbol probaron los gates y que el amend enmienda
 ATT_OK=0         # 1: el documento en disco es el que sale de esta corrida
 ATT_MOTIVO=""    # por que no se atesto
 DRIFT=""
@@ -1103,6 +1128,7 @@ atestar() {
     # no quedo atestado.
     local DIGEST DIRT HIDDEN
     DIGEST="$(python3 scripts/gate-digest.py)"
+    HEAD_T="$(git rev-parse HEAD 2>/dev/null)"
     DIRT="$(git status --porcelain --untracked-files=normal)"
     HIDDEN="$(hidden_changes)"
     [ -n "$HIDDEN" ] && DIRT="$DIRT${DIRT:+$'\n'}$HIDDEN"
@@ -1160,6 +1186,7 @@ atestar() {
 
     if [ -f "$ATTESTATION" ] && cmp -s "$WORK_DIR/nuevo.json" "$ATTESTATION"; then
         ATT_OK=1
+        git diff --quiet HEAD -- "$ATTESTATION" 2>/dev/null && AMENDADO=1
         printf '  el documento no cambia: ni se escribe ni se enmienda.\n'
         return 0
     fi
@@ -1267,9 +1294,11 @@ EOF
     exit 0
 fi
 
-if grep -q 'campos viejos: escritos' "$WORK_DIR/registrar.err" 2>/dev/null; then
+if ! grep -q 'campos viejos: escritos' "$WORK_DIR/registrar.err" 2>/dev/null; then
+    CI_DICE="Los campos viejos no se tocaron: el CI sigue decidiendo con ellos."
+elif [ "$AMENDADO" -eq 1 ]; then
     CI_DICE="El CI va a saltear ios, build y cpp-tests-macos en el PR."
 else
-    CI_DICE="Los campos viejos no se tocaron: el CI sigue decidiendo con ellos."
+    CI_DICE="Los campos viejos quedaron escritos SIN commitear: el CI sigue decidiendo con los de HEAD."
 fi
 printf '\n\033[1mGATE VERDE\033[0m en %s. Atestadas: %s. %s\n' "$(fmt_elapsed "$TOTAL")" "${ATESTADAS:-ninguna}" "$CI_DICE"
