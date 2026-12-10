@@ -258,6 +258,9 @@ MUTANTES = [
      [RES + "test_sin_merge_en_curso_se_niega_y_no_toca_nada_AC_074_5"]),
 
     # --- el cierre de la revisión de REQ-074.2 ---
+    ("una roja sin entrada que borrar no toca el archivo", "`celdas` escrito siempre, también `{}`", ATT,
+     [('    if nuevas or "celdas" in doc or not existia:\n        doc["celdas"] = nuevas\n', '    doc["celdas"] = nuevas\n')],
+     [AFE + "test_una_roja_sin_entrada_que_borrar_no_reescribe_el_archivo_AC_074_4"]),
     ("el log de la suite es la copia de run-cpp-tests.sh (punto 1)", "gate.sh lee el original, que el `ctest -N` pisa", GATE,
      [('LASTTEST_LOG="audio/src/main/cpp/tests/build/LastTest.suite.log"', 'LASTTEST_LOG="audio/src/main/cpp/tests/build/Testing/Temporary/LastTest.log"')],
      [REV + "test_la_suite_atesta_aunque_ctest_N_pise_el_log_AC_074_4", RUNC + "test_la_copia_es_donde_la_lee_gate_sh_AC_074_4"]),

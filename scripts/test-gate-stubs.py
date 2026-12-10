@@ -1321,6 +1321,21 @@ class TestAfectados(BaseAtestacion):
         self.assertRegex(r.salida, r"borr")
         self.assertEqual(" M .github/local-gate.json", c.sh("git status --porcelain").stdout.rstrip("\n"))
 
+    def test_una_roja_sin_entrada_que_borrar_no_reescribe_el_archivo_AC_074_4(self):
+        # Atrapa: `doc["celdas"] = {}` escrito siempre: una corrida roja sin nada que borrar ni atestar dejaba el
+        # archivo modificado (un `"celdas": {}` de más) en --only y en --afectados (la completa atesta las celdas que dieron verde).
+        for args in (("--only", "build"), ("--afectados",)):
+            with self.subTest(args=args):
+                c = self.rama(HARNESS_NUEVO)
+                self.assertNotIn("celdas", c.doc(), "el fixture parte de un archivo sin `celdas`")
+                for gradle in ("testDebugUnitTest", "iosSimulatorArm64Test"):
+                    c.plan("gradlew", gradle, "fail")
+                texto, head = c.texto_doc(), c.head()
+                r = c.correr(*args)
+                self.assertNotEqual(0, r.rc, r.salida[-3000:])
+                self.assertEqual((texto, head), (c.texto_doc(), c.head()), "tocó el archivo")
+                self.sin_sucio(c)
+
     def test_only_rojo_con_arbol_sucio_no_toca_la_atestacion_AC_074_4(self):
         c = self.rama(HARNESS_NUEVO)
         c.plan("gradlew", "testDebugUnitTest", "ok", "fail")

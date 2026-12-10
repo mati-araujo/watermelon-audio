@@ -479,6 +479,7 @@ def cmd_registrar(a):
     doc, motivo = leer_doc(ruta)
     if doc is None and os.path.exists(ruta):
         raise ErrorInterno("%s ilegible (%s): restaurarlo con git antes de registrar" % (ATESTACION, motivo))
+    existia = isinstance(doc, dict)
     doc = doc if isinstance(doc, dict) else {"_comment": COMENTARIO, "schema": SCHEMA}
     for c, r in res.items():
         if r["resultado"] in ("verde", "rojo") and (arranque.get("digests") or {}).get(c) != ctx.digests[c]:
@@ -529,7 +530,9 @@ def cmd_registrar(a):
         notas.append("campos viejos: escritos (corrida completa, guardrails y las cuatro celdas verdes)")
     else:
         notas.append("campos viejos: intactos (la corrida no fue completa con guardrails y las cuatro celdas verdes)")
-    doc["celdas"] = {c: entradas[c] for c in CELDAS_LOCALES if c in entradas}
+    nuevas = {c: entradas[c] for c in CELDAS_LOCALES if c in entradas}
+    if nuevas or "celdas" in doc or not existia:
+        doc["celdas"] = nuevas
     for n in notas:
         print(n, file=sys.stderr)
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n", 0
