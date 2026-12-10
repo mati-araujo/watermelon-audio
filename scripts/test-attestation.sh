@@ -377,6 +377,18 @@ else
     FAIL=$(( FAIL + 1 ))
 fi
 
+# Un grupo unittest en rojo: cada caso rojo con su traza y el log ENTERO en una copia fuera del arbol (el
+# $WORK se borra al salir, y un recorte de la cola no dice que caso fue).
+fallo_unittest() {  # fallo_unittest <log>
+    local log="$1" copia casos
+    casos="$(awk '/^(FAIL|ERROR): /{p=1} /^={20,}$/{p=0} /^Ran [0-9]+ tests/{p=0} p' "$log")"
+    # sin caso rojo con nombre (no importó, murió antes de correr): la cola es lo único que hay
+    [ -n "$casos" ] || casos="$(tail -n 30 "$log")"
+    printf '%s\n' "$casos" | sed 's/^/        /'
+    copia="$(mktemp "${TMPDIR:-/tmp}/wma-attest-fallo.XXXXXX")" && cp "$log" "$copia" \
+        && printf '        log entero: %s\n' "$copia"
+}
+
 # El emisor de verdad, corrido: gate.sh y build-harness.sh en un clon con los pasos caros en stubs y un
 # `xcrun` falso que lleva el estado de sus simuladores (AC-074.2 y AC-074.12): el simulador propio y por
 # UDID, borrado por todos los caminos de salida, la auditoria de cada celda, el arbol limpio con skip-worktree.
@@ -387,7 +399,7 @@ if python3 "$REPO_ROOT/scripts/test-gate-stubs.py" > "$WORK/gate-stubs.log" 2>&1
     PASS=$(( PASS + 1 ))
 else
     printf '  FALLO test-gate-stubs.py\n'
-    tail -n 60 "$WORK/gate-stubs.log" | sed 's/^/        /'
+    fallo_unittest "$WORK/gate-stubs.log"
     FAIL=$(( FAIL + 1 ))
 fi
 
@@ -399,7 +411,7 @@ if python3 "$REPO_ROOT/scripts/test-gate-attestation.py" > "$WORK/gate-attestati
     PASS=$(( PASS + 1 ))
 else
     printf '  FALLO test-gate-attestation.py\n'
-    tail -n 60 "$WORK/gate-attestation.log" | sed 's/^/        /'
+    fallo_unittest "$WORK/gate-attestation.log"
     FAIL=$(( FAIL + 1 ))
 fi
 
