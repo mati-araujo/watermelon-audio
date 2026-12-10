@@ -37,7 +37,7 @@ ESTE = "scripts/gate-attestation.py"
 ESTE_REAL = os.path.realpath(__file__)
 LEGADO = "scripts/gate-digest.py"
 SIEMPRE = (FILTRO, ESTE)
-CABECERA = "wma-gate-digest 1"
+CABECERA = "wma-gate-digest 2"
 SCHEMA = 1
 COMENTARIO = ("Prueba de que el gate local corrio sobre ESTE contenido. La escribe "
               "scripts/gate.sh y nadie mas; el CI la verifica con "
@@ -128,19 +128,28 @@ def indice(top):
     return entradas
 
 
+def leer_verificado(top, entradas, ruta):
+    """Los bytes de `ruta` en el árbol, una sola lectura, ya comparados con el blob del índice."""
+    blobs = {r: b for _m, b, r in entradas}
+    if ruta not in blobs:
+        raise ErrorInterno("%s no está en el índice" % ruta)
+    disco = os.path.join(top, ruta)
+    try:
+        with open(disco, "rb") as f:
+            datos = f.read()
+    except OSError as e:
+        raise ErrorInterno("%s está en el índice y no se pudo leer del árbol: %s" % (ruta, e))
+    h = _texto(_git(top, "hash-object", "--stdin", "--path=" + ruta, entrada=datos)).strip()
+    if h != blobs[ruta]:
+        raise ErrorInterno("%s del árbol difiere del índice (git add o git checkout antes de seguir): "
+                           "el digest lo calcularía código que no es el digerido" % ruta)
+    return datos
+
+
 def verificar_codigo(top, entradas, rutas):
     """El código que va a calcular es el digerido: lo que está en disco es el blob del índice."""
-    blobs = {r: b for _m, b, r in entradas}
     for ruta in rutas:
-        if ruta not in blobs:
-            raise ErrorInterno("%s no está en el índice" % ruta)
-        disco = os.path.join(top, ruta)
-        if not os.path.isfile(disco):
-            raise ErrorInterno("%s está en el índice y no en el árbol" % ruta)
-        h = _texto(_git(top, "hash-object", "--", ruta)).strip()
-        if h != blobs[ruta]:
-            raise ErrorInterno("%s del árbol difiere del índice (git add o git checkout antes de seguir): "
-                               "el digest lo calcularía código que no es el digerido" % ruta)
+        leer_verificado(top, entradas, ruta)
 
 
 def _verificar_este(top, entradas):
@@ -150,14 +159,18 @@ def _verificar_este(top, entradas):
 
 
 def cargar_modulo(top, entradas, ruta, nombre):
-    """El módulo `ruta` del árbol, ya verificado contra el índice; (módulo, None) o (None, motivo)."""
+    """El módulo `ruta` del árbol, ya verificado contra el índice; (módulo, None) o (None, motivo).
+
+    Compila y ejecuta los MISMOS bytes que comparó con el índice y no pasa por el cargador de archivos de Python,
+    que reusaría un `.pyc` de igual mtime y tamaño que la fuente (otros bytes) y lo escribiría."""
     if ruta not in {r for _m, _b, r in entradas}:
         return None, "%s no está en el índice" % ruta
-    verificar_codigo(top, entradas, (ruta,))
+    datos = leer_verificado(top, entradas, ruta)
+    disco = os.path.join(top, ruta)
     try:
-        spec = importlib.util.spec_from_file_location(nombre, os.path.join(top, ruta))
+        spec = importlib.util.spec_from_file_location(nombre, disco)
         m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
+        exec(compile(datos, disco, "exec", dont_inherit=True), m.__dict__)
     except BaseException as e:  # un SystemExit al importar también es «no se pudo»
         return None, "no se pudo importar %s: %s" % (ruta, e)
     return m, None
@@ -202,11 +215,25 @@ def calcular_digests(entradas, filtro):
     for modo, blob, ruta in entradas:
         if ruta == ATESTACION:
             continue
-        linea = ("%s %s %s\n" % (modo, blob, ruta)).encode("utf-8", "surrogateescape")
+        linea = ("%s %s %s\0" % (modo, blob, ruta)).encode("utf-8", "surrogateescape")
         pertenece = set(CELDAS_LOCALES) if ruta in SIEMPRE else celdas_de(filtro, ruta)
         for c in pertenece:
             hs[c].update(linea)
     return {c: h.hexdigest() for c, h in hs.items()}
+
+
+RX_UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+RX_HEAD = re.compile(r"[0-9a-f]{40}")
+
+
+def utc_valida(valor):
+    if not isinstance(valor, str) or not RX_UTC.fullmatch(valor):
+        return False
+    try:
+        time.strptime(valor, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
 
 
 def sello(celda, entrada):
@@ -228,6 +255,10 @@ def motivo_no_vigente(celda, doc, digest, pins):
         return "el sello de %s no cierra (la entrada se mezcló o se editó)" % celda
     if e.get("estado") != "pass":
         return "estado %r de %s, no pass" % (e.get("estado"), celda)
+    if not utc_valida(e.get("creada_utc")):
+        return "creada_utc de %s no es una fecha ISO UTC con Z" % celda
+    if not isinstance(e.get("head"), str) or not RX_HEAD.fullmatch(e["head"]):
+        return "head de %s no es un sha de 40 hexadecimales" % celda
     if e.get("digest") != digest:
         return "digest de otro árbol: atestado %s, actual %s" % (str(e.get("digest"))[:12], digest[:12])
     v = e.get("versiones")
@@ -327,7 +358,12 @@ def ahora_utc():
 
 
 def _una_linea(texto):
-    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(texto)).strip()
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(texto)).strip()
+
+
+def _aviso(texto):
+    """Una línea por stderr: lo ajeno que entra (rutas, refs, campos de otra rama) no controla la terminal."""
+    print(_una_linea(texto), file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -409,9 +445,9 @@ def cmd_estado(a):
     afectadas, release, nota = ctx.afectadas(a.base)
     sucio = arbol_sucio(ctx.top)
     if sucio:
-        print("aviso: árbol sucio (%s): el digest sale del índice, no del disco" % "; ".join(sucio), file=sys.stderr)
+        _aviso("aviso: árbol sucio (%s): el digest sale del índice, no del disco" % "; ".join(sucio))
     if nota:
-        print("aviso: %s: toda celda cuenta como afectada" % nota, file=sys.stderr)
+        _aviso("aviso: %s: toda celda cuenta como afectada" % nota)
     lineas = []
     for c in CELDAS:
         if c not in afectadas:
@@ -485,7 +521,9 @@ def cmd_registrar(a):
         if r["resultado"] in ("verde", "rojo") and (arranque.get("digests") or {}).get(c) != ctx.digests[c]:
             raise Rechazo("deriva: el digest de %s al arrancar (%s) no es el actual (%s): no se escribe nada" % (
                 c, str((arranque.get("digests") or {}).get(c))[:12], ctx.digests[c][:12]))
-    ahora = a_cadena(corrida.get("ahora"), ahora_utc())
+    ahora = corrida.get("ahora", ahora_utc())
+    if not utc_valida(ahora):
+        raise EntradaInvalida("`ahora` es una fecha ISO UTC con Z (AAAA-MM-DDThh:mm:ssZ)")
     head = _texto(_git(ctx.top, "rev-parse", "HEAD")).strip()
     notas = []
     entradas = {}
@@ -534,7 +572,7 @@ def cmd_registrar(a):
     if nuevas or "celdas" in doc or not existia:
         doc["celdas"] = nuevas
     for n in notas:
-        print(n, file=sys.stderr)
+        _aviso(n)
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n", 0
 
 
@@ -578,7 +616,7 @@ def cmd_resolver(a):
     for nombre, rev in [("HEAD", "HEAD")] + [("MERGE_HEAD %s" % m[:8], m) for m in merge_heads]:
         doc, motivo = doc_de_revision(ctx, rev)
         if doc is None:
-            print("lado vacío: %s %s" % (nombre, motivo), file=sys.stderr)
+            _aviso("lado vacío: %s %s" % (nombre, motivo))
             doc = {}
         lados.append((nombre, doc if isinstance(doc, dict) else {}))
     celdas = {}
@@ -591,7 +629,7 @@ def cmd_resolver(a):
             elif not (isinstance(doc.get("celdas"), dict) and c in doc["celdas"]):
                 continue
             else:
-                print("descartada: %s de %s (%s)" % (c, nombre, m), file=sys.stderr)
+                _aviso("descartada: %s de %s (%s)" % (c, nombre, m))
         if candidatas:
             mejor = candidatas[0]
             for cand in candidatas[1:]:
@@ -599,19 +637,21 @@ def cmd_resolver(a):
                 if k2 > k1:
                     mejor = cand
             celdas[c] = mejor[1]
-            print("conservada: %s de %s" % (c, mejor[0]), file=sys.stderr)
+            _aviso("conservada: %s de %s" % (c, mejor[0]))
+            if isinstance(lados[0][1].get("celdas"), dict) and c not in lados[0][1]["celdas"]:
+                _aviso("aviso: HEAD trae el bloque celdas sin %s: la prueba se toma de %s" % (c, mejor[0]))
         else:
-            print("sin prueba: %s (ningún lado la prueba para este árbol)" % c, file=sys.stderr)
+            _aviso("sin prueba: %s (ningún lado la prueba para este árbol)" % c)
     mod, motivo = cargar_modulo(ctx.top, ctx.entradas, LEGADO, "gate_digest")
     actual = mod.digest(mod.tracked_entries()) if mod else None
     if mod is None:
-        print("campos viejos: sin gate-digest.py del árbol (%s), van los de HEAD" % motivo, file=sys.stderr)
+        _aviso("campos viejos: sin gate-digest.py del árbol (%s), van los de HEAD" % motivo)
     elegido = lados[0]
     for lado in lados:
         if actual is not None and lado[1].get("digest") == actual:
             elegido = lado
             break
-    print("campos viejos: de %s" % elegido[0], file=sys.stderr)
+    _aviso("campos viejos: de %s" % elegido[0])
     doc = {"_comment": a_cadena(lados[0][1].get("_comment"), COMENTARIO), "schema": SCHEMA}
     for k in CAMPOS_VIEJOS:
         if k in elegido[1]:
@@ -748,7 +788,7 @@ COMANDOS = {"digest": cmd_digest, "verificar": cmd_verificar, "plan": cmd_plan, 
 def _a_stderr(texto):
     try:
         if sys.stderr is not None:
-            print(texto, file=sys.stderr)
+            _aviso(texto)
     except Exception:
         pass
 

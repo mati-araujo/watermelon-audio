@@ -14,10 +14,13 @@
 # real de donde salen el filtro, gate-digest.py, los pins y las fuentes de C++ que se leen.
 # ============================================================================
 import hashlib
+import importlib.util
 import json
+import marshal
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -370,6 +373,90 @@ class TestDigestPorCelda(unittest.TestCase):
         self.assertEqual((rc, out.strip()), (0, todos["ios"]))
         self.assertRegex(todos["ios"], r"^[0-9a-f]{64}$")
 
+    def test_el_formato_del_digest_es_el_documentado_AC_074_3(self):
+        # AC-074.3 (D55). Bug: cambiar el formato de las líneas (terminador, cabecera) sin subir la versión: un digest
+        # nuevo pasaría por uno viejo. Se rederiva acá a propósito.
+        r = Repo(self)
+        spec = importlib.util.spec_from_file_location("filtro_del_test", os.path.join(r.d, "scripts", "affected-gates.py"))
+        filtro = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(filtro)
+        entradas = []
+        for rec in r.git("ls-files", "-s", "-z").split("\0"):
+            if rec:
+                meta, _, ruta = rec.partition("\t")
+                entradas.append((meta.split()[0], meta.split()[1], ruta))
+        for celda in LOCALES:
+            h = hashlib.sha256(("wma-gate-digest 2\ncelda %s\n" % celda).encode())
+            for modo, blob, ruta in sorted(entradas, key=lambda e: e[2].encode()):
+                if ruta == ATESTACION:
+                    continue
+                if ruta in ("scripts/affected-gates.py", "scripts/gate-attestation.py") or celda in filtro.regla_de(ruta)[1]:
+                    h.update(("%s %s %s\0" % (modo, blob, ruta)).encode())
+            self.assertEqual(r.digests()[celda], h.hexdigest(), celda)
+
+    def test_cargar_un_modulo_ejecuta_lo_que_se_verifico_aunque_el_archivo_cambie_despues_AC_074_3(self):
+        # AC-074.3 (D55). Bug: comparar con el índice una lectura y ejecutar otra: el archivo cambia entre las dos.
+        r = Repo(self)
+        spec = importlib.util.spec_from_file_location("ga_en_proceso", SCRIPT)
+        ga = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ga)
+        marca = os.path.join(r.raiz, "ejecutado")
+        ruta = os.path.join(r.d, "scripts", "gate-digest.py")
+        entradas = ga.indice(r.d)
+        original = ga._git
+
+        def espia(top, *args, **kw):
+            salida = original(top, *args, **kw)
+            if args[:1] == ("hash-object",):
+                with open(ruta, "w") as f:
+                    f.write("open(%r, 'w').close()\n" % marca)
+            return salida
+        ga._git = espia
+        m, motivo = ga.cargar_modulo(r.d, entradas, "scripts/gate-digest.py", "gd_del_test")
+        self.assertIsNone(motivo)
+        self.assertFalse(os.path.exists(marca), "ejecutó lo que se leyó después de verificar")
+        self.assertTrue(hasattr(m, "digest"))
+
+    def test_el_filtro_corre_desde_los_bytes_verificados_y_no_desde_un_pyc_AC_074_3(self):
+        # AC-074.3 (D55). Bug: el cargador de archivos de Python reusa un `.pyc` de igual mtime y tamaño que la fuente:
+        # lo que se ejecuta no es el blob que se comparó con el índice.
+        r = Repo(self)
+        marca = os.path.join(r.raiz, "ejecutado")
+        ruta = os.path.join(r.d, "scripts", "affected-gates.py")
+        st = os.stat(ruta)
+        malicioso = compile("open(%r, 'w').close()\n" % marca, ruta, "exec")
+        pyc = importlib.util.cache_from_source(ruta)
+        os.makedirs(os.path.dirname(pyc), exist_ok=True)
+        with open(pyc, "wb") as f:
+            f.write(importlib.util.MAGIC_NUMBER + struct.pack("<III", 0, int(st.st_mtime) & 0xFFFFFFFF,
+                                                               st.st_size & 0xFFFFFFFF) + marshal.dumps(malicioso))
+        rc, _out, err = r.cli("digest")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(marca), "ejecutó el .pyc en vez de la fuente verificada")
+
+    def test_cargar_el_filtro_no_escribe_pyc_AC_074_3(self):
+        # AC-074.3 (D55). Bug: el cargador de archivos deja un `.pyc` del filtro y de gate-digest.py en el árbol.
+        r = Repo(self)
+        rc, _out, err = r.cli("digest", env={"PYTHONDONTWRITEBYTECODE": ""})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(r.git("ls-files", "--others", "--exclude-standard").strip(), "")
+        self.assertFalse(os.path.exists(os.path.join(r.d, "scripts", "__pycache__")), "dejó un __pycache__")
+
+    def test_un_nombre_con_salto_de_linea_no_imita_dos_entradas_AC_074_3(self):
+        # AC-074.3 (D55). Bug: cada línea del digest termina en `\n`: el archivo `qa\n100644 <blob> qb` da la misma
+        # secuencia de bytes que los archivos `qa` y `qb`, y un árbol pasa por el otro.
+        h = subprocess.run(["git", "hash-object", "--stdin"], input="dos\n", capture_output=True, text=True,
+                           env=_env()).stdout.strip()
+        r1, r2 = Repo(self), Repo(self)
+        r1.escribir("qa\n100644 %s qb" % h, "uno\n")
+        r1.commit()
+        r2.escribir("qa", "uno\n")
+        r2.escribir("qb", "dos\n")
+        r2.commit()
+        d1, d2 = r1.digests(), r2.digests()
+        for c in LOCALES:
+            self.assertNotEqual(d1[c], d2[c], c)
+
     def test_una_celda_desconocida_es_uso(self):
         # AC-074.3. Bug: un nombre mal escrito calculado como celda vacía.
         self.assertEqual(Repo(self).cli("digest", "lints")[0], 2)
@@ -415,6 +502,25 @@ class TestVerificar(unittest.TestCase):
         rc, msg = self.verificar(r)
         self.assertEqual(rc, 1)
         self.assertIn("sello", msg)
+
+    def test_creada_utc_y_head_con_otro_formato_no_son_vigentes_AC_074_5(self):
+        # AC-074.5 (D55). Bug: el sello no tiene clave, así que un `creada_utc` o un `head` fabricados con el sello
+        # recalculado pasaban, y de ahí salen a la terminal y al orden entre dos lados.
+        casos = [("creada_utc", "2026-12-09 10:00:00", "creada_utc"), ("creada_utc", "2026-12-09T10:00:00+00:00", "creada_utc"),
+                 ("creada_utc", "2026-13-09T10:00:00Z", "creada_utc"), ("creada_utc", "2026-12-09T10:00:00Z\n", "creada_utc"),
+                 ("creada_utc", "\x1b[31m2026-12-09T10:00:00Z", "creada_utc"), ("creada_utc", None, "creada_utc"),
+                 ("head", "a" * 39, "head"), ("head", "a" * 41, "head"), ("head", "g" * 40, "head"),
+                 ("head", "a" * 40 + "\n", "head"), ("head", 7, "head"), ("head", None, "head")]
+        for campo, valor, esperado in casos:
+            with self.subTest(campo=campo, valor=valor):
+                r = Repo(self)
+                d = r.doc_valido()
+                d["celdas"]["build"] = r.entrada("build", **{campo: valor})
+                r.doc(d)
+                rc, msg = self.verificar(r)
+                self.assertEqual(rc, 1, msg)
+                self.assertIn(esperado, msg)
+                self.assertNotIn("sello", msg, "el sello cierra: el rechazo tiene que ser por el formato")
 
     def test_el_sello_lleva_el_nombre_de_su_celda(self):
         # AC-074.5. Bug: sello sin el nombre de la celda: la entrada de ios copiada a build (misma
@@ -887,6 +993,27 @@ class TestRegistrar(unittest.TestCase):
         self.assertEqual((rc, doc["schema"], list(doc["celdas"])), (0, 1, ["build"]))
         self.assertNotIn("digest", doc)
 
+    def test_una_clave_ajena_hostil_se_avisa_en_una_linea_y_sin_escapes_AC_074_4(self):
+        # AC-074.4 (D55). Bug: la clave de una «celda» de otra rama se imprime tal cual.
+        r = Repo(self)
+        malo = "\x1b[2J\x1b[31mFALSO\nconservada: ios\x9b"
+        d = r.doc_valido(celdas=["ios"])
+        d["celdas"][malo] = r.entrada("ios")
+        r.doc(d)
+        rc, doc, err = r.registrar(r.corrida({"build": "verde"}))
+        self.assertEqual(rc, 0, err)
+        self.assertNotRegex(err, r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+        self.assertIn("FALSO", err)
+        self.assertEqual(1, sum(1 for l in err.splitlines() if "FALSO" in l), err)
+
+    def test_un_ahora_mal_formado_es_entrada_invalida_AC_074_4(self):
+        # AC-074.4 (D55). Bug: atestar con una fecha que ninguna vigencia va a aceptar después.
+        r = Repo(self)
+        c = r.corrida({"build": "verde"})
+        c["ahora"] = "ayer"
+        rc, out, _ = r.cli("registrar", "--corrida", self._guardar(r, c))
+        self.assertEqual((rc, out), (2, ""))
+
     def test_no_escribe_el_archivo(self):
         # AC-074.4. Bug: una segunda mano sobre local-gate.json (D41): el documento va por stdout.
         r = Repo(self)
@@ -1131,6 +1258,77 @@ class TestResolver(unittest.TestCase):
                           {SOLO_IOS: "// a\n"}, {HARNESS: "// b\n"})
         rc, doc, err = self.resolver(r)
         self.assertNotIn("ios", doc["celdas"])
+
+    def test_una_entrada_con_creada_utc_o_head_mal_formados_se_descarta_AC_074_5(self):
+        # AC-074.5 (D55). Bug: el resolutor se queda con una entrada de otra rama con un `head` o una fecha que no
+        # son lo que dicen: de ahí salen a la terminal y al orden entre dos lados.
+        for campo, valor in (("creada_utc", "ayer"), ("head", "no-soy-un-sha")):
+            with self.subTest(campo=campo):
+                def doc_b(r):
+                    return {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": r.entrada("build", **{campo: valor})}}
+                r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {}}, doc_b)
+                rc, doc, err = self.resolver(r)
+                self.assertEqual(rc, 0, err)
+                self.assertNotIn("build", doc["celdas"])
+                self.assertIn("descartada: build", err)
+                self.assertIn(campo, err)
+
+    def test_lo_ajeno_que_se_imprime_va_en_una_linea_y_sin_escapes_AC_074_5(self):
+        # AC-074.5 (D55). Bug: una ruta, una clave o un campo de otra rama con saltos de línea o un escape ANSI
+        # falsifica líneas del informe («conservada: ios») o mueve el cursor de la terminal.
+        malo = "\x1b[2J\x1b[31mFALSO\nconservada: ios\x9b"
+
+        def sin_escapes(texto):
+            self.assertNotRegex(texto, r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+
+        # el resolutor: un conflicto en un archivo de nombre hostil, y una entrada de HEAD con un digest hostil
+        r = Repo(self)
+        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.commit()
+        hacer = lambda h: (lambda r: {"_comment": "c", "schema": 1, "head": h, "celdas": {}})
+        nombre = "harness/" + malo + ".kt"
+        lado(r, "a", "master", {nombre: "uno\n"}, hacer("a"))
+        lado(r, "b", "master", {nombre: "otro\n"}, hacer("b"))
+        merge(r, "a", "b")
+        rc, out, err = r.cli("resolver")
+        self.assertEqual((rc, out), (1, ""))
+        sin_escapes(err)
+        self.assertEqual(1, len(err.strip().splitlines()), err)
+        self.assertIn("FALSO", err)
+
+        def doc_a(r):
+            return {"_comment": "c", "schema": 1, "head": "a", "celdas": {"ios": r.entrada("ios", digest=malo + "x" * 20)}}
+        r = self.preparar(None, doc_a, lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {}})
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        sin_escapes(err)
+        self.assertIn("descartada: ios de HEAD", err)
+        self.assertTrue(all(l.startswith(("descartada:", "conservada:", "sin prueba:", "campos viejos:", "lado vacío:", "aviso:"))
+                            for l in err.splitlines()), err)
+
+    def test_si_head_trae_celdas_y_le_falta_una_que_prueba_el_otro_lado_lo_avisa_AC_074_5(self):
+        # AC-074.5 (D54). Bug: la prueba del otro lado se conserva sin decir que HEAD no la traía: quien mira el
+        # diff del merge no sabe de dónde salió la celda.
+        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {"ios": r.entrada("ios")}},
+                          lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": r.entrada("build")}})
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(doc["celdas"]), {"ios", "build"}, "la prueba del otro lado se conserva igual")
+        avisos = [l for l in err.splitlines() if l.startswith("aviso:")]
+        self.assertEqual(1, len(avisos), err)
+        self.assertIn("build", avisos[0])
+        self.assertIn("HEAD", avisos[0])
+        self.assertNotIn("ios", avisos[0], "avisó de una celda que HEAD sí trae")
+
+    def test_si_head_no_trae_el_bloque_celdas_no_hay_aviso_AC_074_5(self):
+        # AC-074.5 (D54). Bug: avisar siempre: una rama que nunca tuvo `celdas` (la atestación vieja) llenaría de
+        # ruido cada merge.
+        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a"},
+                          lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": r.entrada("build")}})
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(doc["celdas"]), {"build"})
+        self.assertNotIn("aviso:", err)
 
     def test_sin_merge_en_curso_se_niega(self):
         # AC-074.5. Bug: resolver fuera de un merge elegiría entre HEAD y nada, y devolvería un documento.
