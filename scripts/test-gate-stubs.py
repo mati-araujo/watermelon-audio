@@ -51,7 +51,7 @@ import unittest
 AQUI = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(AQUI)
 FUENTE = os.environ.get("GATE_STUBS_FUENTE") or REPO
-BAJO_PRUEBA = ("scripts/gate.sh", "scripts/build-harness.sh", "audio/build.gradle.kts")
+BAJO_PRUEBA = ("scripts/gate.sh", "scripts/build-harness.sh", "audio/build.gradle.kts", "scripts/gate-attestation.py")
 AJENO = "00000000-0000-4000-8000-0000000000AA"
 CELDAS = ("build", "ios", "cpp-tests-macos", "windows-cross")
 CAROS = ("gradlew", "build-ios.sh", "build-harness.sh", "run-cpp-tests.sh", "windows-cross/check.py")
@@ -570,7 +570,8 @@ class Clon:
         return {"STUB_PINS": ruta}
 
     def caros(self):
-        return [l["clave"] for l in self.llamadas() if l["clave"] in CAROS]
+        """Los pasos caros que corrieron (`gradlew --version` es observar el toolchain, no una celda)."""
+        return [l["clave"] for l in self.llamadas() if l["clave"] in CAROS and l["argv"] != ["--version"]]
 
     # --- correr
     def env(self, **extra):
@@ -1209,6 +1210,19 @@ class TestAfectados(BaseAtestacion):
         self.assertNotEqual(0, r.rc)
         self.assertEqual((texto, head), (c.texto_doc(), c.head()), "escribió (o borró) con deriva")
 
+    def test_el_digest_de_cada_celda_se_re_chequea_aunque_el_viejo_no_se_mueva_AC_074_4(self):
+        # El contrato del afinador es prosa para el digest viejo, pero para el filtro es de cpp-tests-macos y windows-cross;
+        # commitearlo a mitad de la corrida deja el árbol limpio y el digest viejo igual: sólo el de cada celda lo ve.
+        c = self.rama(CPP_NUEVO)
+        antes = c.texto_doc()
+        c.plan("gradlew", "testDebugUnitTest",
+               "sh:echo nota >> docs/tuner/accuracy_contract.md && git add -A && git commit -qm nota")
+        r = c.correr("--afectados")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertIn("SIN atestacion", r.salida)
+        self.assertIn("el digest de una celda cambio", r.salida)
+        self.assertEqual(antes, c.texto_doc(), "atestó sobre un digest de celda que ya no era el de arranque")
+
     def test_una_base_inexistente_corre_todas_AC_074_4(self):
         c = self.rama(HARNESS_NUEVO)
         r = c.correr("--afectados", "no-existe/esta-base")
@@ -1274,6 +1288,34 @@ class TestAfectados(BaseAtestacion):
         self.assertEqual(head, c.head())
         self.assertEqual(["build", "ios"], self.celdas(c))
         self.assertEqual(" M .github/local-gate.json", c.sh("git status --porcelain").stdout.rstrip("\n"))
+
+    def test_un_plan_roto_vacio_o_con_rc_distinto_de_cero_corre_todas_AC_074_4(self):
+        casos = [("rc 3", "    raise ErrorInterno('plan roto')\n"), ("vacío", "    return '', 0\n"),
+                 ("ilegible", "    return 'esto no es un plan\\n', 0\n"), ("incompleto", "    return 'ios\\tcorrer\\tsolo una\\n', 0\n")]
+        for nombre, cuerpo in casos:
+            with self.subTest(plan=nombre):
+                c = self.rama(HARNESS_NUEVO)
+                ruta = os.path.join(c.raiz, "scripts/gate-attestation.py")
+                texto = _leer(ruta)
+                roto = texto.replace("def cmd_plan(a):\n", "def cmd_plan(a):\n" + cuerpo, 1)
+                self.assertNotEqual(texto, roto)
+                c.cambiar({"scripts/gate-attestation.py": roto})
+                r = c.correr("--afectados")
+                self.assertEqual(0, r.rc, r.salida[-3000:])
+                self.assertEqual(["build", "cpp-tests-macos", "ios", "windows-cross"], self.celdas(c), "un plan roto tiene que correr todas")
+                self.assertIn("el plan no se pudo leer", r.salida)
+
+    def test_un_documento_que_no_cambia_ni_se_escribe_ni_se_enmienda_AC_074_4(self):
+        c = self.rama(CPP_NUEVO)
+        c.plan("run-cpp-tests.sh", "", "fail")
+        r1 = c.correr("--afectados")
+        self.assertNotEqual(0, r1.rc)
+        texto, head = c.texto_doc(), c.head()
+        r2 = c.correr("--afectados")
+        self.assertNotEqual(0, r2.rc)
+        self.assertIn("el documento no cambia", r2.salida)
+        self.assertNotIn("commiteada", r2.salida)
+        self.assertEqual((texto, head), (c.texto_doc(), c.head()))
 
     def test_con_bash_32_AC_074_4(self):
         for bash in BASHES:
@@ -1382,22 +1424,21 @@ class TestEstado(BaseAtestacion):
         antes = len(c.llamadas())
         r = c.correr("--estado")
         self.assertEqual(0, r.rc, r.salida)
-        lineas = [l for l in r.salida.splitlines() if re.match(r"^[a-z-]+: ", l)]
+        lineas = [l for l in r.salida.splitlines() if re.match(r"^[a-z-]+: ", l) and not l.startswith("aviso")]
         self.assertEqual(list(OCHO), [l.split(":")[0] for l in lineas])
         estados = {l.split(": ")[0]: l.split(": ")[1] for l in lineas}
         self.assertEqual("atestada", estados["build"])
         self.assertEqual("atestada", estados["ios"])
         self.assertEqual("no-afectada", estados["cpp-tests-macos"])
         self.assertEqual((texto, head), (c.texto_doc(), c.head()))
-        self.assertEqual(antes, len(c.llamadas()), "--estado llamó a una herramienta")
-        self.assertEqual([], c.llamadas("gradlew") + c.llamadas("xcodebuild") + c.llamadas("xcrun"))
+        self.assertEqual([], c.llamadas()[antes:], "--estado llamó a una herramienta (Gradle, xcodebuild, xcrun...)")
         self.assertEqual(" M README.md", c.sh("git status --porcelain").stdout.rstrip("\n"), "--estado escribió")
 
     def test_estado_sin_atestacion_nombra_lo_pendiente_AC_074_8(self):
         c = self.rama(CPP_NUEVO)
         r = c.correr("--estado")
         self.assertEqual(0, r.rc, r.salida)
-        estados = dict(l.split(": ", 2)[:2] for l in r.salida.splitlines() if re.match(r"^[a-z-]+: ", l))
+        estados = dict(l.split(": ", 2)[:2] for l in r.salida.splitlines() if re.match(r"^[a-z-]+: ", l) and not l.startswith("aviso"))
         for celda in ("ios", "cpp-tests-macos", "windows-cross"):
             self.assertEqual("pendiente", estados[celda])
         self.assertEqual("falta", estados["build"])

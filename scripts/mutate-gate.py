@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ============================================================================
-# Los mutantes de gate.sh, build-harness.sh y del `device` de Gradle (REQ-074 S2: AC-074.2 y
-# AC-074.12).
+# Los mutantes de gate.sh, build-harness.sh, del `device` de Gradle y de lo que gate-attestation.py hace
+# visible en gate.sh (REQ-074 S2: AC-074.2, .4, .5, .8 y .12).
 #
 #   python3 scripts/mutate-gate.py [--lista]
 #
@@ -26,6 +26,7 @@ AQUI = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(AQUI)
 TEST = os.path.join(AQUI, "test-gate-stubs.py")
 GATE, HARNESS, KTS = "scripts/gate.sh", "scripts/build-harness.sh", "audio/build.gradle.kts"
+ATT = "scripts/gate-attestation.py"
 TIMEOUT = 1500
 TRABAJADORES = 3
 
@@ -35,6 +36,12 @@ AUD = "TestAuditoria."
 ARBOL = "TestArbolLimpio."
 HARN = "TestBuildHarness."
 EST = "TestEstaticos."
+AFE = "TestAfectados."
+CMP = "TestCorridaCompleta."
+SUI = "TestSuiteMacos."
+ESD = "TestEstado."
+USO = "TestUso."
+RES = "TestResolver."
 
 
 class ErrorDelCorredor(Exception):
@@ -44,7 +51,7 @@ class ErrorDelCorredor(Exception):
 # (guarda, mutante, archivo, [(ancla, reemplazo)], [tests que lo cazan])
 MUTANTES = [
     ("sin `shutdown all` (AC-074.12)", "`shutdown all` de vuelta", GATE,
-     [("    sim_orphans\nfi\n", "    sim_orphans\n    xcrun simctl shutdown all >/dev/null 2>&1\nfi\n")],
+     [("    if [ \"$c\" = ios ]; then sim_orphans; fi\n", "    if [ \"$c\" = ios ]; then sim_orphans; xcrun simctl shutdown all >/dev/null 2>&1; fi\n")],
      [EST + "test_gate_y_harness_no_apagan_ni_matan_simuladores_ajenos_AC_074_12",
       SIM + "test_en_rojo_el_propio_no_existe_AC_074_12"]),
     ("sin `killall` del servicio (AC-074.12)", "`killall` de vuelta en el reintento", GATE,
@@ -117,11 +124,133 @@ MUTANTES = [
     ("Gradle toma el device de una propiedad (AC-074.12)", "la propiedad no llega al device", KTS,
      [("        device.set(udid)\n", "")],
      [EST + "test_gradle_toma_el_device_de_una_propiedad_AC_074_12"]),
+
+    # --- la atestación por celda (AC-074.3 a .5 y .8) ---
+    ("una celda roja no frena a las demás (D42)", "una roja corta a las demás", GATE,
+     [('            correr|correr-sin-atestar) run_cell "$c" ;;', '            correr|correr-sin-atestar) [ "$RC" -eq 0 ] && run_cell "$c" ;;')],
+     [AFE + "test_una_roja_da_rc_distinto_de_cero_y_las_otras_se_atestan_AC_074_4",
+      AFE + "test_guardrails_rojos_atestan_las_verdes_y_dejan_los_campos_viejos_AC_074_4"]),
+    ("una celda roja da rc distinto de 0 (AC-074.4)", "la celda roja no cambia el rc", GATE,
+     [("        printf '%s\\trojo\\n' \"$c\" >> \"$CELDAS_FILE\"\n        RC=1\n", "        printf '%s\\trojo\\n' \"$c\" >> \"$CELDAS_FILE\"\n")],
+     [AFE + "test_una_roja_da_rc_distinto_de_cero_y_las_otras_se_atestan_AC_074_4"]),
+    ("una celda roja borra su entrada (D42)", "celda roja que conserva su entrada", GATE,
+     [("            rojo)  printf '\"%s\":{\"resultado\":\"rojo\"}' \"$c\" ;;", "            rojo)  printf '\"%s\":{\"resultado\":\"no-corrida\"}' \"$c\" ;;")],
+     [AFE + "test_una_roja_borra_su_entrada_previa_y_deja_los_campos_viejos_AC_074_4"]),
+    ("lo que no corrió no se atesta (D36)", "campos viejos y entradas por una corrida parcial que declara verdes las no corridas", GATE,
+     [("            *)     printf '\"%s\":{\"resultado\":\"no-corrida\"}' \"$c\" ;;",
+       "            *)     printf '\"%s\":{\"resultado\":\"verde\",\"segundos\":1,\"versiones\":%s}' \"$c\" \"$(cat \"$WORK_DIR/versiones.json\")\" ;;")],
+     [AFE + "test_una_rama_que_solo_toca_harness_corre_guardrails_build_e_ios_AC_074_4"]),
+    ("los campos viejos sólo con guardrails verdes (D36)", "guardrails rojos declarados verdes", GATE,
+     [("    if ! gate_guardrails; then GUARD=rojo; RC=1; nota_fallo; fi", "    if ! gate_guardrails; then RC=1; nota_fallo; fi")],
+     [AFE + "test_guardrails_rojos_atestan_las_verdes_y_dejan_los_campos_viejos_AC_074_4"]),
+    ("los guardrails corren siempre (AC-074.4)", "--afectados sin guardrails", GATE,
+     [("    if ! gate_guardrails; then GUARD=rojo; RC=1; nota_fallo; fi", "    GUARD=verde")],
+     [AFE + "test_una_rama_que_solo_toca_harness_corre_guardrails_build_e_ios_AC_074_4"]),
+    ("--only nunca atesta (D44)", "--only verde también registra", GATE,
+     [('if [ "$MODE" != only ] || [ "$(resultado_celda "$ONLY")" = rojo ]; then', "if true; then")],
+     [AFE + "test_only_verde_no_atesta_ni_enmienda_AC_074_4"]),
+    ("--only no enmienda (D44)", "--only rojo enmienda", GATE,
+     [("    if [ \"$MODE\" = only ]; then\n        printf '  (--only: la entrada vigente de %s se borro del archivo; no se commitea)\\n' \"$ONLY\"\n    elif [ \"$DO_AMEND\" -eq 1 ]; then",
+       "    if false; then\n        :\n    elif [ \"$DO_AMEND\" -eq 1 ]; then")],
+     [AFE + "test_only_rojo_borra_su_entrada_vigente_y_lo_dice_AC_074_4"]),
+    ("--only rojo borra sólo con el árbol limpio (D44)", "borra con árbol sucio", GATE,
+     [('        if [ "$ARRANCO_LIMPIO" -ne 1 ]; then\n', '        if false; then\n'),
+      ('        elif [ -n "$DIRT" ]; then\n            DRIFT="el arbol de trabajo se ensucio MIENTRAS corria la celda"', '        elif false; then\n            DRIFT="el arbol de trabajo se ensucio MIENTRAS corria la celda"')],
+     [AFE + "test_only_rojo_con_arbol_sucio_no_toca_la_atestacion_AC_074_4"]),
+    ("con deriva no se escribe nada (D42)", "escribir con deriva", GATE,
+     [('    if [ -n "$DRIFT" ]; then\n        ATT_MOTIVO="$DRIFT"', '    if false; then\n        ATT_MOTIVO="$DRIFT"')],
+     [AFE + "test_deriva_a_mitad_de_la_corrida_no_escribe_nada_AC_074_4",
+      AFE + "test_una_deriva_tampoco_borra_la_entrada_de_una_roja_AC_074_4"]),
+    ("el digest de cada celda se re-chequea (D42)", "deriva por celda ignorada", GATE,
+     [('    if [ "$reg_rc" -eq 1 ]; then', "    if false; then")],
+     [AFE + "test_el_digest_de_cada_celda_se_re_chequea_aunque_el_viejo_no_se_mueva_AC_074_4"]),
+    ("si registrar falla es rojo y no se escribe (AC-074.4)", "rc de registrar ignorado", GATE,
+     [('    elif [ "$reg_rc" -ne 0 ]; then', "    elif false; then")],
+     [AFE + "test_si_registrar_falla_es_rojo_y_no_escribe_AC_074_4"]),
+    ("un documento que no cambia no se enmienda (AC-074.4)", "siempre se reescribe y se enmienda", GATE,
+     [('    if [ -f "$ATTESTATION" ] && cmp -s "$WORK_DIR/nuevo.json" "$ATTESTATION"; then', "    if false; then")],
+     [AFE + "test_un_documento_que_no_cambia_ni_se_escribe_ni_se_enmienda_AC_074_4"]),
+    ("--no-amend no commitea (AC-074.4)", "--no-amend enmienda igual", GATE,
+     [('    elif [ "$DO_AMEND" -eq 1 ]; then', "    elif true; then")],
+     [AFE + "test_no_amend_escribe_y_no_commitea_AC_074_4"]),
+    ("un plan roto corre todas las celdas (AC-074.4)", "plan roto = ninguna celda", GATE,
+     [("printf '%s\\tcorrer\\tel plan no se pudo leer\\n'", "printf '%s\\tno-afectada\\tel plan no se pudo leer\\n'")],
+     [AFE + "test_un_plan_roto_vacio_o_con_rc_distinto_de_cero_corre_todas_AC_074_4"]),
+    ("un plan que no cierra no vale (AC-074.4)", "plan sin validar", GATE,
+     [("plan_valido() {\n", "plan_valido() {\n    return 0\n")],
+     [AFE + "test_un_plan_roto_vacio_o_con_rc_distinto_de_cero_corre_todas_AC_074_4"]),
+    ("--afectados no repite lo vigente (AC-074.4)", "--afectados corre todo como la completa", GATE,
+     [('    [ "$MODE" = completa ] && args+=(--todas)', "    args+=(--todas)")],
+     [AFE + "test_segunda_corrida_todo_vigente_no_corre_celdas_ni_enmienda_AC_074_4"]),
+    ("la completa no mira la vigencia (AC-074.4)", "la completa salta lo vigente", GATE,
+     [('    [ "$MODE" = completa ] && args+=(--todas)', "    :")],
+     [CMP + "test_la_completa_corre_las_cuatro_sin_mirar_la_vigencia_AC_074_4"]),
+    ("una celda sin herramienta no frena a las demás y la completa da rc 1 (D43)", "completa sin herramienta con rc 0", GATE,
+     [('                [ "$MODE" = completa ] && INCOMPLETA=1 ;;', "                : ;;")],
+     [CMP + "test_completa_sin_una_herramienta_es_rc_1_y_deja_los_campos_viejos_AC_074_4"]),
+    ("las versiones observadas llegan al plan (D43)", "ios_sdk siempre vacío", GATE,
+     [('"$(json_str "$IOS_SDK_V")"', '"$(json_str "")"')],
+     [AFE + "test_una_rama_que_solo_toca_harness_corre_guardrails_build_e_ios_AC_074_4"]),
+    ("un pin propio distinto corre y no se atesta (D43)", "la celda con pin propio distinto no corre", GATE,
+     [('            correr|correr-sin-atestar) run_cell "$c" ;;', '            correr) run_cell "$c" ;;')],
+     [AFE + "test_un_pin_de_otra_celda_no_frena_y_uno_propio_si_AC_074_4"]),
+    ("el árbol tiene que estar limpio (AC-074.4)", "--afectados sobre un árbol sucio", GATE,
+     [('if [ "$MODE" != only ] && [ -n "$(git status --porcelain --untracked-files=normal)" ]; then', "if false; then")],
+     [AFE + "test_arbol_sucio_no_corre_nada_AC_074_4"]),
+    ("el simulador se crea sólo si ios corre (AC-074.4)", "simulador creado por cualquier celda", GATE,
+     [('    if [ "$c" = ios ]; then sim_orphans; fi', "    sim_orphans; new_simulator")],
+     [AFE + "test_el_simulador_se_crea_solo_si_ios_corre_AC_074_4"]),
+    ("--estado no observa el toolchain ni llama a Gradle (AC-074.8)", "--estado que llama a Gradle", GATE,
+     [('if [ "$MODE" = estado ]; then\n    exec python3', 'if [ "$MODE" = estado ]; then\n    ./gradlew --version >/dev/null 2>&1\n    exec python3')],
+     [ESD + "test_estado_imprime_las_ocho_celdas_y_no_toca_nada_AC_074_8"]),
+    ("los modos son excluyentes (AC-074.4)", "--only con --afectados", GATE,
+     [('pedir_modo() { [ "$MODE" = completa ] || uso "los modos son excluyentes: $MODE y $1"; MODE="$1"; }', 'pedir_modo() { MODE="$1"; }')],
+     [USO + "test_las_combinaciones_sin_sentido_son_rc_2_y_no_corren_nada_AC_074_4"]),
+    ("los sanitizers sólo van con la completa (AC-074.4)", "--estado con --with-sanitizers", GATE,
+     [('[ "$DO_SANITIZERS" -eq 1 ] && [ "$MODE" != completa ] && uso "--with-sanitizers sólo va con la corrida completa"', ":")],
+     [USO + "test_las_combinaciones_sin_sentido_son_rc_2_y_no_corren_nada_AC_074_4"]),
+    ("--no-amend sólo donde hay amend (AC-074.4)", "--no-amend con --only", GATE,
+     [('if [ "$NO_AMEND_PEDIDO" -eq 1 ] && [ "$MODE" != completa ] && [ "$MODE" != afectados ]; then', "if false; then")],
+     [USO + "test_las_combinaciones_sin_sentido_son_rc_2_y_no_corren_nada_AC_074_4"]),
+    ("la ayuda nombra los modos (AC-074.4)", "la ayuda sin --afectados", GATE,
+     [("#   bash scripts/gate.sh --afectados [base]  # guardrails", "#   bash scripts/gate.sh --nada [base]  # guardrails")],
+     [USO + "test_la_ayuda_nombra_los_modos_AC_074_4"]),
+    ("el LastTest.log es el de esta corrida (D40)", "no se borra el log viejo", GATE,
+     [('    rm -f "$LASTTEST_LOG"\n', "")],
+     [SUI + "test_el_log_tiene_que_ser_el_de_esta_corrida_AC_074_4"]),
+    ("el log se cruza con el resumen de ctest (D40)", "salteados sin --resumen", GATE,
+     [(' --resumen "$TRAZA_DIR/suite.out"', "")],
+     [SUI + "test_si_el_log_y_el_resumen_no_cierran_la_celda_es_roja_AC_074_4"]),
+    ("sin los salteados la celda es roja (D40)", "salteados que no frena la celda", GATE,
+     [("    step cpp-tests-macos salteados salteados_cmd || return 1", "    step cpp-tests-macos salteados salteados_cmd")],
+     [SUI + "test_si_el_log_y_el_resumen_no_cierran_la_celda_es_roja_AC_074_4"]),
+    ("sin el sf3 obtenible la celda es roja (D40)", "sf3 que no frena la celda", GATE,
+     [("    step cpp-tests-macos sf3      sf3_cmd || return 1", "    step cpp-tests-macos sf3      sf3_cmd")],
+     [SUI + "test_si_no_se_puede_obtener_el_sf3_la_celda_es_roja_AC_074_4"]),
+    ("la entrada de cpp-tests-macos lleva sus extras (D40)", "extra sin el sf3", GATE,
+     [(""",\"sf3\":%s}' \\\n        \"$(tr -d '\\n' < \"$TRAZA_DIR/salteados.json\" | sed -e 's/^{//' -e 's/}[[:space:]]*$//')\" \\\n        \"$(tr -d '\\n' < \"$TRAZA_DIR/sf3.json\")\"""",
+       """,\"sf3\":%s}' \\\n        \"$(tr -d '\\n' < \"$TRAZA_DIR/salteados.json\" | sed -e 's/^{//' -e 's/}[[:space:]]*$//')\" \\\n        null""")],
+     [SUI + "test_con_el_sf3_la_entrada_guarda_su_sha256_y_de_donde_salio_nunca_la_ruta_AC_074_4"]),
+    ("resolver deja el archivo en el índice (AC-074.5)", "resolver sin `git add`", GATE,
+     [('escribir_atestacion "$RES_OUT" && git add "$ATTESTATION" || {', 'escribir_atestacion "$RES_OUT" || {')],
+     [RES + "test_conserva_lo_que_prueba_el_arbol_resultante_y_queda_solo_commitear_AC_074_5"]),
+    ("resolver no commitea (AC-074.5)", "resolver que termina el merge", GATE,
+     [("No se commitea: termina el merge con `git commit`.\\n' \"$ATTESTATION\"\n", "No se commitea: termina el merge con `git commit`.\\n' \"$ATTESTATION\"\n    git commit -q --no-edit\n")],
+     [RES + "test_conserva_lo_que_prueba_el_arbol_resultante_y_queda_solo_commitear_AC_074_5"]),
+    ("resolver que se niega no toca nada (AC-074.5)", "resolver que escribe aunque se niegue", GATE,
+     [('    if ! python3 scripts/gate-attestation.py resolver > "$RES_OUT"; then', "    if false; then")],
+     [RES + "test_con_otro_conflicto_se_niega_y_no_toca_nada_AC_074_5"]),
+    ("resolver exige que la atestación sea el único conflicto (AC-074.5)", "`resolver` que no mira otros conflictos", ATT,
+     [("    otros = sorted(conflictos - {ATESTACION})\n", "    otros = []\n")],
+     [RES + "test_con_otro_conflicto_se_niega_y_no_toca_nada_AC_074_5"]),
+    ("resolver sólo corre en pleno merge (AC-074.5)", "`resolver` sin merge en curso", ATT,
+     [("    if not merge_heads:\n", "    if False:\n")],
+     [RES + "test_sin_merge_en_curso_se_niega_y_no_toca_nada_AC_074_5"]),
 ]
 
 
 def preparar(destino, fuente):
-    for rel in (GATE, HARNESS, KTS):
+    for rel in (GATE, HARNESS, KTS, ATT):
         origen = os.path.join(fuente, rel)
         os.makedirs(os.path.dirname(os.path.join(destino, rel)), exist_ok=True)
         shutil.copy2(origen, os.path.join(destino, rel))
