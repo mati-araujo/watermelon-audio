@@ -1,15 +1,27 @@
 #!/usr/bin/env bash
 # ============================================================================
-# EL punto de entrada del gate local. Corre en esta maquina exactamente lo que
-# el CI iba a correr en los jobs `ios`, `build` y `cpp-tests-macos`, y si todo
-# da verde deja una atestacion verificable en .github/local-gate.json para que
-# el CI no repita el trabajo.
+# EL punto de entrada del gate local. Corre en esta maquina lo que el CI iba a
+# correr en los jobs `ios`, `build` y `cpp-tests-macos` (y `windows-cross`), y deja
+# una atestacion POR CELDA en .github/local-gate.json para que el CI no repita el trabajo.
 #
-#   bash scripts/gate.sh                     # el gate completo + atestacion
-#   bash scripts/gate.sh --only ios          # un solo gate, SIN atestar (iterar)
+#   bash scripts/gate.sh                     # los guardrails y las cuatro celdas, sin mirar la vigencia
+#   bash scripts/gate.sh --afectados [base]  # guardrails + las celdas afectadas respecto de `base`
+#                                            # (default origin/master) que no esten vigentes
+#   bash scripts/gate.sh --estado [base]     # una linea por celda; no corre ni escribe nada
+#   bash scripts/gate.sh --resolver-atestacion  # en pleno merge: deja en el indice la atestacion que prueba el arbol
+#   bash scripts/gate.sh --only ios          # una sola celda, SIN atestar (iterar)
 #   bash scripts/gate.sh --only windows-cross  # compila el arbol para Windows (MinGW), sin atestar
-#   bash scripts/gate.sh --with-sanitizers   # + ASan/UBSan local (opt-in)
-#   bash scripts/gate.sh --no-amend          # escribe la atestacion, no commitea
+#   bash scripts/gate.sh --with-sanitizers   # la completa + ASan/UBSan local (opt-in)
+#   bash scripts/gate.sh --no-amend          # escribe la atestacion, no commitea (completa y --afectados)
+# Una combinacion sin sentido (--only con --afectados, --estado con --with-sanitizers...) sale con rc 2.
+#
+# LA ATESTACION ES POR CELDA (AC-074.3 a .5): scripts/gate-attestation.py arma el digest de cada celda, el plan
+# de la corrida y el documento; este script corre, mide y escribe (tmp + mv). Toda corrida que no es `--only`
+# atesta lo que dio verde, tambien si otra celda o los guardrails dieron rojo; una celda roja borra su entrada.
+# Una celda sin herramienta no corre («no corrido: falta X», rc 1 en la completa, rc 0 en --afectados); con un pin
+# propio distinto corre y no se atesta. Los campos viejos (`digest`, `gates`, `versions`) los mueve SOLO una
+# corrida con los guardrails y las cuatro celdas verdes y todos los pins al dia. `--only` no atesta ni enmienda;
+# si su celda da rojo con el arbol limpio y sin deriva, borra su entrada vigente.
 #
 # GATE_TIMINGS_FILE=<archivo>: si esta definida, cada paso AGREGA una linea
 #   fecha<TAB>sha<TAB>gate:paso<TAB>segundos<TAB>rc
@@ -73,15 +85,40 @@ SIM_STEP_TIMEOUT=600     # 10 min a cada paso que toca el simulador
 
 DO_SANITIZERS=0
 DO_AMEND=1
+NO_AMEND_PEDIDO=0
+MODE=completa        # completa | only | afectados | estado | resolver
 ONLY=""
+BASE="origin/master"
+CELDAS_LOCALES="cpp-tests-macos windows-cross ios build"    # el orden en que corren
+
+uso() {
+    [ -n "${1:-}" ] && printf '%s\n' "$1" >&2
+    printf 'uso: %s [--afectados [base] | --estado [base] | --resolver-atestacion | --only ios|build|cpp-tests-macos|windows-cross]\n' "$0" >&2
+    printf '          [--with-sanitizers] [--no-amend]   (-h: la ayuda)\n' >&2
+    exit 2
+}
+
+pedir_modo() { [ "$MODE" = completa ] || uso "los modos son excluyentes: $MODE y $1"; MODE="$1"; }
+
+# Una base opcional: el argumento que sigue, si no es otra opcion.
+base_opcional() {
+    BASE_ARGS=1
+    if [ "${2:-}" != "" ] && [ "${2#-}" = "$2" ]; then BASE="$2"; BASE_ARGS=2; fi
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --only)            ONLY="${2:-}"; shift 2 ;;
-        --with-sanitizers) DO_SANITIZERS=1; shift ;;
-        --no-amend)        DO_AMEND=0; shift ;;
-        -h|--help)         sed -n '2,30p' "$0"; exit 0 ;;
-        *) printf 'uso: %s [--only ios|build|cpp-tests-macos|windows-cross] [--with-sanitizers] [--no-amend]\n' "$0" >&2; exit 2 ;;
+        --only)
+            pedir_modo only
+            [ -n "${2:-}" ] || uso "--only pide una celda"
+            ONLY="$2"; shift 2 ;;
+        --afectados)           pedir_modo afectados; base_opcional "$@"; shift "$BASE_ARGS" ;;
+        --estado)              pedir_modo estado; base_opcional "$@"; shift "$BASE_ARGS" ;;
+        --resolver-atestacion) pedir_modo resolver; shift ;;
+        --with-sanitizers)     DO_SANITIZERS=1; shift ;;
+        --no-amend)            DO_AMEND=0; NO_AMEND_PEDIDO=1; shift ;;
+        -h|--help)             awk 'NR > 1 { if ($0 !~ /^#/) exit; print }' "$0"; exit 0 ;;
+        *) uso "argumento desconocido: $1" ;;
     esac
 done
 
@@ -89,6 +126,37 @@ case "$ONLY" in
     ""|ios|build|cpp-tests-macos|windows-cross) ;;
     *) printf 'gate desconocido: %s (ios | build | cpp-tests-macos | windows-cross)\n' "$ONLY" >&2; exit 2 ;;
 esac
+[ "$DO_SANITIZERS" -eq 1 ] && [ "$MODE" != completa ] && uso "--with-sanitizers sólo va con la corrida completa"
+if [ "$NO_AMEND_PEDIDO" -eq 1 ] && [ "$MODE" != completa ] && [ "$MODE" != afectados ]; then
+    uso "--no-amend sólo va con la corrida completa o con --afectados"
+fi
+
+# --estado y --resolver-atestacion no corren ningun gate: ni observan el toolchain ni llaman a Gradle.
+# Una sola implementacion (gate-attestation.py); aca solo se escribe el archivo, con tmp + mv.
+if [ "$MODE" = estado ]; then
+    exec python3 scripts/gate-attestation.py estado --base "$BASE"
+fi
+
+# Escribe el documento `$1` en la atestacion con tmp + mv: nunca queda a medio escribir.
+escribir_atestacion() {
+    local tmp="$ATTESTATION.tmp.$$"
+    if cp "$1" "$tmp" && mv -f "$tmp" "$ATTESTATION"; then return 0; fi
+    rm -f "$tmp"
+    return 1
+}
+
+if [ "$MODE" = resolver ]; then
+    # En pleno merge el arbol esta sucio por definicion: no hay precondicion de arbol limpio.
+    RES_OUT="$(mktemp "${TMPDIR:-/tmp}/wma-gate-resolver.XXXXXX")"
+    trap 'rm -f "$RES_OUT"' EXIT
+    if ! python3 scripts/gate-attestation.py resolver > "$RES_OUT"; then
+        printf 'resolver: se niega; no se toco nada.\n' >&2
+        exit 1
+    fi
+    escribir_atestacion "$RES_OUT" && git add "$ATTESTATION" || { printf 'resolver: no se pudo escribir %s\n' "$ATTESTATION" >&2; exit 1; }
+    printf '\n%s resuelta y agregada al indice. No se commitea: termina el merge con `git commit`.\n' "$ATTESTATION"
+    exit 0
+fi
 
 # --- infraestructura -------------------------------------------------------
 
@@ -97,10 +165,16 @@ STEP_FILE="$(mktemp "${TMPDIR:-/tmp}/wma-gate.XXXXXX")"
 HEARTBEAT_PID=""
 FAILED_STEP=""
 LAST_RC=0
+RC=0
 STEP_LIMIT=""
 CLEANING=0
 LOG_DIR="${TMPDIR:-/tmp}"
-TRAZA_DIR=""
+# Todo lo que la corrida arma (versiones observadas, plan, corrida, traza de la suite) vive aca, FUERA del repo.
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wma-gate-work.XXXXXX")"
+TRAZA_DIR="$WORK_DIR/traza"
+PLAN_FILE="$WORK_DIR/plan.tsv"
+CELDAS_FILE="$WORK_DIR/celdas.tsv"     # celda<TAB>verde|rojo, una por celda que corrio
+PALABRAS_FILE="$WORK_DIR/palabras.tsv" # celda<TAB>lo que el resumen dice de ella
 
 # El simulador PROPIO (AC-074.12). El gate no toca ninguno que no haya creado el: otras sesiones
 # comparten esta maquina y sus simuladores no son nuestros. El nombre lleva el pid y algo unico para
@@ -162,7 +236,7 @@ cleanup() {
     HEARTBEAT_PID=""
     delete_own_sim
     rm -f "$STEP_FILE" "$RESULTS"
-    [ -n "$TRAZA_DIR" ] && rm -rf "$TRAZA_DIR"
+    rm -rf "$WORK_DIR"
     exit "$rc"
 }
 trap cleanup EXIT
@@ -292,7 +366,7 @@ hidden_changes() {
     git ls-files -v | awk '/^[a-zS] / { print "  " $0 }'
 }
 
-if [ -z "$ONLY" ] && [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
+if [ "$MODE" != only ] && [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
     cat >&2 <<'EOF'
 El arbol de trabajo no esta limpio.
 
@@ -306,7 +380,7 @@ EOF
     exit 1
 fi
 
-if [ -z "$ONLY" ] && [ -n "$(hidden_changes)" ]; then
+if [ "$MODE" != only ] && [ -n "$(hidden_changes)" ]; then
     cat >&2 <<'EOF'
 Hay archivos con skip-worktree o assume-unchanged: `git status` no los ve, y cuentan como
 arbol sucio. El digest sale del INDICE y los gates compilan el ARBOL; con un archivo asi
@@ -317,15 +391,19 @@ EOF
     exit 1
 fi
 
-# El digest de ARRANQUE. Se captura en el mismo instante que la precondicion de
-# arriba —y por eso vive pegado a ella— porque es contra esto que se re-chequea
-# al final, antes de atestar. El porque entero esta en el bloque "atestacion".
-DIGEST_T0=""
-[ -z "$ONLY" ] && DIGEST_T0="$(python3 scripts/gate-digest.py 2>/dev/null)"
+# `--only` no exige arbol limpio, pero su celda sólo borra su entrada si el arbol estaba limpio al arrancar.
+ARRANCO_LIMPIO=0
+if [ -z "$(git status --porcelain --untracked-files=normal)" ] && [ -z "$(hidden_changes)" ]; then ARRANCO_LIMPIO=1; fi
 
-# Versiones de herramienta observadas. Se comparan contra los pins ANTES de
-# gastar un minuto: si el toolchain derivo, el gate corre igual pero no atesta,
-# y es mejor saberlo ahora que en 6 minutos.
+# Los digests de ARRANQUE: el de cada celda (gate-attestation.py) y el viejo. Se capturan en el mismo instante
+# que la precondicion de arriba —y por eso viven pegados a ella— porque es contra esto que se re-chequea al
+# final, antes de atestar. El porque entero esta en el bloque "atestacion".
+DIGEST_T0=""
+START_DIGESTS="$(python3 scripts/gate-attestation.py digest 2>/dev/null)" || START_DIGESTS=""
+[ "$MODE" != only ] && DIGEST_T0="$(python3 scripts/gate-digest.py 2>/dev/null)"
+
+# Versiones de herramienta observadas. Una herramienta ausente da una version vacia: la celda que la usa no
+# corre (D43). Lo que se compara con los pins de CADA celda lo decide `gate-attestation.py plan`.
 observe_versions() {
     XCODE_V="$(xcodebuild -version 2>/dev/null | tr '\n' ' ' | sed -E 's/Xcode ([^ ]+) Build version ([^ ]+).*/\1 (\2)/')"
     CLANG_V="$(xcrun clang --version 2>/dev/null | head -1)"
@@ -341,45 +419,42 @@ rs=[r["version"] for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iO
 print(sorted(rs, key=lambda v: [int(x) for x in v.split(".")])[-1] if rs else "")' 2>/dev/null)"
 }
 
-check_pins() {
-    python3 - "$PINS" "$XCODE_V" "$CLANG_V" "$IOS_SDK_V" "$SIM_RUNTIME_V" "$CMAKE_V" "$NINJA_V" "$JVM_V" "$MINGW_V" <<'PY'
-import json, sys
-pins = json.load(open(sys.argv[1]))
-keys = ["xcode", "clang", "ios_sdk", "simulator_runtime", "cmake", "ninja", "launcher_jvm", "mingw_w64_gcc"]
-bad = []
-for key, got in zip(keys, sys.argv[2:]):
-    want = pins.get(key, "")
-    if got != want:
-        bad.append(f"  {key}:\n    pin      = {want!r}\n    observado= {got!r}")
-if bad:
-    print("El toolchain local no coincide con " + sys.argv[1] + ":", file=sys.stderr)
-    print("\n".join(bad), file=sys.stderr)
-    sys.exit(1)
-PY
+json_str() { printf '%s' "$1" | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+versiones_json() {
+    printf '{"xcode":"%s","clang":"%s","ios_sdk":"%s","simulator_runtime":"%s","cmake":"%s","ninja":"%s","launcher_jvm":"%s","mingw_w64_gcc":"%s"}' \
+        "$(json_str "$XCODE_V")" "$(json_str "$CLANG_V")" "$(json_str "$IOS_SDK_V")" "$(json_str "$SIM_RUNTIME_V")" \
+        "$(json_str "$CMAKE_V")" "$(json_str "$NINJA_V")" "$(json_str "$JVM_V")" "$(json_str "$MINGW_V")"
 }
 
-if [ "$ONLY" = "windows-cross" ]; then
-    # Corre tambien en un contenedor, donde el resto del toolchain no existe (y `./gradlew
-    # --version` intentaria bajar Gradle); check.py valida SU compilador contra el pin.
-    # --only no atesta, asi que no hay nada que proteger.
-    PINS_OK=0
-    printf '  toolchain: lo valida windows-cross/check.py contra %s\n' "$PINS"
-elif { observe_versions; check_pins; }; then
-    PINS_OK=1
-    printf '  toolchain: coincide con %s\n' "$PINS"
-else
-    PINS_OK=0
-    cat >&2 <<'EOF'
+digests_json() {
+    printf '%s\n' "$START_DIGESTS" | awk -F'\t' 'BEGIN { printf "{" } NF == 2 { printf "%s\"%s\":\"%s\"", (n++ ? "," : ""), $1, $2 } END { printf "}" }'
+}
 
-  El gate va a correr igual, pero NO va a emitir atestacion: una prueba que
-  dice "verificado" sin decir con que, no prueba nada. Si el toolchain nuevo es
-  el que corresponde, actualiza .github/toolchain-pins.json — eso cambia el
-  digest y fuerza una corrida completa en CI, que es lo correcto.
-  OJO con la clave `xcode`: desde REQ-047 S4 TAMBIEN fija el Xcode de los jobs de
-  macOS del CI (scripts/ci-select-xcode.sh). Bumpearla a un Xcode que la imagen
-  del runner no trae pone rojos ios, cpp-tests-macos y publish.
-EOF
-fi
+plan_accion() { awk -F'\t' -v c="$1" '$1 == c { print $2 }' "$PLAN_FILE"; }
+plan_motivo() { awk -F'\t' -v c="$1" '$1 == c { print $3 }' "$PLAN_FILE"; }
+
+# Cuatro filas y ni una mas, una por celda local y cada una con una accion conocida.
+plan_valido() {
+    awk -F'\t' 'NF == 3 && $2 ~ /^(no-afectada|vigente|correr|correr-sin-atestar|no-corrido)$/ && $1 ~ /^(build|ios|cpp-tests-macos|windows-cross)$/ && !visto[$1]++ { n++ }
+                 END { exit !(n == 4 && NR == 4) }' "$PLAN_FILE"
+}
+
+# El plan sale de gate-attestation.py (vigencia, filtro, herramientas, pins). Ilegible, vacio o con rc != 0:
+# corren todas (fail-closed sobre el trabajo, nunca sobre la prueba).
+hacer_plan() {
+    local args=(plan --base "$BASE" --versiones "$WORK_DIR/versiones.json") c
+    [ "$MODE" = completa ] && args+=(--todas)
+    observe_versions
+    versiones_json > "$WORK_DIR/versiones.json"
+    if python3 scripts/gate-attestation.py "${args[@]}" > "$PLAN_FILE" 2> "$WORK_DIR/plan.err" && plan_valido; then
+        return 0
+    fi
+    printf '  el plan no se pudo leer; corren todas las celdas:\n'
+    sed 's/^/    /' "$WORK_DIR/plan.err"
+    : > "$PLAN_FILE"
+    for c in $CELDAS_LOCALES; do printf '%s\tcorrer\tel plan no se pudo leer\n' "$c" >> "$PLAN_FILE"; done
+}
 
 # El simulador propio (AC-074.12, D38). CoreSimulator acumula estado ENTRE SESIONES en una maquina de
 # desarrollo, cosa que un runner del CI nunca sufre: sin higiene, tres operaciones de simctl seguidas
@@ -574,12 +649,29 @@ gate_guardrails() {
 # es rojo (D34: 1 es «rojo», 2 es uso y 3 es «no se pudo»; ninguno vale como verde).
 run_audit() { python3 scripts/affected-gates.py --auditar "$@"; }
 
+# El LastTest.log de la suite: el que deja ctest en el build dir de run-cpp-tests.sh.
+LASTTEST_LOG="audio/src/main/cpp/tests/build/Testing/Temporary/LastTest.log"
+
+# La suite, bajo --trazar. Su salida se copia aparte (tee) para cruzar los `(Skipped)` de ctest con el log, haya o no
+# log del paso (GATE_VERBOSE no lo escribe).
+suite_cmd() {
+    python3 scripts/affected-gates.py --trazar --salida "$TRAZA_DIR/suite.traza" -- bash scripts/run-cpp-tests.sh 2>&1 | tee "$TRAZA_DIR/suite.out"
+    return "${PIPESTATUS[0]}"
+}
+salteados_cmd() { python3 scripts/gate-attestation.py salteados "$LASTTEST_LOG" --resumen "$TRAZA_DIR/suite.out" > "$TRAZA_DIR/salteados.json"; }
+sf3_cmd()       { python3 scripts/gate-attestation.py sf3 > "$TRAZA_DIR/sf3.json"; }
+
 gate_cpp_tests_macos() {
     say "cpp-tests-macos — la suite bajo Apple clang + libc++"
     # La suite corre UNA vez, bajo --trazar, y esa traza es la que se audita. La traza va FUERA del repo
     # y nada la toca entre que termina la suite y la auditoria: si el arbol cambia, la huella la invalida.
-    TRAZA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wma-gate-traza.XXXXXX")"
-    step cpp-tests-macos suite    python3 scripts/affected-gates.py --trazar --salida "$TRAZA_DIR/suite.traza" -- bash scripts/run-cpp-tests.sh || return 1
+    mkdir -p "$TRAZA_DIR"
+    # El log de una corrida anterior no vale: sin este borrado, una suite que no escribio el suyo atestaria el viejo.
+    rm -f "$LASTTEST_LOG"
+    step cpp-tests-macos suite    suite_cmd || return 1
+    # D40: lo que la suite salteo por un recurso ausente y el .sf3 que vio. Sin poder obtenerlos, la celda es roja.
+    step cpp-tests-macos salteados salteados_cmd || return 1
+    step cpp-tests-macos sf3      sf3_cmd || return 1
     step cpp-tests-macos audit    run_audit cpp-tests-macos --traza "$TRAZA_DIR/suite.traza" || return 1
 }
 
@@ -727,6 +819,35 @@ gate_sanitizers() {
 
 # --- corrida ---------------------------------------------------------------
 
+palabra()         { printf '%s\t%s\n' "$1" "$2" >> "$PALABRAS_FILE"; }
+palabra_de()      { awk -F'\t' -v c="$1" '$1 == c { w = $2 } END { print w }' "$PALABRAS_FILE"; }
+resultado_celda() { awk -F'\t' -v c="$1" '$1 == c { r = $2 } END { print (r == "" ? "no-corrida" : r) }' "$CELDAS_FILE"; }
+segundos_celda()  { awk -F'\t' -v c="$1" 'index($1, c ":") == 1 { s += $2 } END { print s + 0 }' "$RESULTS"; }
+
+FALLOS=""
+nota_fallo() { FALLOS="${FALLOS:+$FALLOS, }$FAILED_STEP"; }
+
+# Corre UNA celda entera. Un rojo se anota y el resto sigue: cada celda es independiente (D42).
+run_cell() {
+    local c="$1" fn
+    case "$c" in
+        cpp-tests-macos) fn=gate_cpp_tests_macos ;;
+        windows-cross)   fn=gate_windows_cross ;;
+        ios)             fn=gate_ios ;;
+        build)           fn=gate_build ;;
+    esac
+    # Sólo `ios` usa simulador: es la unica celda que nombra huerfanos y la unica que crea el suyo.
+    if [ "$c" = ios ]; then sim_orphans; fi
+    if "$fn"; then
+        printf '%s\tverde\n' "$c" >> "$CELDAS_FILE"
+    else
+        printf '%s\trojo\n' "$c" >> "$CELDAS_FILE"
+        RC=1
+        nota_fallo
+    fi
+    return 0
+}
+
 start_heartbeat
 
 # El techo global. Si el gate entero se pasa de 45 min, algo se colgo de una
@@ -742,27 +863,33 @@ start_heartbeat
 ( nap "$GLOBAL_TIMEOUT"; printf '\n!! el gate supero el techo global de %ss — abortando\n' "$GLOBAL_TIMEOUT" >&2; kill -TERM $$ 2>/dev/null ) >/dev/null &
 GLOBAL_WATCHER=$!
 
-# Los huerfanos de corridas muertas, sólo si el gate va a usar simulador: windows-cross corre en un contenedor.
-if [ -z "$ONLY" ] || [ "$ONLY" = "ios" ]; then
-    sim_orphans
-fi
+: > "$CELDAS_FILE"
+: > "$PALABRAS_FILE"
+GUARD=no-corrida
+INCOMPLETA=0
 
-RC=0
-if [ -n "$ONLY" ]; then
-    case "$ONLY" in
-        ios)             gate_ios || RC=1 ;;
-        build)           gate_build || RC=1 ;;
-        cpp-tests-macos) gate_cpp_tests_macos || RC=1 ;;
-        windows-cross)   gate_windows_cross || RC=1 ;;
-    esac
+if [ "$MODE" = only ]; then
+    run_cell "$ONLY"
 else
-    # Orden fail-fast: lo que cuesta segundos y falla seguido, primero.
-    gate_guardrails       || RC=1
-    [ "$RC" -eq 0 ] && { gate_cpp_tests_macos || RC=1; }
-    [ "$RC" -eq 0 ] && { gate_windows_cross || RC=1; }
-    [ "$RC" -eq 0 ] && { gate_ios   || RC=1; }
-    [ "$RC" -eq 0 ] && { gate_build || RC=1; }
-    [ "$RC" -eq 0 ] && [ "$DO_SANITIZERS" -eq 1 ] && { gate_sanitizers || RC=1; }
+    hacer_plan
+    say "plan  (base ${BASE})"
+    awk -F'\t' '{ printf "  %-16s %-20s %s\n", $1, $2, $3 }' "$PLAN_FILE"
+    # Los guardrails corren SIEMPRE y un rojo no frena a las celdas: lo que dieron verde se atesta igual (D42).
+    GUARD=verde
+    if ! gate_guardrails; then GUARD=rojo; RC=1; nota_fallo; fi
+    for c in $CELDAS_LOCALES; do
+        case "$(plan_accion "$c")" in
+            correr|correr-sin-atestar) run_cell "$c" ;;
+            no-corrido)
+                palabra "$c" "no corrido: $(plan_motivo "$c")"
+                [ "$MODE" = completa ] && INCOMPLETA=1 ;;
+            vigente)       palabra "$c" "vigente: $(plan_motivo "$c")" ;;
+            *)             palabra "$c" "no-afectada: $(plan_motivo "$c")" ;;
+        esac
+    done
+    if [ "$MODE" = completa ] && [ "$RC" -eq 0 ] && [ "$DO_SANITIZERS" -eq 1 ]; then
+        gate_sanitizers || { RC=1; nota_fallo; }
+    fi
 fi
 
 kill "$GLOBAL_WATCHER" 2>/dev/null
@@ -773,141 +900,229 @@ TOTAL=$(( $(date +%s) - START_EPOCH ))
 say "resumen  ($(fmt_elapsed "$TOTAL"))"
 awk -F'\t' '{ printf "  %-34s %5ss  rc=%s\n", $1, $2, $3 }' "$RESULTS"
 
+# --- la atestacion ---------------------------------------------------------
+
+# La corrida que se le da a `registrar`, en JSON. Las versiones van enteras en cada celda verde: `registrar`
+# se queda con las de su celda (MAPA_PINS) y decide si estan al dia.
+extra_celda() {
+    [ "$1" = cpp-tests-macos ] || return 0
+    printf ',"extra":{%s,"sf3":%s}' \
+        "$(tr -d '\n' < "$TRAZA_DIR/salteados.json" | sed -e 's/^{//' -e 's/}[[:space:]]*$//')" \
+        "$(tr -d '\n' < "$TRAZA_DIR/sf3.json")"
+}
+
+armar_corrida() {
+    local c sep="" guardrails="$GUARD"
+    [ "$MODE" = only ] && guardrails=no-corrida
+    printf '{"arranque":{"digests":%s,"legado":"%s"},"guardrails":"%s","total_seconds":%s,"celdas":{' \
+        "$(digests_json)" "$DIGEST_T0" "$guardrails" "$TOTAL"
+    for c in $CELDAS_LOCALES; do
+        printf '%s' "$sep"
+        sep=","
+        case "$(resultado_celda "$c")" in
+            verde) printf '"%s":{"resultado":"verde","segundos":%s,"versiones":%s%s}' \
+                       "$c" "$(segundos_celda "$c")" "$(cat "$WORK_DIR/versiones.json")" "$(extra_celda "$c")" ;;
+            rojo)  printf '"%s":{"resultado":"rojo"}' "$c" ;;
+            *)     printf '"%s":{"resultado":"no-corrida"}' "$c" ;;
+        esac
+    done
+    printf '}}\n'
+}
+
+ATT_OK=0         # 1: el documento en disco es el que sale de esta corrida
+ATT_MOTIVO=""    # por que no se atesto
+DRIFT=""
+
+atestar() {
+    say "atestacion"
+
+    # LA PRECONDICION DE ARBOL LIMPIO VALE PARA UN INSTANTE: el de su propia
+    # ejecucion. Los gates tardan entre 2 y 25 minutos y el digest se computa ACA,
+    # al final — asi que sin re-chequear, cualquier cosa que entre al indice en el
+    # medio (vos que seguis trabajando, otra terminal, un agente que aplica un fix)
+    # queda atestada sin que ningun gate la haya visto. Y el CI la honra igual: el
+    # digest atestado y el real coinciden, porque los dos son el contenido NUEVO.
+    # Es un falso verde que no deja rastro en ningun log.
+    #
+    # Auditado el 2026-08-05 sobre los 12 PRs de 405474c..702dac1: nunca se disparo.
+    # El agujero era latente, no observado — pero es reproducible en tres comandos.
+    # Ver docs/ci/local_first.md §7.12.
+    #
+    # Se re-chequean las DOS cosas que la precondicion garantizaba, porque prueban
+    # cosas distintas: el DIGEST es lo que el CI compara, y el ARBOL LIMPIO es lo
+    # que hace que los gates hayan corrido sobre el indice y no sobre otra cosa. Un
+    # cambio de prosa mueve el segundo y no el primero, y se rechaza igual: enumerar
+    # que prosa puede o no influir en un gate es probar una ausencia, y sale mas
+    # caro que la corrida de CI que cuesta equivocarse. El digest de CADA celda lo
+    # re-chequea `registrar` contra el de arranque (el viejo, ademas, si la corrida es completa).
+    #
+    # Va ANTES de escribir la atestacion, y eso es load-bearing: una corrida deja el
+    # arbol con EXACTAMENTE un archivo modificado —.github/local-gate.json— y lo
+    # escribe este script unas lineas mas abajo. Aca todavia esta limpio; ningun gate
+    # toca un archivo trackeado.
+    #
+    # Falla cualquiera de los dos → GATE VERDE, SIN atestacion, y no se escribe NADA
+    # (tampoco un borrado: con deriva no se sabe que contenido dio rojo). Fail-closed
+    # sobre la PRUEBA, nunca sobre el gate: el unico costo es que el CI corra lo que
+    # no quedo atestado.
+    local DIGEST DIRT HIDDEN
+    DIGEST="$(python3 scripts/gate-digest.py)"
+    DIRT="$(git status --porcelain --untracked-files=normal)"
+    HIDDEN="$(hidden_changes)"
+    [ -n "$HIDDEN" ] && DIRT="$DIRT${DIRT:+$'\n'}$HIDDEN"
+
+    if [ -z "$START_DIGESTS" ]; then
+        DRIFT="no se pudo computar el digest de cada celda al arrancar"
+    elif [ "$MODE" = only ]; then
+        if [ "$ARRANCO_LIMPIO" -ne 1 ]; then
+            DRIFT="el arbol no estaba limpio al arrancar"
+        elif [ -n "$DIRT" ]; then
+            DRIFT="el arbol de trabajo se ensucio MIENTRAS corria la celda"
+        elif [ ! -f "$ATTESTATION" ]; then
+            DRIFT="no hay $ATTESTATION de donde borrar"
+        fi
+    elif [ -z "$DIGEST_T0" ]; then
+        DRIFT="no se pudo computar el digest al arrancar"
+    elif [ -z "$DIGEST" ]; then
+        DRIFT="no se pudo recomputar el digest"
+    elif [ "$DIGEST" != "$DIGEST_T0" ]; then
+        DRIFT="el contenido cambio MIENTRAS corrian los gates"
+    elif [ -n "$DIRT" ]; then
+        DRIFT="el arbol de trabajo se ensucio MIENTRAS corrian los gates"
+    fi
+
+    if [ -n "$DRIFT" ]; then
+        ATT_MOTIVO="$DRIFT"
+        if [ "$MODE" = only ]; then
+            printf '  la entrada de %s no se toca: %s.\n' "$ONLY" "$DRIFT"
+        else
+            printf '  no se escribe nada: %s.\n' "$DRIFT"
+            if [ -n "$DIGEST_T0" ] && [ -n "$DIGEST" ] && [ "$DIGEST" != "$DIGEST_T0" ]; then
+                printf '    al arrancar : %s\n    ahora       : %s\n' "$DIGEST_T0" "$DIGEST"
+            fi
+            [ -n "$DIRT" ] && git status --short
+        fi
+        return 0
+    fi
+
+    armar_corrida > "$WORK_DIR/corrida.json"
+    local reg_rc
+    python3 scripts/gate-attestation.py registrar --corrida "$WORK_DIR/corrida.json" > "$WORK_DIR/nuevo.json" 2> "$WORK_DIR/registrar.err"
+    reg_rc=$?
+    sed 's/^/  /' "$WORK_DIR/registrar.err"
+    if [ "$reg_rc" -eq 1 ]; then
+        DRIFT="el digest de una celda cambio MIENTRAS corrian los gates"
+        ATT_MOTIVO="$DRIFT"
+        return 0
+    elif [ "$reg_rc" -ne 0 ]; then
+        ATT_MOTIVO="registrar fallo (rc=$reg_rc): no se escribio nada"
+        printf '  %s\n' "$ATT_MOTIVO" >&2
+        RC=1
+        FALLOS="${FALLOS:+$FALLOS, }atestacion:registrar"
+        return 0
+    fi
+
+    if [ -f "$ATTESTATION" ] && cmp -s "$WORK_DIR/nuevo.json" "$ATTESTATION"; then
+        ATT_OK=1
+        printf '  el documento no cambia: ni se escribe ni se enmienda.\n'
+        return 0
+    fi
+    if ! escribir_atestacion "$WORK_DIR/nuevo.json"; then
+        ATT_MOTIVO="no se pudo escribir $ATTESTATION"
+        printf '  %s\n' "$ATT_MOTIVO" >&2
+        RC=1
+        FALLOS="${FALLOS:+$FALLOS, }atestacion:escribir"
+        return 0
+    fi
+    ATT_OK=1
+    printf '  %s\n' "$ATTESTATION"
+    if [ "$MODE" = only ]; then
+        printf '  (--only: la entrada vigente de %s se borro del archivo; no se commitea)\n' "$ONLY"
+    elif [ "$DO_AMEND" -eq 1 ]; then
+        git add "$ATTESTATION"
+        # El amend sólo agrega el archivo de atestacion, que esta EXCLUIDO de los digests, asi
+        # que los que acaban de calcularse siguen siendo correctos despues del amend.
+        git commit --amend --no-edit --quiet
+        printf '  commiteada en %s\n' "$(git rev-parse --short HEAD)"
+    else
+        printf '  (--no-amend: el archivo quedo sin commitear)\n'
+    fi
+}
+
+if [ "$MODE" != only ] || [ "$(resultado_celda "$ONLY")" = rojo ]; then
+    if [ -s "$CELDAS_FILE" ]; then
+        atestar
+    else
+        ATT_MOTIVO="ninguna celda corrio: no hay nada que atestar"
+    fi
+fi
+
+# Lo que el resumen dice de cada celda que corrio: nunca «verde» ni «pass» por algo que no se atesto.
+for c in $CELDAS_LOCALES; do
+    case "$(resultado_celda "$c")" in
+        rojo) palabra "$c" "roja" ;;
+        verde)
+            if [ "$MODE" = only ]; then
+                palabra "$c" "corrida sin atestar: --only no atesta"
+            elif [ "$(plan_accion "$c")" = correr-sin-atestar ]; then
+                palabra "$c" "corrida sin atestar: $(plan_motivo "$c")"
+            elif [ "$ATT_OK" -ne 1 ]; then
+                palabra "$c" "corrida sin atestar: ${ATT_MOTIVO:-no se escribio la atestacion}"
+            elif VIGENCIA="$(python3 scripts/gate-attestation.py verificar "$c" 2>&1)"; then
+                palabra "$c" "atestada"
+            else
+                palabra "$c" "corrida sin atestar: ${VIGENCIA#no vigente: }"
+            fi ;;
+    esac
+done
+
+say "celdas"
+for c in $CELDAS_LOCALES; do
+    [ "$MODE" = only ] && [ "$c" != "$ONLY" ] && continue
+    printf '  %-16s %s\n' "$c" "$(palabra_de "$c")"
+done
+if grep -q 'corrida sin atestar: pin propio' "$PALABRAS_FILE"; then
+    cat <<'EOF'
+
+  Una celda con el toolchain distinto del pin corre igual, pero NO se atesta: una prueba que dice
+  «verificado» sin decir con que, no prueba nada. Si el toolchain nuevo es el que corresponde,
+  actualiza .github/toolchain-pins.json — eso cambia los digests y fuerza una corrida completa en CI.
+  OJO con la clave `xcode`: desde REQ-047 S4 TAMBIEN fija el Xcode de los jobs de macOS del CI
+  (scripts/ci-select-xcode.sh). Bumpearla a un Xcode que la imagen del runner no trae pone rojos
+  ios, cpp-tests-macos y publish.
+EOF
+fi
+
 if [ "$RC" -ne 0 ]; then
-    printf '\n\033[1mGATE ROJO\033[0m — fallo %s. No se emite atestacion; el CI va a correr todo.\n' "$FAILED_STEP" >&2
+    printf '\n\033[1mGATE ROJO\033[0m — fallo %s. Lo que dio verde se atesto igual; lo rojo, no.\n' "${FALLOS:-?}" >&2
     exit 1
 fi
 
-if [ -n "$ONLY" ]; then
-    printf '\nOK (--only %s). NO se emite atestacion: sólo la corrida completa atesta.\n' "$ONLY"
-    exit 0
+if [ "$INCOMPLETA" -eq 1 ]; then
+    printf '\n\033[1mGATE INCOMPLETO\033[0m — la corrida completa promete las cuatro celdas y una no se pudo correr aca (ver «no corrido»).\n' >&2
+    exit 1
 fi
 
-if [ "$PINS_OK" -ne 1 ]; then
-    printf '\nGATE VERDE, pero SIN atestacion: el toolchain no coincide con %s.\n' "$PINS" >&2
+if [ "$MODE" = only ]; then
+    printf '\nOK (--only %s). NO atesta ni enmienda: sólo la corrida completa y --afectados atestan.\n' "$ONLY"
     exit 0
-fi
-
-# --- la atestacion ---------------------------------------------------------
-
-say "atestacion"
-
-# LA PRECONDICION DE ARBOL LIMPIO VALE PARA UN INSTANTE: el de su propia
-# ejecucion. Los gates tardan entre 2 y 25 minutos y el digest se computa ACA,
-# al final — asi que sin re-chequear, cualquier cosa que entre al indice en el
-# medio (vos que seguis trabajando, otra terminal, un agente que aplica un fix)
-# queda atestada sin que ningun gate la haya visto. Y el CI la honra igual: el
-# digest atestado y el real coinciden, porque los dos son el contenido NUEVO.
-# Es un falso verde que no deja rastro en ningun log.
-#
-# Auditado el 2026-08-05 sobre los 12 PRs de 405474c..702dac1: nunca se disparo.
-# El agujero era latente, no observado — pero es reproducible en tres comandos.
-# Ver docs/ci/local_first.md §7.12.
-#
-# Se re-chequean las DOS cosas que la precondicion garantizaba, porque prueban
-# cosas distintas: el DIGEST es lo que el CI compara, y el ARBOL LIMPIO es lo
-# que hace que los gates hayan corrido sobre el indice y no sobre otra cosa. Un
-# cambio de prosa mueve el segundo y no el primero, y se rechaza igual: enumerar
-# que prosa puede o no influir en un gate es probar una ausencia, y sale mas
-# caro que la corrida de CI que cuesta equivocarse.
-#
-# Va ANTES de escribir la atestacion, y eso es load-bearing: medido el
-# 2026-08-05, una corrida completa deja el arbol con EXACTAMENTE un archivo
-# modificado —.github/local-gate.json— y lo escribe este script unas lineas mas
-# abajo. Aca todavia esta limpio; ningun gate toca un archivo trackeado.
-#
-# Falla cualquiera de los dos → GATE VERDE, SIN atestacion, igual que con los
-# pins. Fail-closed sobre la PRUEBA, nunca sobre el gate: el unico costo es que
-# el CI corra los tres enteros, que es exactamente lo que pasaba antes de que
-# existiera el camino rapido.
-DIGEST="$(python3 scripts/gate-digest.py)"
-DIRT="$(git status --porcelain --untracked-files=normal)"
-HIDDEN="$(hidden_changes)"
-[ -n "$HIDDEN" ] && DIRT="$DIRT${DIRT:+$'\n'}$HIDDEN"
-
-DRIFT=""
-if [ -z "$DIGEST_T0" ]; then
-    DRIFT="no se pudo computar el digest al arrancar"
-elif [ -z "$DIGEST" ]; then
-    DRIFT="no se pudo recomputar el digest"
-elif [ "$DIGEST" != "$DIGEST_T0" ]; then
-    DRIFT="el contenido cambio MIENTRAS corrian los gates"
-elif [ -n "$DIRT" ]; then
-    DRIFT="el arbol de trabajo se ensucio MIENTRAS corrian los gates"
 fi
 
 if [ -n "$DRIFT" ]; then
     printf '\n\033[1mGATE VERDE, pero SIN atestacion\033[0m: %s.\n' "$DRIFT" >&2
-    if [ -n "$DIGEST_T0" ] && [ -n "$DIGEST" ] && [ "$DIGEST" != "$DIGEST_T0" ]; then
-        printf '  al arrancar : %s\n' "$DIGEST_T0" >&2
-        printf '  ahora       : %s\n' "$DIGEST" >&2
-    fi
-    [ -n "$DIRT" ] && { git status --short >&2; [ -n "$HIDDEN" ] && printf '%s\n' "$HIDDEN" >&2; }
     cat >&2 <<'EOF'
 
 Los gates corrieron sobre el contenido que habia al arrancar, asi que atestar el
-de ahora seria firmar algo que no se verifico. El CI va a correr los tres gates
-enteros. Si el cambio es intencional, volve a correr el gate.
+de ahora seria firmar algo que no se verifico. El CI va a correr lo que no quedo atestado.
+Si el cambio es intencional, volve a correr el gate.
 EOF
     exit 0
 fi
 
-python3 - "$ATTESTATION" "$DIGEST" "$RESULTS" "$TOTAL" \
-         "$XCODE_V" "$CLANG_V" "$IOS_SDK_V" "$SIM_RUNTIME_V" "$CMAKE_V" "$NINJA_V" "$JVM_V" "$MINGW_V" <<'PY'
-import json, subprocess, sys, time
-
-out, digest, results, total = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-xcode, clang, ios_sdk, sim_rt, cmake, ninja, jvm, mingw = sys.argv[5:13]
-
-durations = {}
-for line in open(results):
-    label, secs, rc = line.rstrip("\n").split("\t")
-    durations.setdefault(label.split(":", 1)[0], 0)
-    durations[label.split(":", 1)[0]] += int(secs)
-
-doc = {
-    "_comment": (
-        "Prueba de que el gate local corrio sobre ESTE contenido. La escribe "
-        "scripts/gate.sh y nadie mas; el CI la verifica con "
-        "scripts/verify-attestation.sh. Editarla a mano fabrica una prueba falsa."
-    ),
-    "schema": 1,
-    "digest": digest,
-    "gates": {
-        # Los tres gates que el CI puede saltear, mas `windows-cross` (REQ-061), que el CI
-        # todavia no consulta: figura para que el dia que lo haga la prueba ya exista. Los
-        # guardrails y los sanitizers NO figuran: los primeros los reproduce el job
-        # `cpp-tests` de ubuntu (salvo touches-native, que solo sirve al gate local: MINI-056)
-        # y los segundos jamas se atestan.
-        name: {"status": "pass", "seconds": durations.get(name, 0)}
-        for name in ("cpp-tests-macos", "ios", "build", "windows-cross")
-    },
-    "versions": {
-        "xcode": xcode, "clang": clang, "ios_sdk": ios_sdk,
-        "simulator_runtime": sim_rt, "cmake": cmake, "ninja": ninja,
-        "launcher_jvm": jvm, "mingw_w64_gcc": mingw,
-    },
-    "total_seconds": total,
-    "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    "head": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
-                           text=True).stdout.strip(),
-}
-with open(out, "w") as fh:
-    json.dump(doc, fh, indent=2, ensure_ascii=False)
-    fh.write("\n")
-print(f"  {out}")
-print(f"  digest {digest}")
-PY
-
-if [ "$DO_AMEND" -eq 1 ]; then
-    git add "$ATTESTATION"
-    # El amend sólo agrega el archivo de atestacion, que esta EXCLUIDO del
-    # digest, asi que el digest que acaba de calcularse sigue siendo correcto
-    # despues del amend.
-    git commit --amend --no-edit --quiet
-    printf '  commiteada en %s\n' "$(git rev-parse --short HEAD)"
+ATESTADAS="$(for c in $CELDAS_LOCALES; do [ "$(palabra_de "$c")" = atestada ] && printf '%s ' "$c"; done)"
+if grep -q 'campos viejos: escritos' "$WORK_DIR/registrar.err" 2>/dev/null; then
+    CI_DICE="El CI va a saltear ios, build y cpp-tests-macos en el PR."
 else
-    printf '  (--no-amend: el archivo quedo sin commitear)\n'
+    CI_DICE="Los campos viejos no se tocaron: el CI sigue decidiendo con ellos."
 fi
-
-printf '\n\033[1mGATE VERDE\033[0m en %s. El CI va a saltear ios, build y cpp-tests-macos en el PR.\n' "$(fmt_elapsed "$TOTAL")"
+printf '\n\033[1mGATE VERDE\033[0m en %s. Atestadas: %s. %s\n' "$(fmt_elapsed "$TOTAL")" "${ATESTADAS:-ninguna}" "$CI_DICE"
