@@ -649,6 +649,19 @@ exec "$REAL" "$@"
         for nombre in comportamientos:
             _escribir(os.path.join(self.estado, nombre), "", 0o644)
 
+    def ps_falso(self, modo):
+        """Un `ps` delante del real cuya consulta `-o ppid= -p PID` (la que usan los watchers) falla: la primera vez
+        que se pregunta por cada pid (`una-vez`: el techo global y el heartbeat fallan una vez cada uno) o siempre
+        (`siempre`). Todo lo demás va al `ps` real."""
+        _escribir(os.path.join(self.bin, "ps"), """#!/bin/sh
+case "$*" in
+    *ppid=*-p*)
+        if [ %s = siempre ]; then exit 1; fi
+        if [ ! -f "$STUB_STATE/ps-fallo-$4" ]; then : > "$STUB_STATE/ps-fallo-$4"; exit 1; fi ;;
+esac
+exec %s "$@"
+""" % (shlex.quote(modo), shlex.quote(shutil.which("ps"))))
+
     def date_que_se_cuelga_con_simulador(self):
         """Un `date` delante del real que, con el simulador propio ya creado, se cuelga: el `$(date +%s)` con que `step`
         arranca el primer paso con simulador es una llamada en primer plano de gate.sh que ningún trap puede
@@ -1947,14 +1960,15 @@ echo FIN
 
 class TestWatchers(unittest.TestCase):
     """Punto 11: el watcher del techo global sólo señala al gate si sigue siendo su padre (las funciones REALES de gate.sh)."""
-    FUNCIONES = ("mi_pid", "hijo_de", "nap_de_hijo", "descendants", "escalar_techo", "vigilar_techo")
+    FUNCIONES = ("mi_pid", "hijo_de", "padre_confirmado", "avisar_ps_mudo", "nap_de_hijo", "descendants", "escalar_techo",
+                 "vigilar_techo")
 
     def correr_bash(self, bash, cuerpo, timeout=60):
         d = tempfile.mkdtemp(prefix="wma-watchers.")
         self.addCleanup(shutil.rmtree, d, True)
         trabajo = os.path.join(d, "trabajo")  # `escalar_techo` lo borra entero
         os.makedirs(trabajo)
-        previa = 'WORK_DIR="%s"; LOG="%s/log"; ESCALA_ESPERA=1; GLOBAL_TIMEOUT=1; SIM_LIMPIEZA_INTENTOS=1\n' % (trabajo, d)
+        previa = 'WORK_DIR="%s"; LOG="%s/log"; ESCALA_ESPERA=1; GLOBAL_TIMEOUT=1; SIM_LIMPIEZA_INTENTOS=1; PS_REINTENTOS=3\n' % (trabajo, d)
         previa += 'STEP_FILE="%s/paso"; RESULTS="%s/res"\nborrar_por_nombre() { echo borrado >> "$LOG"; }\n' % (d, d)
         ruta = os.path.join(d, "watchers.sh")
         _escribir(ruta, previa + "".join(funcion_de_gate(f) for f in self.FUNCIONES) + cuerpo)
@@ -1992,6 +2006,76 @@ class TestWatchers(unittest.TestCase):
             with self.subTest(bash=bash, caso="sigue siendo su padre"):
                 p, log = self.correr_bash(bash, 'kill() { echo "kill $*" >> "$LOG"; }\nhijo_de() { true; }\n( vigilar_techo 4242 )\n')
                 self.assertIn("kill -TERM 4242", log, p.stdout + p.stderr)
+
+
+    # ---- un `ps` que falla no es «el gate ya no es mi padre»
+    # El `ps` falso responde de verdad salvo en la consulta del ppid de un pid (`-o ppid= -p`), que falla la primera
+    # vez (`una-vez`) o siempre (`siempre`).
+    PS_FALSO = ('ps() { case "$*" in *"ppid="*) '
+                'if [ "$PS_MODO" = siempre ]; then return 1; fi\n'
+                'if [ "$PS_MODO" = una-vez ] && [ ! -f "$WORK_DIR/../ps-fallo" ]; then : > "$WORK_DIR/../ps-fallo"; return 1; fi ;; esac\n'
+                'command ps "$@"; }\n')
+
+    def watcher(self, bash, modo, cuerpo, timeout=60):
+        return self.correr_bash(bash, 'PS_MODO=%s\n%sgate=$$\n' % (modo, self.PS_FALSO) + cuerpo, timeout)
+
+    def test_un_ps_que_falla_una_vez_no_retira_al_watcher_AC_074_12(self):
+        # AC-074.12. Bug: `hijo_de` leía un `ps` fallido como «el gate no es mi padre» y el watcher del techo global (y
+        # el heartbeat) se retiraba para siempre: el gate quedaba sin techo.
+        for bash in BASHES:
+            for modo in ("una-vez", "ninguno"):
+                with self.subTest(bash=bash, ps=modo):
+                    p, _log = self.watcher(bash, modo, '( mi_pid "$WORK_DIR/w.pid"; nap_de_hijo 2 "$gate" "$MI_PID"; echo "rc=$?" )\n')
+                    self.assertIn("rc=0", p.stdout, p.stdout + p.stderr)
+                    self.assertNotIn("no contesta", p.stderr)
+
+    def test_con_ps_mudo_el_watcher_sigue_y_lo_dice_una_sola_vez_AC_074_12(self):
+        # AC-074.12. Bug: retirarse en silencio con `ps` mudo, o avisar en cada vuelta (el aviso no es por watcher
+        # sino por corrida: el archivo se crea con noclobber).
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                p, _log = self.watcher(bash, "siempre", '( mi_pid "$WORK_DIR/w.pid"; nap_de_hijo 2 "$gate" "$MI_PID"; echo "rc=$?" )\n'
+                                                        '( mi_pid "$WORK_DIR/w2.pid"; nap_de_hijo 1 "$gate" "$MI_PID"; echo "rc=$?" )\n')
+                self.assertEqual(["rc=0", "rc=0"], p.stdout.split(), p.stdout + p.stderr)
+                self.assertEqual(1, p.stderr.count("no contesta"), p.stderr)
+
+    def test_con_ps_mudo_el_watcher_se_retira_si_el_gate_ya_no_existe_AC_074_12(self):
+        # AC-074.12. Bug: con `ps` roto y el gate muerto (un SIGKILL no pasa por su trap) el watcher no se retiraba nunca:
+        # sin `ps` sólo queda `kill -0` para saber que el gate no está.
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                t0 = time.time()
+                p, _log = self.watcher(bash, "siempre", 'sleep 1 &\ng=$!\n'
+                                                        '( mi_pid "$WORK_DIR/w.pid"; nap_de_hijo 30 "$g" "$MI_PID"; echo "rc=$?" > "$WORK_DIR/../rc" ) &\n'
+                                                        'w=$!\nwait "$g"\nwait "$w"\ncat "$WORK_DIR/../rc"\n')
+                self.assertEqual("rc=1", p.stdout.strip(), p.stdout + p.stderr)
+                self.assertLess(time.time() - t0, 15)
+
+    def test_con_ps_mudo_al_vencer_el_techo_no_se_senala_a_nadie_y_se_dice_AC_074_12(self):
+        # AC-074.12. Bug: mandar TERM sin haber confirmado que el pid es el gate. Con `ps` que falla una vez, en cambio,
+        # el techo SÍ vence: la consulta se reintenta.
+        for bash in BASHES:
+            with self.subTest(bash=bash, ps="siempre"):
+                p, log = self.watcher(bash, "siempre", 'kill() { echo "kill $*" >> "$LOG"; }\n( vigilar_techo "$gate" )\n')
+                self.assertEqual([], [l for l in log.splitlines() if l != "kill -0 %s" % l.split()[-1]],
+                                 "señaló sin confirmar que el pid es el gate: " + log)  # `kill -0` sólo sondea
+                self.assertIn("no se puede confirmar", p.stderr)
+            with self.subTest(bash=bash, ps="una-vez"):
+                p, log = self.watcher(bash, "una-vez", 'kill() { echo "kill $*" >> "$LOG"; }\n( vigilar_techo "$gate" )\n')
+                self.assertIn("kill -TERM", log, p.stdout + p.stderr)
+
+    def test_con_ps_mudo_la_escalada_no_mata_y_se_dice_AC_074_12(self):
+        # AC-074.12. Bug: el KILL de la escalada sin haber confirmado que el pid es el gate.
+        for bash in BASHES:
+            with self.subTest(bash=bash, ps="siempre"):
+                p, log = self.watcher(bash, "siempre", 'kill() { echo "kill $*" >> "$LOG"; }\n'
+                                                        '( mi_pid "$WORK_DIR/w.pid"; escalar_techo "$gate" "$MI_PID" )\n')
+                self.assertNotIn("kill -9", log)
+                self.assertIn("no se puede confirmar", p.stderr)
+            with self.subTest(bash=bash, ps="una-vez"):
+                p, log = self.watcher(bash, "una-vez", 'kill() { echo "kill $*" >> "$LOG"; }\n'
+                                                        '( mi_pid "$WORK_DIR/w.pid"; escalar_techo "$gate" "$MI_PID" )\n')
+                self.assertIn("kill -9", log, p.stdout + p.stderr)
 
 
 class TestCierreDeRevision(BaseAtestacion):
@@ -2268,6 +2352,66 @@ class TestCierreDeRevision(BaseAtestacion):
                     c.esperar(lambda: not any(ejecutando(x) for x in pids), timeout=20)
                 except AssertionError:
                     self.fail("el watcher o el heartbeat sobrevivieron al SIGKILL del gate: %r" % ([x for x in pids if ejecutando(x)],))
+
+    # ---- un `ps` que falla no retira el techo global ni el heartbeat, y nunca se señala sin confirmar que el pid es el gate
+    def test_un_ps_que_falla_una_vez_no_deja_al_gate_sin_techo_AC_074_12(self):
+        # AC-074.12. Bug: el primer `ps` fallido retiraba al watcher del techo global: un paso colgado ya no vencía nunca.
+        c = self.clon()
+        c.techos(global_=8)
+        c.ps_falso("una-vez")
+        c.plan("gradlew", "iosSimulatorArm64Test", "hang")
+        p = c.iniciar("--only", "ios")
+        c.esperar(c.hay_colgados)
+        try:
+            rc = p.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            self.fail("el techo global no venció (el watcher se retiró por un ps fallido):\n" + c.salida_de(p)[-1500:])
+        self.assertNotEqual(0, rc)
+        self.assertIn("supero el techo global", c.salida_de(p))
+        self.assertTrue(c.grupo_vacio(p), "quedaron procesos de la corrida vivos")
+        self.verificar_aislamiento(c)
+
+    def test_con_ps_mudo_al_vencer_el_techo_nadie_recibe_una_senal_y_se_dice_AC_074_12(self):
+        # AC-074.12. Bug: señalar al pid del gate sin haber podido confirmar que lo es; o retirarse en silencio.
+        c = self.clon()
+        c.techos(global_=6)
+        c.ps_falso("siempre")
+        c.plan("gradlew", "iosSimulatorArm64Test", "hang")
+        p = c.iniciar("--only", "ios")
+        c.esperar(c.hay_colgados)
+        c.esperar(lambda: "no se puede confirmar" in c.salida_de(p), timeout=60)
+        time.sleep(3)  # la escalada, de haberla, ya habría pasado
+        self.assertIsNone(p.poll(), "el gate murió con ps mudo: lo señalaron sin confirmar:\n" + c.salida_de(p)[-1500:])
+        salida = c.salida_de(p)
+        self.assertEqual(1, salida.count("no se puede comprobar que el gate sigue siendo el padre"), "el aviso va una sola vez")
+        self.assertNotIn("abortando", salida)
+        for pid in c.colgados():
+            self.assertTrue(vivo(pid), "mataron a un paso sin confirmar que el pid era el gate")
+
+    def test_un_SIGKILL_al_gate_con_ps_mudo_tampoco_deja_watcher_ni_heartbeat_vivos_AC_074_12(self):
+        # AC-074.12. Bug: con `ps` roto los watchers no tenían cómo saber que el gate murió y quedaban vivos.
+        for bash in BASHES:
+            with self.subTest(bash=bash):
+                c = self.clon()
+                c.techos(global_=300)
+                c.ps_falso("siempre")
+                c.plan("gradlew", "iosSimulatorArm64Test", "hang")
+                p = c.iniciar("--only", "ios", bash=bash)
+                c.esperar(c.hay_colgados)
+                pids = []
+                for nombre in ("watcher.pid", "heartbeat.pid"):
+                    rutas = glob.glob(os.path.join(c.tmp, "wma-gate-work.*", nombre))
+                    self.assertEqual(1, len(rutas), "el gate no dejó %s: %r" % (nombre, rutas))
+                    pids.append(int(_leer(rutas[0]).strip()))
+                time.sleep(3)  # más de una vuelta de los watchers con ps mudo
+                for pid in pids:
+                    self.assertTrue(ejecutando(pid), "el pid %d se retiró antes del SIGKILL: ps mudo no es «ya no soy hijo»" % pid)
+                os.kill(p.pid, signal.SIGKILL)
+                p.wait(timeout=30)
+                try:
+                    c.esperar(lambda: not any(ejecutando(x) for x in pids), timeout=20)
+                except AssertionError:
+                    self.fail("el watcher o el heartbeat sobrevivieron al SIGKILL con ps mudo: %r" % ([x for x in pids if ejecutando(x)],))
 
     # ---- punto 9: lo que se dice de la atestación es lo que pasó
     def test_con_deriva_y_rojo_no_dice_que_se_atesto_igual_AC_074_4(self):

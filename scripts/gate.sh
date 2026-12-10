@@ -241,18 +241,54 @@ mi_pid() {
     MI_PID="$(cat "$1" 2>/dev/null)"
 }
 
-# ¿El padre de `$2` es `$1`? Sin pid propio o sin `ps`, no: ante la duda el watcher se retira.
+# ¿El padre de `$2` es `$1`? rc 0 si, rc 1 no, rc 2 `ps` no pudo contestar. Quien se consulta a si mismo existe: si `ps`
+# no devuelve su ppid, es que fallo, y un fallo no es «el gate ya no es mi padre». Sin pid propio tampoco se puede saber.
 hijo_de() {
-    [ -n "$2" ] && [ "$(ps -o ppid= -p "$2" 2>/dev/null | tr -d '[:space:]')" = "$1" ]
+    local ppid
+    [ -n "$2" ] || return 2
+    ppid="$(ps -o ppid= -p "$2" 2>/dev/null | tr -d '[:space:]')"
+    case "$ppid" in
+        ""|*[!0-9]*) return 2 ;;
+    esac
+    [ "$ppid" = "$1" ]
+}
+
+PS_REINTENTOS=3  # veces que se le pregunta a `ps` antes de darlo por mudo
+
+# `hijo_de` con reintentos: un `ps` que falla una vez no retira a nadie. Mismo rc que `hijo_de`; 2 es «sigue mudo».
+padre_confirmado() {
+    local i=0 rc
+    while :; do
+        hijo_de "$1" "$2"; rc=$?
+        [ "$rc" -ne 2 ] && return "$rc"
+        i=$(( i + 1 ))
+        [ "$i" -ge "$PS_REINTENTOS" ] && return 2
+        sleep 0.2
+    done
+}
+
+# Con `ps` mudo los watchers siguen vigilando y lo dicen UNA vez por corrida (el archivo se crea con noclobber: el
+# primero que llega lo avisa, el otro watcher no).
+avisar_ps_mudo() {
+    ( set -C; : > "$WORK_DIR/ps-mudo" ) 2>/dev/null || return 0
+    printf '\n!! `ps` no contesta: no se puede comprobar que el gate sigue siendo el padre de sus watchers. Siguen vigilando, y si al vencer el techo `ps` sigue mudo no se señala a nadie.\n' >&2
 }
 
 # Duerme `$1` s en tajadas de 1 s y se retira (rc 1) en cuanto el gate (`$2`) deja de ser el padre de la subshell `$3`.
 # Tajadas y no un `sleep` largo: `kill` sobre la subshell no mata a su `sleep` hijo, que queda huerfano con el stdout
 # del script y sostiene el pipe hasta vencer (medido: 45 min colgados tras un gate verde de 2m37s).
+# Si `ps` esta mudo no se retira: sigue durmiendo, salvo que el pid del gate ya no exista (un SIGKILL al gate con `ps`
+# roto no los deja vivos para siempre).
 nap_de_hijo() {
     local left="$1"
     while [ "$left" -gt 0 ]; do
-        hijo_de "$2" "$3" || return 1
+        padre_confirmado "$2" "$3"
+        case $? in
+            0) ;;
+            1) return 1 ;;
+            *) avisar_ps_mudo
+               kill -0 "$2" 2>/dev/null || return 1 ;;
+        esac
         sleep 1
         left=$(( left - 1 ))
     done
@@ -267,13 +303,20 @@ escalar_techo() {
     local gate="$1" yo="$2" i=0 pids
     while [ "$i" -lt "$ESCALA_ESPERA" ]; do
         kill -0 "$gate" 2>/dev/null || return 0
-        hijo_de "$gate" "$yo" || return 0
+        padre_confirmado "$gate" "$yo"
+        [ $? -eq 1 ] && return 0
         sleep 1
         i=$(( i + 1 ))
     done
-    printf '\n!! el gate no salio %ss despues del TERM — se lo mata y se borra su simulador por nombre\n' "$ESCALA_ESPERA" >&2
     pids="$(descendants "$gate" | grep -vx "$yo")"
-    hijo_de "$gate" "$yo" || return 0
+    padre_confirmado "$gate" "$yo"
+    case $? in
+        0) ;;
+        1) return 0 ;;
+        *) printf '\n!! `ps` no contesta: no se puede confirmar que %s sigue siendo el gate, asi que no se lo mata ni se borra su simulador\n' "$gate" >&2
+           return 0 ;;
+    esac
+    printf '\n!! el gate no salio %ss despues del TERM — se lo mata y se borra su simulador por nombre\n' "$ESCALA_ESPERA" >&2
     # shellcheck disable=SC2086
     kill -9 $pids "$gate" 2>/dev/null
     borrar_por_nombre "$SIM_LIMPIEZA_INTENTOS"
@@ -281,13 +324,19 @@ escalar_techo() {
 }
 
 # El techo global, en la subshell que lo corre: espera, manda TERM y escala. Cada señal va precedida de la comprobacion
-# de que el gate sigue siendo su padre.
+# de que el gate sigue siendo su padre; si `ps` no contesta, no hay señal y se dice.
 vigilar_techo() {
     local gate="$1" yo
     mi_pid "$WORK_DIR/watcher.pid"
     yo="$MI_PID"
     nap_de_hijo "$GLOBAL_TIMEOUT" "$gate" "$yo" || return 0
-    hijo_de "$gate" "$yo" || return 0
+    padre_confirmado "$gate" "$yo"
+    case $? in
+        0) ;;
+        1) return 0 ;;
+        *) printf '\n!! el gate supero el techo global de %ss y `ps` no contesta: no se puede confirmar que %s es el gate, asi que no se le manda ninguna señal\n' "$GLOBAL_TIMEOUT" "$gate" >&2
+           return 0 ;;
+    esac
     printf '\n!! el gate supero el techo global de %ss — abortando\n' "$GLOBAL_TIMEOUT" >&2
     kill -TERM "$gate" 2>/dev/null
     escalar_techo "$gate" "$yo"
