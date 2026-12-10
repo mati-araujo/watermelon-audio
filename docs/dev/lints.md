@@ -194,9 +194,11 @@ Las lecturas las junta un `log stream` abierto **antes** del comando, no un `log
 entrega los reportes del sandbox con minutos de retraso y perdía casi todos (0 a 5 de 29; con 400 procesos
 cortos, 89 a 225), mientras que el stream los ve a los 2 s. Una lectura centinela (`head` sobre `.git`, bajo el
 mismo perfil, repetida hasta verla) confirma que el stream ve antes de arrancar la suite, y otra después
-confirma que ya entregó todo lo del comando; las centinelas no cuentan como lecturas de la celda. Sin
+confirma que ya entregó todo lo del comando; las centinelas no cuentan como lecturas de la celda, y sólo es
+centinela la lectura que coincide en pid, proceso `head` y ruta `.git` (un pid solo se reutiliza). Sin
 centinela dentro del límite, con el stream muerto antes que el comando o con su aviso de mensajes perdidos, no
-hay traza (rc 1, con el motivo). `log stream` muere siempre, también con TERM, INT o HUP; un KILL directo a
+hay traza (rc 1, con el motivo). `log stream` puede perder alguna lectura sin avisar (medido: 392 a 400 de 400),
+y el resumen lo declara en NO CUBRE. `log stream` muere siempre, también con TERM, INT o HUP; un KILL directo a
 `affected-gates.py` lo deja huérfano, y por eso `gate.sh` mata a los descendientes del paso.
 
 **Los tests.** `python3 scripts/test-affected-gates.py [Clase.test]` usa un banco de 32 PR reales

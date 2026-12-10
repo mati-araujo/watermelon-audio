@@ -43,7 +43,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - `digest`, `gates` y `versions` (los que lee el CI) sólo los mueve una corrida con guardrails y las cuatro celdas
   verdes y todos los pins al día, y sin ningún otro rojo (un sanitizer, por ejemplo). Una corrida parcial o con un
   rojo los deja byte a byte. El amend lleva **sólo** `.github/local-gate.json` (`--only`): lo que otro tenga en el
-  índice no viaja; si git add o el amend fallan, o el commit no es el árbol probado, es rojo y no dice «commiteada».
+  índice no viaja; si git add o el amend fallan, o el commit no es el árbol probado, o HEAD cambió desde el re-chequeo
+  (otra terminal commiteó), es rojo, no enmienda y no dice «commiteada» ni que el CI va a saltear algo.
 - `--only X` no atesta ni enmienda. Si X da rojo con el árbol limpio y sin deriva, borra su entrada vigente y lo dice.
 - `gate.sh --estado [base]`: una línea por cada una de las 8 celdas. No corre nada, no escribe, no exige árbol limpio.
 - Un merge que conflictúa **sólo** en `local-gate.json`: `bash scripts/gate.sh --resolver-atestacion`, que deja el
@@ -54,7 +55,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   UDID. Nunca `shutdown all`, `killall` ni `pkill` sobre simuladores.
 - Toda llamada externa que puede colgarse (`simctl`, las herramientas observadas) se espera con `esperar_pid` (sondea
   con `kill -0` y `sleep`: bash 3.2 pierde la señal que cae entre el fork y un `wait` bloqueante) y nunca dentro de un `$(...)` en
-  primer plano, que difiere el trap: la salida va a un archivo, o la observación entera a una subshell en segundo plano. Si el TERM del techo global no saca al gate, el watcher lo mata a los 10 s.
+  primer plano, que difiere el trap: la salida va a un archivo, o la observación entera a una subshell en segundo plano. Si el TERM del techo global no saca al gate, el watcher lo mata a los 10 s. El watcher y el heartbeat se
+  retiran solos en ~1 s si el gate deja de ser su padre (un SIGKILL no pasa por su trap) y lo comprueban justo antes de cada TERM y KILL (`hijo_de`, con `ps -o ppid=`).
 - `run-cpp-tests.sh` deja el `LastTest.log` de la suite en `<build dir>/LastTest.suite.log` (su `ctest -N` pisa el
   original con uno vacío); `gate.sh` lee esa copia.
 - Si tocás `gate.sh`, `gate-attestation.py` o `build-harness.sh`: `bash scripts/test-attestation.sh` (corre
