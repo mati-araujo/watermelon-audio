@@ -50,14 +50,20 @@ por celda local (`build`, `ios`, `cpp-tests-macos`, `windows-cross`; `lints` y l
 |---|---|
 | `estado`, `digest` | `pass`, y el digest de **esa** celda: sólo los archivos que el filtro le da, más el propio filtro (`affected-gates.py` y `gate-attestation.py` entran en las cuatro: cambiar la tabla invalida todo) |
 | `versiones` | las herramientas **de esa celda** (mapa pin → celda en `gate-attestation.py`): un MinGW distinto no invalida a `ios` |
-| `segundos`, `creada_utc`, `head` | cuánto tardó, cuándo y sobre qué commit |
+| `segundos`, `creada_utc`, `head` | cuánto tardó, cuándo y sobre qué commit. `creada_utc` es ISO UTC con `Z` y `head` son 40 hexadecimales: con otro formato la entrada no es vigente (el sello no tiene clave, y estos campos llegan a la terminal y al orden entre dos lados) |
 | `sello` | sha256 del JSON canónico de la entrada con el nombre de su celda: detecta una mezcla o un auto-merge de campos, no una falsificación |
 | `tests`, `salteados_por_recurso`, `salteados_otros`, `sf3` | sólo `cpp-tests-macos` (D40): qué se salteó por un recurso ausente y el sha256 del `.sf3` con su origen (`../NoisyPad` o `WMA_GENERALUSER_SF3`), nunca la ruta |
 
-El digest sale del **índice** (modo, blob, ruta), como `gate-digest.py`. `gate-attestation.py` es la única
+El digest sale del **índice** (modo, blob, ruta), como `gate-digest.py`, pero cada línea termina en `\0` y no en
+`\n` (cabecera `wma-gate-digest 2`): con `\n`, un archivo llamado `a\n100644 <blob> b` daba los mismos bytes que los
+archivos `a` y `b` (D55). `gate-digest.py`, que lee el CI, no cambia. `gate-attestation.py` es la única
 implementación (digest, sello, plan, `registrar`, estado, resolutor) y **no escribe nunca** el archivo: imprime
 el documento y `gate.sh` lo escribe con tmp + `mv`. Se niega a calcular si él mismo o el filtro difieren del
-índice, porque el digest lo calcularía código que no es el digerido. Ayuda y rc: `python3 scripts/gate-attestation.py --help`.
+índice, porque el digest lo calcularía código que no es el digerido; y del filtro y de `gate-digest.py` compila y
+ejecuta **los mismos bytes** que comparó con el índice, en una sola lectura y sin pasar por el cargador de archivos
+de Python, que reusaría un `.pyc` de igual mtime y tamaño que la fuente y lo escribiría. Todo lo ajeno que imprime
+(rutas, refs, claves y campos de la atestación de otra rama) pasa por una sola línea sin caracteres de control ni
+escapes ANSI. Ayuda y rc: `python3 scripts/gate-attestation.py --help`.
 
 ### Los modos de `gate.sh`
 
@@ -74,9 +80,19 @@ Las reglas que no se ven en la tabla, y por qué:
 - **Un rojo no frena a los demás** (D42). La prueba de una celda no depende de los guardrails, que el CI corre
   siempre, y el filtro está en todos los digests. Lo verde se atesta aunque otra celda o los guardrails den rojo;
   una celda roja **borra** su entrada, porque un rojo conocido no puede convivir con un `pass` del mismo digest.
+- **Una roja también quita su `gates[celda]`** (D53, enmienda de D36 y D42) si el `digest` viejo es el del contenido
+  actual: sin eso el verificador del CI seguía diciendo `VALIDA` sobre un rojo conocido y el PR salteaba el job. Vale
+  en la completa, en `--afectados` y en `--only`; el resto de los campos viejos queda como está y el mensaje final
+  dice qué se quitó. Con un `digest` viejo de otro contenido no se toca nada, y si no hay `gates[celda]`, el archivo
+  no cambia. `windows-cross` también está en `gates` aunque el CI no la verifique.
 - **Con deriva no se escribe nada**, tampoco un borrado: ni digest viejo, ni digest de celda, ni índice, ni árbol,
   ni archivos ocultos (`skip-worktree`, `assume-unchanged`) pueden haber cambiado desde el arranque. Sin eso no se
   sabe sobre qué contenido dio el rojo. Es el re-chequeo de siempre (`local_first.md` §7.12), antes de escribir.
+- **HEAD y su rama se leen al arrancar** (D52), junto a los digests, y también cuentan: si cambian en el re-chequeo
+  es deriva, con `--only` también. Con varias sesiones en un worktree, un commit ajeno (de prosa, que no mueve ningún
+  digest, o vacío) hecho durante la corrida se enmendaba y se perdía su sha. Un HEAD suelto es un estado válido y
+  pasar de rama a suelto, o a otra rama sobre el mismo commit, es cambio. La guarda del amend (HEAD distinto del
+  re-chequeo) se queda.
 - **Herramienta ausente** (versión vacía): la celda no corre, dice «no corrido: falta X» y no borra su entrada.
   Rc 0 en `--afectados`, rc 1 en la completa, que promete las cuatro. **Pin propio distinto**: la celda corre y no
   se atesta, con el motivo; un pin de otra celda no la frena. «No corrido» se imprime y no se guarda: `--estado`
@@ -108,7 +124,9 @@ Un merge casi siempre conflictúa en `local-gate.json` (los dos lados agregan ce
 como único conflicto, `bash scripts/gate.sh --resolver-atestacion` lee la atestación de `HEAD` y de cada
 `MERGE_HEAD` (no el texto con marcadores), calcula los digests del **índice** del árbol resultante y conserva de
 cada lado sólo la entrada cuyo digest, sello y versiones lo prueban. Si los dos lados prueban una celda, gana
-la que tiene el `.sf3` y después la más nueva. Los campos viejos viajan juntos de un solo lado: el que coincide
+la que tiene el `.sf3` y después la más nueva. La prueba verde del otro lado se conserva aunque `HEAD` no la
+traiga; si `HEAD` trae el bloque `celdas` sin esa celda, el resolutor lo avisa por stderr nombrándola (D54). No se
+guarda una marca de rojo: sería un estado nuevo en el esquema para un caso raro. Los campos viejos viajan juntos de un solo lado: el que coincide
 con el árbol resultante o, si ninguno, el de `HEAD` (el verificador viejo lo rechaza solo). Deja el archivo en el
 índice y no commitea. Con otro archivo en conflicto, o sin merge en curso, se niega y no toca nada. Sirve también
 si git auto-mergeó el archivo sin conflicto (`git merge --no-commit`).
@@ -127,6 +145,14 @@ reintento borra el propio y
 crea otro. Con CoreSimulator colgado el gate da rojo con el comando manual en el mensaje. Un `kill -9` al gate
 deja un simulador huérfano: la corrida siguiente lo nombra con el comando para borrarlo y no lo borra.
 
+El techo global y el heartbeat son subshells del gate. Si el gate muere por un `kill -9`, no pasa por su trap y
+ellos quedarían huérfanos con un pid que otro proceso puede heredar: por eso se retiran solos si el gate deja de ser
+su padre y lo comprueban justo antes de cada señal. Esa comprobación usa `ps`, y un `ps` que falla una vez no es «el
+gate ya no es mi padre»: `hijo_de` distingue sí, no y «`ps` no contestó»; la consulta se reintenta y, si sigue
+muda, los watchers no se retiran: siguen vigilando y lo dicen por stderr una sola vez. Sin `ps` sólo se retiran si
+`kill -0` ve que el gate ya no existe. Nunca se señala un pid sin haber confirmado que es el gate: si al vencer el
+techo `ps` sigue mudo, no hay TERM ni KILL y se dice.
+
 ### Tests y mutantes
 
 Sin toolchain, sólo git, bash y python3 (corren también en el job `cpp-tests` de ubuntu): `bash scripts/test-attestation.sh`
@@ -141,16 +167,16 @@ re-chequeo del árbol antes de escribir, y que se pone rojo si se saca cada piez
   con la forma de los reales, y reproduce el pisado del `ctest -N`. Sin argumentos reparte los casos en procesos. La cabecera trae el recetario
   para agregar uno. `mutate-gate.py` aplica una sustitución por mutante y exige que el test nombrado se ponga rojo.
 
-Cuánto tardan, medido el 2026-12-09 en la Mac de 10 núcleos con carga de 5 a 10 (con la máquina muy cargada, el
+Cuánto tardan, medido el 2026-12-10 en la Mac de 10 núcleos con carga de 2 a 4 (con la máquina muy cargada, el
 doble o más; un timeout con carga alta es infraestructura, no se sube el techo):
 
 | comando | tarda |
 |---|---|
-| `test-gate-attestation.py` (102 casos) | 52 s |
-| `mutate-gate-attestation.py` (72 mutantes) | 1 min |
-| `test-gate-stubs.py` (75 casos, un proceso por CPU) | 2,3 min con 10 procesos; 5,2 min con 6 |
-| `mutate-gate.py` (60 mutantes, 3 en paralelo) | 14 min |
-| `test-attestation.sh` entero | unos 4 min |
+| `test-gate-attestation.py` (117 casos) | 58 s |
+| `mutate-gate-attestation.py` (93 mutantes) | 1 min |
+| `test-gate-stubs.py` (126 casos, un proceso por CPU) | 4,3 min con 10 procesos |
+| `mutate-gate.py` (113 mutantes, 3 en paralelo) | 32 min |
+| `test-attestation.sh` entero | 5,5 min |
 
 ## Sanitizers locales (MINI-056)
 
