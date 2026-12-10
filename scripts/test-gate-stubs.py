@@ -430,6 +430,20 @@ def _guardar(ruta, dato):
         json.dump(dato, f)
 
 
+def documento_de_partida(clon):
+    """El documento con que parten los casos: el de HEAD sin entradas por celda (el esquema viejo), o, si HEAD no trae
+    atestación (una rama cortada antes de que existiera), uno sembrado con los campos viejos de una corrida completa."""
+    ruta = os.path.join(clon, ".github/local-gate.json")
+    if os.path.exists(ruta):
+        doc = _json(ruta)
+        doc.pop("celdas", None)
+        return doc
+    pins = {k: v for k, v in _json(os.path.join(clon, ".github/toolchain-pins.json")).items() if not k.startswith("_")}
+    return {"_comment": "semilla del test", "schema": 1, "digest": "0" * 64,
+            "gates": {c: {"status": "pass", "seconds": 1} for c in ("cpp-tests-macos", "ios", "build", "windows-cross")},
+            "versions": pins, "total_seconds": 4, "created_utc": "2026-01-01T00:00:00Z", "head": "0" * 40}
+
+
 _BASE = []
 
 
@@ -465,10 +479,8 @@ def base():
             _escribir(os.path.join(clon, "scripts", nombre), plantilla % ("check:" + nombre))
     # Los casos parten de un documento sin entradas por celda (el esquema viejo): el que gate.sh enmienda en una rama
     # real ya las trae, y entonces «no hay entrada que borrar» y «los campos viejos quedan como estaban» no se podrían probar.
-    ruta_doc = os.path.join(clon, ".github/local-gate.json")
-    doc = _json(ruta_doc)
-    doc.pop("celdas", None)
-    _escribir(ruta_doc, json.dumps(doc, indent=2, ensure_ascii=False) + "\n", 0o644)
+    _escribir(os.path.join(clon, ".github/local-gate.json"),
+              json.dumps(documento_de_partida(clon), indent=2, ensure_ascii=False) + "\n", 0o644)
     git("add", "-A", cwd=clon)
     git("commit", "--quiet", "-m", "stubs", cwd=clon)
     _BASE.append(clon)
@@ -2339,6 +2351,33 @@ PROHIBIDOS = (
 def prohibidos(texto):
     codigo = ejecutable(texto)
     return [nombre for nombre, rx in PROHIBIDOS if rx.search(codigo)]
+
+
+class TestPartida(unittest.TestCase):
+    def clon_con(self, doc):
+        d = tempfile.mkdtemp(prefix="wma-gate-partida.")
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, ".github"))
+        shutil.copy2(os.path.join(REPO, ".github/toolchain-pins.json"), os.path.join(d, ".github/toolchain-pins.json"))
+        if doc is not None:
+            _guardar(os.path.join(d, ".github/local-gate.json"), doc)
+        return d
+
+    def test_un_HEAD_sin_atestacion_parte_de_una_sembrada_AC_074_4(self):
+        # AC-074.4. Bug: `_json()` sobre un archivo que no existe: la suite entera no arrancaba en una rama cortada
+        # antes de que existiera .github/local-gate.json.
+        doc = documento_de_partida(self.clon_con(None))
+        self.assertNotIn("celdas", doc)
+        self.assertEqual(sorted(doc["gates"]), sorted(CELDAS))
+        self.assertEqual(1, doc["schema"])
+
+    def test_con_y_sin_celdas_los_casos_parten_de_lo_mismo_AC_074_4(self):
+        # AC-074.4. Bug: que los casos dependan de si HEAD ya traía el bloque por celda.
+        viejo = {"schema": 1, "digest": "d" * 64, "gates": {"ios": {"status": "pass", "seconds": 3}}, "head": "e" * 40}
+        con = documento_de_partida(self.clon_con(dict(viejo, celdas={"ios": {"estado": "pass"}})))
+        sin = documento_de_partida(self.clon_con(viejo))
+        self.assertEqual(viejo, con)
+        self.assertEqual(viejo, sin)
 
 
 class TestEstaticos(unittest.TestCase):
