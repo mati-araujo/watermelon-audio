@@ -43,15 +43,16 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   Sin herramienta: «no corrido: falta X» (rc 0 acá, rc 1 en la completa). Pin propio distinto: corre y no se atesta.
 - `gate.sh` a secas corre las cuatro sin mirar la vigencia. Toda corrida que no es `--only` atesta lo que dio verde,
   aunque otra celda o los guardrails den rojo; la celda roja borra su entrada. Con deriva (digest, índice, árbol,
-  ocultos, y HEAD o su rama, que se leen al arrancar) no escribe, no borra ni enmienda nada, también con `--only`.
+  ocultos, y HEAD o su rama, que se leen al arrancar y otra vez justo antes de escribir, también con `--no-amend`)
+  no escribe, no borra ni enmienda nada, también con `--only`; sus notas de `registrar` no se imprimen.
   Un HEAD suelto (sin rama) anda; pasar de rama a suelto, o de una rama a otra sobre el mismo commit, es cambio.
 - `digest`, `gates` y `versions` (los que lee el CI) sólo los mueve una corrida con guardrails y las cuatro celdas
   verdes y todos los pins al día, y sin ningún otro rojo (un sanitizer, por ejemplo). Una corrida parcial o con un
   rojo los deja byte a byte, con una excepción (D53): si una celda da rojo sin deriva y el `digest` viejo prueba ese
   mismo contenido, se quita `gates[celda]` (el verificador del CI ya no la da por probada) y nada más; el mensaje
-  final lo dice. Con un `digest` viejo de otro contenido no se toca nada. El amend lleva **sólo**
+  final lo dice, y sólo dice que el CI ya no la da por probada si el archivo quedó commiteado. Con un `digest` viejo de otro contenido no se toca nada. El amend lleva **sólo**
   `.github/local-gate.json` (`--only`): lo que otro tenga en el índice no viaja; si git add o el amend fallan, o el
-  commit no es el árbol probado, o HEAD cambió desde el re-chequeo, es rojo, no enmienda y no dice «commiteada» ni que
+  commit no es el árbol probado, o HEAD o su rama cambiaron desde el re-chequeo, es rojo, no enmienda y no dice «commiteada» ni que
   el CI va a saltear algo. Un commit ajeno hecho durante la corrida ya es deriva (HEAD se lee al arrancar): conserva su sha.
 - `--only X` no atesta ni enmienda. Si X da rojo con el árbol limpio y sin deriva, borra su entrada vigente (y su
   `gates[X]` si el digest viejo prueba ese contenido) y lo dice.
@@ -71,7 +72,9 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   `ps` que falla no es «ya no soy su hijo»: `hijo_de` distingue sí, no y «`ps` no contestó», `padre_confirmado` lo
   reintenta, y si sigue mudo los watchers siguen vigilando y lo dicen por stderr una vez por corrida. Sin `ps` sólo
   se retiran si `kill -0` ve que el gate no existe. Nunca se señala un pid sin haber confirmado que es el gate: si al
-  vencer el techo `ps` sigue mudo, no hay TERM ni KILL y se dice.
+  vencer el techo `ps` sigue mudo, el watcher avisa una vez y reintenta cada segundo hasta confirmarlo (y ahí señala) o
+  hasta que `kill -0` vea que el gate no existe; el techo se mide por reloj (`SECONDS`), no por tajadas. Con `ps` roto,
+  TERM y Ctrl-C matan al menos al hijo directo (`PASO_PID`) y dicen que no pudieron listar a los descendientes.
 - `run-cpp-tests.sh` deja el `LastTest.log` de la suite en `<build dir>/LastTest.suite.log` (su `ctest -N` pisa el
   original con uno vacío); `gate.sh` lee esa copia.
 - Si tocás `gate.sh`, `gate-attestation.py` o `build-harness.sh`: `bash scripts/test-attestation.sh` (corre

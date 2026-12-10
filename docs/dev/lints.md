@@ -71,7 +71,7 @@ escapes ANSI. Ayuda y rc: `python3 scripts/gate-attestation.py --help`.
 |---|---|---|
 | `gate.sh` | guardrails y las cuatro celdas, sin mirar la vigencia | las celdas verdes; los campos viejos sólo si guardrails y las cuatro dieron verde con todos los pins al día |
 | `--afectados [base]` | guardrails y las celdas afectadas respecto de `base` (default `origin/master`) que no estén vigentes y que esta máquina pueda correr | las verdes; los campos viejos como la completa (una corrida que dejó celdas vigentes sin correr nunca es completa) |
-| `--only CELDA` | una celda | nada, y no enmienda; si da rojo con el árbol limpio y sin deriva, borra su entrada vigente |
+| `--only CELDA` | una celda | nada, y no enmienda; si da rojo con el árbol limpio y sin deriva, borra su entrada vigente y quita su `gates[celda]` de los campos viejos si el `digest` viejo es el de este contenido (D53) |
 | `--estado [base]` | nada | nada: una línea por cada una de las 8 celdas; no observa el toolchain ni llama a Gradle ni exige árbol limpio |
 | `--resolver-atestacion` | nada | el archivo, ya en el índice, sin commitear |
 
@@ -88,11 +88,11 @@ Las reglas que no se ven en la tabla, y por qué:
 - **Con deriva no se escribe nada**, tampoco un borrado: ni digest viejo, ni digest de celda, ni índice, ni árbol,
   ni archivos ocultos (`skip-worktree`, `assume-unchanged`) pueden haber cambiado desde el arranque. Sin eso no se
   sabe sobre qué contenido dio el rojo. Es el re-chequeo de siempre (`local_first.md` §7.12), antes de escribir.
-- **HEAD y su rama se leen al arrancar** (D52), junto a los digests, y también cuentan: si cambian en el re-chequeo
-  es deriva, con `--only` también. Con varias sesiones en un worktree, un commit ajeno (de prosa, que no mueve ningún
+- **HEAD y su rama se leen al arrancar** (D52), junto a los digests, y también cuentan: si cambian cuando se
+  releen —justo antes de escribir, también con `--no-amend`— es deriva, con `--only` también. Con varias sesiones en un worktree, un commit ajeno (de prosa, que no mueve ningún
   digest, o vacío) hecho durante la corrida se enmendaba y se perdía su sha. Un HEAD suelto es un estado válido y
-  pasar de rama a suelto, o a otra rama sobre el mismo commit, es cambio. La guarda del amend (HEAD distinto del
-  re-chequeo) se queda.
+  pasar de rama a suelto, o a otra rama sobre el mismo commit, es cambio. La guarda del amend se queda y mira
+  también la rama: si HEAD o su rama cambiaron desde esa relectura es rojo y no enmienda.
 - **Herramienta ausente** (versión vacía): la celda no corre, dice «no corrido: falta X» y no borra su entrada.
   Rc 0 en `--afectados`, rc 1 en la completa, que promete las cuatro. **Pin propio distinto**: la celda corre y no
   se atesta, con el motivo; un pin de otra celda no la frena. «No corrido» se imprime y no se guarda: `--estado`
@@ -103,7 +103,8 @@ Las reglas que no se ven en la tabla, y por qué:
   escribe ni se enmienda. El amend es el de siempre (`--no-amend` lo omite).
 - **Los campos viejos viajan juntos** y sólo los mueve una corrida que en esa misma pasada dio verdes los
   guardrails y las cuatro celdas con todos los pins al día. Cuatro entradas vigentes juntadas de corridas
-  distintas no alcanzan (D36): con el filtro todavía sin decidir en el CI, sería dejarlo decidir.
+  distintas no alcanzan (D36): con el filtro todavía sin decidir en el CI, sería dejarlo decidir. La única excepción
+  es D53: un rojo sobre el mismo contenido que prueba el `digest` viejo quita `gates[celda]` y nada más.
 - El resumen final nombra cada celda con **su** palabra: `atestada`, `vigente`, `no-afectada`, `no corrido: …`,
   `corrida sin atestar: …` o `roja`. Nunca «verde» ni «pass» por algo que no corrió.
 

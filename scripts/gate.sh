@@ -20,7 +20,8 @@
 # atesta lo que dio verde, tambien si otra celda o los guardrails dieron rojo; una celda roja borra su entrada.
 # Una celda sin herramienta no corre («no corrido: falta X», rc 1 en la completa, rc 0 en --afectados); con un pin
 # propio distinto corre y no se atesta. Los campos viejos (`digest`, `gates`, `versions`) los mueve SOLO una
-# corrida con los guardrails y las cuatro celdas verdes, todos los pins al dia y ningun otro rojo (un sanitizer). `--only` no atesta ni enmienda;
+# corrida con los guardrails y las cuatro celdas verdes, todos los pins al dia y ningun otro rojo (un sanitizer);
+# un rojo sobre el mismo contenido que prueba el `digest` viejo sólo les quita `gates[celda]` (D53). `--only` no atesta ni enmienda;
 # si su celda da rojo con el arbol limpio y sin deriva, borra su entrada vigente.
 #
 # GATE_TIMINGS_FILE=<archivo>: si esta definida, cada paso AGREGA una linea
@@ -1118,7 +1119,8 @@ armar_corrida() {
     local c sep="" guardrails="$GUARD"
     [ "$MODE" = only ] && guardrails=no-corrida
     # Los campos viejos prometen «todo verde»: un rojo de CUALQUIER parte de la corrida (guardrails, una celda, un
-    # sanitizer) los deja donde estaban. Las entradas por celda verdes se atestan igual.
+    # sanitizer) los deja donde estaban, salvo `gates[celda]` de una celda roja sobre el mismo contenido (D53: lo quita
+    # `registrar`). Las entradas por celda verdes se atestan igual.
     [ "$RC" -ne 0 ] && [ "$guardrails" = verde ] && guardrails=rojo
     printf '{"arranque":{"digests":%s,"legado":"%s"},"guardrails":"%s","total_seconds":%s,"celdas":{' \
         "$(digests_json)" "$DIGEST_T0" "$guardrails" "$TOTAL"
