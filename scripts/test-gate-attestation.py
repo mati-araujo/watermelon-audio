@@ -1166,17 +1166,21 @@ class TestEstado(unittest.TestCase):
         self.assertEqual((filas["build"][0], filas["ios"][0]), ("atestada", "atestada"))
         self.assertEqual(filas[MACOS][0], "falta")
 
-    def test_release_con_cpp_tests_macos_sin_sf3_o_con_salteados_no_cuenta(self):
-        # AC-074.8. Bug: un release atestado con una suite que se salteó 16 tests por no tener el .sf3.
+    def test_release_con_cpp_tests_macos_sin_sf3_no_cuenta_y_con_salteados_si(self):
+        # AC-074.8. Bug: un release atestado con una suite corrida sin el .sf3 (D77: ya no se exigen 0 salteados).
         r = Repo(self)
         r.rama("f")
         r.escribir("gradle.properties", "version=1.1.0\n")
         r.commit()
-        for over in ({"sf3": None}, {"salteados_por_recurso": 3}):
-            r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS, **over)}})
-            filas, _ = r.estado()
-            self.assertEqual(filas[MACOS][0], "falta", over)
-            self.assertIn("release", filas[MACOS][1])
+        r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS, sf3=None)}})
+        filas, _ = r.estado()
+        self.assertEqual(filas[MACOS][0], "falta")
+        self.assertIn("release", filas[MACOS][1])
+        # AC-074.10. D77: los salteados por recurso se nombran y ya no bloquean; lo que bloquea es el .sf3 ausente.
+        r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS, salteados_por_recurso=28)}})
+        filas, _ = r.estado()
+        self.assertEqual(filas[MACOS][0], "atestada")
+        self.assertIn("salteados por recurso 28", filas[MACOS][1])
 
     def test_arbol_sucio_lo_avisa(self):
         # AC-074.8. Bug: informar sobre el índice sin decir que el disco es otro.
@@ -1745,6 +1749,627 @@ class TestCli(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         p = subprocess.run([sys.executable, SCRIPT, "digest"], cwd=tmp, env=_env(), capture_output=True, text=True)
         self.assertEqual(p.returncode, 3)
+
+
+# ============================================================================
+# REQ-074 S4: «probada para un release» (AC-074.10 y .11). Una sola función, `probada_para_release`, y su
+# subcomando `probada`. Los tests de la función son puros; los del subcomando arman repos git reales con las
+# refs `refs/remotes/origin/*` puestas a mano (la función nunca usa la red).
+# ============================================================================
+LINUX = ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan")
+ABSENTE = object()
+_MOD = None
+
+
+def mod():
+    global _MOD
+    if _MOD is None:
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("ga_bajo_prueba", SCRIPT)
+        _MOD = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_MOD)
+    return _MOD
+
+
+def pins_reales():
+    with open(os.path.join(RAIZ, ".github", "toolchain-pins.json"), encoding="utf-8") as f:
+        return {k: v for k, v in json.load(f).items() if not k.startswith("_")}
+
+
+PINS = pins_reales()
+DIG = {c: hashlib.sha256(("digest " + c).encode()).hexdigest() for c in LOCALES}
+
+
+def entrada_pura(celda, digest=None, pins=None, **over):
+    pins = pins or PINS
+    e = {"estado": "pass", "digest": digest or DIG[celda], "versiones": {k: pins[k] for k in sorted(MAPA[celda])},
+         "segundos": 10, "creada_utc": "2026-12-09T10:00:00Z", "head": "a" * 40}
+    if celda == MACOS:
+        e.update(tests=2481, salteados_por_recurso=0, salteados_otros=3, sf3={"sha256": "b" * 64, "origen": "../NoisyPad"})
+    sello = over.pop("sello", None)
+    e.update(over)
+    e["sello"] = sello or sellar(celda, e)
+    return e
+
+
+def doc_puro(celdas=LOCALES, **over):
+    return {"_comment": "c", "schema": 1, "celdas": {c: entrada_pura(c, **over.get(c, {})) for c in celdas}}
+
+
+def fuente(nombre, doc, estado="ok", motivo=None):
+    return (nombre, doc, estado, motivo)
+
+
+def jobs_ok(**cambios):
+    j = {c: "success" for c in OCHO}
+    for c, v in cambios.items():
+        c = c.replace("_", "-")
+        if v is ABSENTE:
+            j.pop(c, None)
+        else:
+            j[c] = v
+    return j
+
+
+def probada(fuentes, jobs, digests=None):
+    return mod().probada_para_release(digests or DIG, PINS, iter(fuentes), jobs)
+
+
+class TestProbadaFuncion(unittest.TestCase):
+    def todas_ok(self, res):
+        return all(res[c]["ok"] for c in OCHO)
+
+    def test_las_ocho_probadas_con_atestacion_vigente_y_linux_en_success(self):
+        # AC-074.10. Bug: una función que nunca da «probada» (o siempre): la fixture completa es el caso feliz.
+        res = probada([fuente("el árbol", doc_puro())], jobs_ok())
+        self.assertEqual(list(res), OCHO)
+        self.assertTrue(self.todas_ok(res), {c: r["motivo"] for c, r in res.items()})
+        self.assertEqual(res["build"]["fuente"], "el árbol")
+        self.assertEqual(res["lints"]["clase"], ("ok",))
+
+    def test_cpp_tests_macos_sin_sf3_no_esta_probada(self):
+        # AC-074.11. Bug (B1/D77): verificar no miraba el .sf3: una suite corrida sin él probaba lo que no probó.
+        res = probada([fuente("el árbol", doc_puro(**{MACOS: {"sf3": None}}))], jobs_ok())
+        self.assertFalse(res[MACOS]["ok"])
+        self.assertIn("sf3", res[MACOS]["motivo"])
+        self.assertIn("atestar", res[MACOS]["clase"])
+        for c in ("build", "ios", "windows-cross"):
+            self.assertTrue(res[c]["ok"], c)
+
+    def test_sf3_mal_formado_no_cuenta_como_presente(self):
+        # AC-074.11. Bug: «presente» = truthy: un sf3 sin origen o con una ruta absoluta pasaría.
+        for sf3 in ({"sha256": "b" * 64}, {"sha256": "b" * 64, "origen": "/Users/x/a.sf3"},
+                    {"sha256": "zz", "origen": "../NoisyPad"}, {"sha256": "b" * 64, "origen": "../NoisyPad", "x": 1},
+                    "presente", [], 1):
+            res = probada([fuente("el árbol", doc_puro(**{MACOS: {"sf3": sf3}}))], jobs_ok())
+            self.assertFalse(res[MACOS]["ok"], sf3)
+
+    def test_cpp_tests_macos_con_28_salteados_por_recurso_pasa_y_los_nombra(self):
+        # AC-074.11. Bug (B1): exigir 0 salteados: hay 28 que se saltean siempre y no saldría ningún release.
+        res = probada([fuente("el árbol", doc_puro(**{MACOS: {"salteados_por_recurso": 28}}))], jobs_ok())
+        self.assertTrue(res[MACOS]["ok"], res[MACOS]["motivo"])
+        self.assertIn("28", res[MACOS]["motivo"])
+
+    def test_digest_de_otro_arbol_no_prueba(self):
+        # AC-074.10. Bug: una entrada de otro contenido contada como prueba de este.
+        res = probada([fuente("el árbol", doc_puro(**{"build": {"digest": "0" * 64}}))], jobs_ok())
+        self.assertFalse(res["build"]["ok"])
+        self.assertIn("digest de otro árbol", res["build"]["motivo"])
+        self.assertTrue(res["ios"]["ok"])
+
+    def test_pins_viejos_no_prueban(self):
+        # AC-074.10. Bug: una entrada hecha con otro toolchain contada como vigente.
+        viejos = dict(PINS)
+        viejos["xcode"] = "0.0"
+        doc = {"schema": 1, "celdas": {c: entrada_pura(c, pins=viejos) for c in LOCALES}}
+        res = probada([fuente("el árbol", doc)], jobs_ok())
+        for c in LOCALES:
+            self.assertFalse(res[c]["ok"], c)
+            self.assertIn("pin", res[c]["motivo"])
+
+    def test_sello_roto_no_prueba(self):
+        # AC-074.10. Bug: un auto-merge que mezcla campos y se lee como prueba.
+        doc = doc_puro()
+        doc["celdas"]["ios"]["segundos"] = 11
+        res = probada([fuente("el árbol", doc)], jobs_ok())
+        self.assertFalse(res["ios"]["ok"])
+        self.assertIn("sello", res["ios"]["motivo"])
+
+    def test_celda_local_corrida_sin_atestar_no_esta_probada(self):
+        # AC-074.10. Bug: que `success` del runner reemplace a la atestación (D77: corrida no es atestada).
+        res = probada([fuente("el árbol", doc_puro(("ios", MACOS, "windows-cross")))], jobs_ok(build="success"))
+        self.assertFalse(res["build"]["ok"])
+        self.assertIn("atestar", res["build"]["clase"])
+        self.assertIn("sin entrada", res["build"]["motivo"])
+
+    def test_celda_local_en_failure_bloquea_aunque_este_atestada(self):
+        # AC-074.10. Bug: la atestación como escape de un rojo del runner.
+        res = probada([fuente("el árbol", doc_puro())], jobs_ok(build="failure"))
+        self.assertFalse(res["build"]["ok"])
+        self.assertIn("relanzar", res["build"]["clase"])
+        self.assertIn("failure", res["build"]["motivo"])
+
+    def test_cualquier_otra_conclusion_de_una_celda_local_bloquea(self):
+        # AC-074.10. Bug: una lista negra de conclusiones (sólo `failure`): timed_out o una desconocida pasarían.
+        for concl in ("timed_out", "startup_failure", "action_required", "stale", "neutral", "algo-nuevo", ""):
+            res = probada([fuente("el árbol", doc_puro())], jobs_ok(ios=concl))
+            self.assertFalse(res["ios"]["ok"], repr(concl))
+
+    def test_cancelled_skipped_o_ausente_de_una_celda_local_atestada_no_suma_ni_resta(self):
+        # AC-074.10. Bug: bloquear por un cancelled de falta de runner (PR 455): la atestación decide.
+        for concl in ("cancelled", "skipped", "success", None, ABSENTE):
+            res = probada([fuente("el árbol", doc_puro())], jobs_ok(cpp_tests_macos=concl))
+            self.assertTrue(res[MACOS]["ok"], repr(concl))
+        res = probada([fuente("el árbol", doc_puro(("ios", "build", "windows-cross")))], jobs_ok(cpp_tests_macos="cancelled"))
+        self.assertFalse(res[MACOS]["ok"])
+
+    def test_linux_sólo_success_prueba(self):
+        # AC-074.10. Bug: contar skipped o cancelled de Linux como verde (TSan skipped en el run de un tag).
+        for concl in ("skipped", "cancelled", "failure", "timed_out", "algo-nuevo", "", None, ABSENTE):
+            res = probada([fuente("el árbol", doc_puro())], jobs_ok(cpp_tests_tsan=concl))
+            self.assertFalse(res["cpp-tests-tsan"]["ok"], repr(concl))
+            self.assertIn("relanzar", res["cpp-tests-tsan"]["clase"], repr(concl))
+            for c in OCHO:
+                if c != "cpp-tests-tsan":
+                    self.assertTrue(res[c]["ok"], (concl, c))
+
+    def test_run_inexistente_deja_las_cuatro_de_linux_sin_probar(self):
+        # AC-074.10. Bug: sin run, la ausencia se lee como «nada falló».
+        res = probada([fuente("el árbol", doc_puro())], {})
+        for c in LINUX:
+            self.assertFalse(res[c]["ok"], c)
+        for c in LOCALES:
+            self.assertTrue(res[c]["ok"], c)
+
+    def test_sin_jobs_las_de_linux_no_se_saben_nunca_probadas(self):
+        # AC-074.10. Bug: el uso local de --estado dando por probadas las celdas que sólo el run del CI sabe.
+        res = probada([fuente("el árbol", doc_puro())], None)
+        for c in LINUX:
+            self.assertFalse(res[c]["ok"], c)
+            self.assertIn("no se sabe acá", res[c]["motivo"])
+            self.assertIn("no-se-sabe", res[c]["clase"])
+
+    def test_vale_la_primera_fuente_que_prueba_y_no_se_mezclan_campos(self):
+        # AC-074.10. Bug: armar una celda con el sf3 de una fuente y los pins de otra.
+        sin_sf3 = doc_puro(**{MACOS: {"sf3": None}})
+        con_sf3 = doc_puro()
+        con_sf3["celdas"][MACOS]["salteados_por_recurso"] = 5
+        con_sf3["celdas"][MACOS]["sello"] = sellar(MACOS, {k: v for k, v in con_sf3["celdas"][MACOS].items() if k != "sello"})
+        res = probada([fuente("el árbol", sin_sf3), fuente("origin/master", con_sf3), fuente("la rama", doc_puro())], jobs_ok())
+        self.assertEqual(res[MACOS]["fuente"], "origin/master")
+        self.assertEqual(res["build"]["fuente"], "el árbol")
+        self.assertIn("5", res[MACOS]["motivo"])
+
+    def test_las_fuentes_siguientes_se_consultan_sólo_si_a_la_primera_le_falta_algo(self):
+        # AC-074.10. Bug: leer la rama y master aunque el árbol ya pruebe todo (costo y superficie para nada).
+        consultadas = []
+
+        def gen(completa):
+            consultadas.append("el árbol")
+            yield fuente("el árbol", doc_puro() if completa else doc_puro(("build",)))
+            consultadas.append("origin/master")
+            yield fuente("origin/master", doc_puro(("ios", MACOS, "windows-cross")))
+            consultadas.append("la rama")
+            yield fuente("la rama", doc_puro())
+        res = probada(gen(True), jobs_ok())
+        self.assertEqual(consultadas, ["el árbol"])
+        self.assertTrue(self.todas_ok(res))
+        consultadas.clear()
+        res = probada(gen(False), jobs_ok())
+        self.assertEqual(consultadas, ["el árbol", "origin/master"])
+        self.assertTrue(self.todas_ok(res))
+
+    def test_fuente_ilegible_se_dice_distinto_de_inexistente(self):
+        # AC-074.10. Bug: «no existe la rama» y «no se puede leer» con el mismo mensaje y la misma salida.
+        res = probada([fuente("el árbol", doc_puro(("build",))), fuente("la rama", None, "ilegible", "JSON roto"),
+                       fuente("origin/master", None, "ausente", "no existe")], jobs_ok())
+        self.assertIn("ilegible", res["ios"]["clase"])
+        self.assertIn("no se puede leer", res["ios"]["motivo"])
+        res = probada([fuente("el árbol", doc_puro(("build",))), fuente("la rama", None, "ausente", "no existe")], jobs_ok())
+        self.assertIn("atestar", res["ios"]["clase"])
+        self.assertNotIn("ilegible", res["ios"]["clase"])
+
+    def test_una_fuente_ilegible_no_tapa_lo_que_otra_prueba(self):
+        # AC-074.10. Bug: abortar todo por la primera fuente rota aunque la siguiente pruebe la celda.
+        res = probada([fuente("el árbol", None, "ilegible", "JSON roto"), fuente("la rama", doc_puro())], jobs_ok())
+        self.assertTrue(self.todas_ok(res))
+
+    def test_fuente_mal_formada_o_doc_que_no_es_objeto_no_prueba(self):
+        # AC-074.10. Bug: un doc que es lista o string rompe la función con un traceback.
+        for doc in ([], "x", 1, None, {"celdas": []}, {"celdas": {"build": 1}}):
+            res = probada([fuente("el árbol", doc)], jobs_ok())
+            for c in LOCALES:
+                self.assertFalse(res[c]["ok"], (doc, c))
+
+    def test_cada_resultado_trae_ok_motivo_fuente_y_clase(self):
+        # AC-074.10. Bug: un contrato implícito entre la función y quienes la consumen (corte, publish, gate-final).
+        res = probada([fuente("el árbol", doc_puro())], jobs_ok(lints="failure"))
+        for c in OCHO:
+            self.assertEqual(set(res[c]), {"ok", "motivo", "fuente", "clase"}, c)
+            self.assertIsInstance(res[c]["ok"], bool)
+            self.assertIsInstance(res[c]["clase"], tuple)
+        self.assertIsNone(res["lints"]["fuente"])
+
+
+# --- el subcomando `probada` sobre repos git reales ----------------------------------------------------------
+
+class RepoRel(Repo):
+    def __init__(self, test):
+        super().__init__(test)
+        self.test = test
+        self.n = 0
+
+    def sha(self, rev="HEAD"):
+        return self.git("rev-parse", rev).strip()
+
+    def suelto(self, rev="HEAD"):
+        self.git("checkout", "-q", "--detach", rev)
+
+    def poner_ref(self, nombre, rev):
+        self.git("update-ref", nombre, self.sha(rev))
+
+    def master(self, rev="HEAD"):
+        self.poner_ref("refs/remotes/origin/master", rev)
+
+    def rama_att(self, s, rev):
+        self.poner_ref("refs/remotes/origin/atestacion/" + s, rev)
+
+    def aparte(self, base, cambios, mensaje="aparte"):
+        """Un commit sobre `base` con `cambios` {ruta: texto | None (borrar)}; vuelve a `base` suelto."""
+        self.suelto(base)
+        for ruta, texto in cambios.items():
+            if texto is None:
+                self.git("rm", "-q", "-f", ruta)
+            else:
+                self.escribir(ruta, texto)
+        self.commit(mensaje)
+        nuevo = self.sha()
+        self.suelto(base)
+        return nuevo
+
+    def doc_texto(self, doc=None):
+        return json.dumps(doc if doc is not None else self.doc_valido(), indent=2, ensure_ascii=False) + "\n"
+
+    def escenario(self, doc_en_arbol=True):
+        """S = HEAD suelto; con la atestación en su árbol o sin ella; origin/master = S."""
+        if doc_en_arbol:
+            self.doc(self.doc_valido())
+            self.commit("atestación en el árbol")
+        else:
+            self.commit("un commit")
+        self.suelto()
+        self.master()
+        return self.sha()
+
+    def archivo_jobs(self, sha=None, run_id=777, jobs=None, crudo=None):
+        self.n += 1
+        ruta = os.path.join(self.raiz, "jobs-%d.json" % self.n)
+        with open(ruta, "w", encoding="utf-8") as f:
+            f.write(crudo if crudo is not None else json.dumps(
+                {"sha": sha or self.sha(), "run_id": run_id, "run_number": 5, "jobs": jobs or jobs_ok()}))
+        return ruta
+
+    def probada(self, *extra, sha=None, jobs=None, cwd=None, script=None, env=None):
+        args = ["probada", "--sha=" + (self.sha() if sha is None else sha), "--jobs", jobs or self.archivo_jobs()] + list(extra)
+        p = subprocess.run([sys.executable, "-I", script or os.path.join("scripts", "gate-attestation.py")] + args,
+                           cwd=cwd or self.d, env=_env(env), capture_output=True, text=True, timeout=300)
+        self.test.assertNotIn("Traceback", p.stderr)
+        self.test.assertNotIn("Traceback", p.stdout)
+        return p.returncode, p.stdout, p.stderr
+
+    def filas(self, out):
+        filas = {}
+        for l in out.splitlines():
+            p = l.split("\t")
+            if len(p) == 5:
+                filas[p[0]] = {"ok": p[1] == "ok", "clase": p[2], "fuente": p[3], "motivo": p[4]}
+        return filas
+
+
+def todas_las_ocho(test, filas):
+    test.assertEqual(sorted(filas), sorted(OCHO))
+
+
+class TestProbadaSubcomando(unittest.TestCase):
+    def verde(self, r, rc_out_err):
+        rc, out, err = rc_out_err
+        self.assertEqual(rc, 0, out + err)
+        filas = r.filas(out)
+        todas_las_ocho(self, filas)
+        for c in OCHO:
+            self.assertTrue(filas[c]["ok"], (c, filas[c]))
+        return filas
+
+    def negada(self, r, rc_out_err, celdas=None):
+        rc, out, err = rc_out_err
+        self.assertNotEqual(rc, 0, out + err)
+        filas = r.filas(out)
+        todas_las_ocho(self, filas)
+        for c in (celdas or OCHO):
+            self.assertFalse(filas[c]["ok"], (c, filas[c]))
+        return filas, err
+
+    def test_la_atestacion_del_arbol_de_S_prueba_las_ocho_con_rc_0(self):
+        # AC-074.10. Bug: el caso feliz que nunca sale (el publish de un commit bien atestado).
+        r = RepoRel(self)
+        r.escenario()
+        filas = self.verde(r, r.probada())
+        self.assertEqual(filas["build"]["fuente"], "el árbol de S")
+
+    def test_la_punta_de_origin_master_prueba_lo_que_el_arbol_no_trae(self):
+        # AC-074.10. Bug: ignorar que el commit de atestación llegó a master después de S.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        m = r.aparte(s, {ATESTACION: r.doc_texto()})
+        r.master(m)
+        filas = self.verde(r, r.probada())
+        self.assertEqual(filas["build"]["fuente"], "origin/master")
+
+    def test_la_rama_atestacion_S_prueba_si_desciende_y_toca_sólo_la_atestacion(self):
+        # AC-074.11. Bug: que la salida documentada de la negativa no salga (D79): la prueba subida a la rama.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto()}))
+        filas = self.verde(r, r.probada())
+        self.assertEqual(filas["ios"]["fuente"], "atestacion/" + s[:12])
+
+    def test_las_fuentes_se_completan_celda_por_celda(self):
+        # AC-074.10. Bug: exigir las cuatro en una sola fuente: la rama puede traer sólo lo que faltaba.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.master(r.aparte(s, {ATESTACION: r.doc_texto(r.doc_valido(("build", "ios")))}))
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(r.doc_valido((MACOS, "windows-cross")))}))
+        filas = self.verde(r, r.probada())
+        self.assertEqual((filas["build"]["fuente"], filas[MACOS]["fuente"]), ("origin/master", "atestacion/" + s[:12]))
+
+    def test_rama_que_no_desciende_de_S_no_prueba(self):
+        # AC-074.11. Bug: aceptar una rama con la atestación de otro commit (fork o historia ajena).
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s + "~1", {ATESTACION: r.doc_texto()}))
+        filas, err = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("no desciende", filas["build"]["motivo"])
+
+    def test_rama_que_toca_otro_archivo_no_prueba(self):
+        # AC-074.11. Bug: una rama con atestación válida y código distinto: lo probado no es lo tageado.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(), "docs/guia.md": "otra prosa\n"}))
+        filas, _ = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("toca", filas["build"]["motivo"])
+        # y también si el otro archivo entra en un commit intermedio y la atestación en el último
+        c1 = r.aparte(s, {"docs/guia.md": "otra prosa\n"})
+        r.rama_att(s, r.aparte(c1, {ATESTACION: r.doc_texto()}))
+        self.negada(r, r.probada(), LOCALES)
+
+    def test_rama_inexistente_se_dice_inexistente_y_trae_la_salida(self):
+        # AC-074.11. Bug: confundir «no existe la rama» con «no se puede leer» (cada una tiene otra salida).
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        filas, err = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("no existe", filas["build"]["motivo"])
+        self.assertEqual(filas["build"]["clase"], "atestar")
+        self.assertIn("atestacion/" + s, err)
+
+    def test_punta_igual_a_S_no_prueba(self):
+        # AC-074.11. Bug: «desciende» con >=: la rama apuntando a S mismo no agrega ninguna prueba.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, s)
+        filas, _ = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("no desciende", filas["build"]["motivo"])
+
+    def test_una_rama_sin_cambios_sobre_S_no_prueba(self):
+        # AC-074.11. Bug: el diff vacío cumple «sólo toca la atestación» por vacuidad.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s, {}, "vacío"))
+        filas, _ = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("toca", filas["build"]["motivo"])
+
+    def test_la_atestacion_de_la_rama_tiene_que_ser_un_archivo_regular(self):
+        # AC-074.11. Bug: un symlink o un modo raro en el único archivo permitido.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.suelto(s)
+        os.makedirs(os.path.join(r.d, ".github"), exist_ok=True)
+        os.symlink("toolchain-pins.json", os.path.join(r.d, ATESTACION))
+        r.commit("symlink")
+        punta = r.sha()
+        r.suelto(s)
+        r.rama_att(s, punta)
+        filas, _ = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("regular", filas["build"]["motivo"])
+
+    def test_una_entrada_falsa_que_sólo_esta_en_la_historia_de_la_rama_no_cuenta(self):
+        # AC-074.11. Bug (D79): buscar en la historia: un commit intermedio de un fork, agregado y revertido.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        c1 = r.aparte(s, {ATESTACION: r.doc_texto()})
+        c2 = r.aparte(c1, {ATESTACION: r.doc_texto({"schema": 1, "celdas": {}})}, "revierte")
+        r.rama_att(s, c2)
+        self.negada(r, r.probada(), LOCALES)
+
+    def test_una_entrada_falsa_que_sólo_esta_en_la_historia_de_master_no_cuenta(self):
+        # AC-074.10. Bug: lo mismo en master: sólo vale la punta.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        c1 = r.aparte(s, {ATESTACION: r.doc_texto()})
+        c2 = r.aparte(c1, {ATESTACION: r.doc_texto({"schema": 1, "celdas": {}})}, "revierte")
+        r.master(c2)
+        self.negada(r, r.probada(), LOCALES)
+
+    def test_una_rama_o_un_tag_local_con_el_mismo_nombre_no_cuentan(self):
+        # AC-074.11. Bug: resolver `origin/master` o `atestacion/<S>` por nombre corto: gana una rama local o un tag.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        buena = r.aparte(s, {ATESTACION: r.doc_texto()})
+        r.poner_ref("refs/heads/origin/master", buena)
+        r.poner_ref("refs/heads/atestacion/" + s, buena)
+        r.poner_ref("refs/tags/atestacion/" + s, buena)
+        r.poner_ref("refs/remotes/origin/atestacion-" + s, buena)
+        self.negada(r, r.probada(), LOCALES)
+
+    def test_json_roto_es_no_se_puede_leer_y_no_inexistente(self):
+        # AC-074.10. Bug: un JSON roto leído como «sin entradas»: la salida correcta es otra.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s, {ATESTACION: "{roto"}))
+        filas, err = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("no se puede leer", filas["build"]["motivo"])
+        self.assertEqual(filas["build"]["clase"], "ilegible")
+        r2 = RepoRel(self)
+        s = r2.escenario(doc_en_arbol=False)
+        r2.master(r2.aparte(s, {ATESTACION: "[1, 2"}))
+        filas, _ = self.negada(r2, r2.probada(), LOCALES)
+        self.assertIn("no se puede leer", filas["build"]["motivo"])
+
+    def test_clon_shallow_se_niega_diciendo_que_no_se_puede_leer(self):
+        # AC-074.11. Bug: en un clon shallow `merge-base --is-ancestor` miente: la descendencia no se puede juzgar.
+        r = RepoRel(self)
+        s = r.escenario()
+        clon = os.path.join(r.raiz, "clon")
+        _git(r.raiz, "clone", "-q", "--depth", "1", "--branch", "master", "file://" + r.d, clon)
+        _git(clon, "checkout", "-q", "--detach", s)
+        sombra = RepoRel(self)
+        sombra.d = clon
+        filas, err = self.negada(sombra, sombra.probada(sha=s, jobs=r.archivo_jobs(sha=s)))
+        self.assertIn("shallow", err + "".join(f["motivo"] for f in filas.values()))
+
+    def test_sin_la_ref_de_master_se_niega_diciendo_que_no_se_puede_leer(self):
+        # AC-074.10. Bug: sin origin/master la comprobación de «S ya está en master» se saltea en silencio.
+        r = RepoRel(self)
+        r.escenario()
+        r.git("update-ref", "-d", "refs/remotes/origin/master")
+        filas, err = self.negada(r, r.probada())
+        self.assertIn("no se puede leer", err)
+        self.assertIn("origin/master", err)
+
+    def test_S_tiene_que_ser_ancestro_de_master(self):
+        # AC-074.10. Bug: publicar un commit que nunca llegó a master (de una rama o de un fork).
+        r = RepoRel(self)
+        s = r.escenario()
+        otro = r.aparte(s + "~1", {"docs/guia.md": "otro\n"})
+        r.master(otro)
+        _, err = self.negada(r, r.probada())
+        self.assertIn("origin/master", err)
+
+    def test_S_igual_a_la_punta_de_master_es_valido(self):
+        # AC-074.10. Bug: exigir ancestro estricto de master: el último commit de master no se podría publicar.
+        r = RepoRel(self)
+        r.escenario()
+        self.verde(r, r.probada())
+
+    def test_HEAD_distinto_de_S_se_niega(self):
+        # AC-074.11. Bug: el checkout es de otro commit: el digest y los pins serían de otro árbol.
+        r = RepoRel(self)
+        s = r.escenario()
+        r.commit("otro")
+        r.master()
+        _, err = self.negada(r, r.probada(sha=s, jobs=r.archivo_jobs(sha=s)))
+        self.assertIn("HEAD", err)
+
+    def test_S_que_no_son_40_hex_se_niega_nombrando_las_ocho(self):
+        # AC-074.11. Bug: aceptar una rama o un sha corto: `HEAD` o `v2.29.0` resuelven a lo que quiera quien dispara.
+        r = RepoRel(self)
+        s = r.escenario()
+        for malo in ("HEAD", s[:12], s.upper(), "v2.29.0", "--help", ""):
+            rc, out, err = r.probada(sha=malo)
+            self.assertNotEqual(rc, 0, malo)
+            todas_las_ocho(self, r.filas(out))
+
+    def test_indice_o_archivo_de_decision_tocados_se_niegan(self):
+        # AC-074.11. Bug: el digest sale del índice: un `git add` previo cambia lo que se verifica.
+        r = RepoRel(self)
+        r.escenario()
+        r.escribir(HARNESS, "otra cosa\n")
+        r.git("add", HARNESS)
+        _, err = self.negada(r, r.probada())
+        self.assertIn("índice", err)
+        r2 = RepoRel(self)
+        r2.escenario()
+        r2.escribir("scripts/affected-gates.py", r2.leer("scripts/affected-gates.py") + "\n# x\n")
+        self.negada(r2, r2.probada())
+
+    def test_el_archivo_de_jobs_de_otro_sha_se_niega(self):
+        # AC-074.11. Bug: el run de otro commit (el anterior, el siguiente) leído como el de S.
+        r = RepoRel(self)
+        s = r.escenario()
+        _, err = self.negada(r, r.probada(jobs=r.archivo_jobs(sha="f" * 40)))
+        self.assertIn("jobs", err)
+
+    def test_run_inexistente_o_archivo_de_jobs_roto_se_niega_nombrando_las_ocho(self):
+        # AC-074.10. Bug: sin archivo de jobs, Linux «no falló» y salen las ocho.
+        r = RepoRel(self)
+        r.escenario()
+        for jobs in (os.path.join(r.raiz, "no-existe.json"), r.archivo_jobs(crudo="{roto"),
+                     r.archivo_jobs(crudo="[]"), r.archivo_jobs(jobs={"lints": "success"}),
+                     r.archivo_jobs(crudo=json.dumps({"sha": r.sha(), "jobs": []}))):
+            rc, out, err = r.probada(jobs=jobs)
+            self.assertNotEqual(rc, 0, jobs)
+            filas = r.filas(out)
+            todas_las_ocho(self, filas)
+            for c in ("cpp-tests", "cpp-tests-asan", "cpp-tests-tsan"):
+                self.assertFalse(filas[c]["ok"], (jobs, c))
+
+    def test_un_commit_sin_el_gate_por_celda_se_niega_sin_traceback_y_sin_salida(self):
+        # AC-074.11. Bug: 2.28.0 y todo commit anterior a REQ-074 revientan con un traceback o pasan por vacío.
+        r = RepoRel(self)
+        r.commit("x")
+        r.git("rm", "-q", "-f", "scripts/affected-gates.py", "scripts/gate-attestation.py")
+        r.commit("commit viejo: sin el filtro ni el script")
+        r.suelto()
+        r.master()
+        copia = os.path.join(r.raiz, "confiable")
+        os.makedirs(copia)
+        shutil.copy(SCRIPT, os.path.join(copia, "gate-attestation.py"))
+        rc, out, err = r.probada(script=os.path.join(copia, "gate-attestation.py"))
+        self.assertNotEqual(rc, 0)
+        filas = r.filas(out)
+        todas_las_ocho(self, filas)
+        for c in OCHO:
+            self.assertFalse(filas[c]["ok"], c)
+        self.assertIn("otra versión", err)
+        self.assertIn("filtro", err)
+
+    def test_el_script_puede_venir_de_otro_checkout(self):
+        # AC-074.11. Bug: exigir que el script sea el del árbol de S: el workflow corre el de master, no el del tag.
+        r = RepoRel(self)
+        r.escenario()
+        copia = os.path.join(r.raiz, "confiable")
+        os.makedirs(copia)
+        shutil.copy(SCRIPT, os.path.join(copia, "gate-attestation.py"))
+        self.verde(r, r.probada(script=os.path.join(copia, "gate-attestation.py")))
+
+    def test_rc_0_sólo_si_las_ocho_estan_probadas(self):
+        # AC-074.10. Bug: un rc 0 con una celda sin probar (cada una, una por una).
+        for c in OCHO:
+            r = RepoRel(self)
+            r.escenario()
+            if c in LINUX:
+                jobs = r.archivo_jobs(jobs=jobs_ok(**{c: "skipped"}))
+            else:
+                r.git("rm", "-q", "-f", ATESTACION)
+                d = r.doc_valido(tuple(x for x in LOCALES if x != c))
+                r.escribir(ATESTACION, r.doc_texto(d))
+                r.commit("sin " + c)
+                r.suelto()
+                r.master()
+                jobs = r.archivo_jobs()
+            rc, out, err = r.probada(jobs=jobs)
+            self.assertNotEqual(rc, 0, c)
+            filas = r.filas(out)
+            self.assertFalse(filas[c]["ok"], c)
+            self.assertEqual([x for x in OCHO if not filas[x]["ok"]], [c])
+            self.assertIn(c, err)
+
+    def test_un_failure_de_una_celda_local_atestada_se_niega_con_el_job_relanzable(self):
+        # AC-074.10. Bug: la atestación como escape de un rojo del runner (D77).
+        r = RepoRel(self)
+        r.escenario()
+        filas, err = self.negada(r, r.probada(jobs=r.archivo_jobs(jobs=jobs_ok(ios="failure"))), ["ios"])
+        self.assertEqual(filas["ios"]["clase"], "relanzar")
+        self.assertTrue(filas["build"]["ok"])
 
 
 if __name__ == "__main__":
