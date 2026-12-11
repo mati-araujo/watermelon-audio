@@ -3504,5 +3504,459 @@ class TestProbadaPr(unittest.TestCase):
             self.assertEqual(out, "")
 
 
+# ---------------------------------------------------------------------------------------------------
+# Los workflows del release (S4: AC-074.10 el corte, AC-074.11 el publish). No hay parser de YAML: se
+# lee el texto, como TestCiSombra de test-gate-final.py. Lo que se puede EJECUTAR (la guarda, el chequeo
+# de `release_created`, el cálculo del resultado para ops) se ejecuta con bash; el resto se mide en el texto.
+# RELEASE_PLEASE_YML y PUBLISH_YML apuntan a una copia mutada (mutate-gate-attestation.py).
+# ---------------------------------------------------------------------------------------------------
+RP_YML = os.environ.get("RELEASE_PLEASE_YML") or os.path.join(RAIZ, ".github", "workflows", "release-please.yml")
+PB_YML = os.environ.get("PUBLISH_YML") or os.path.join(RAIZ, ".github", "workflows", "publish.yml")
+RX_ACCION_FIJADA = re.compile(r"^[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
+CHECKOUT_FIJADO = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+RELEASE_PLEASE_FIJADA = "googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0"
+
+
+def wf_leer(ruta):
+    with open(ruta, encoding="utf-8") as f:
+        return f.read()
+
+
+def wf_activo(texto):
+    return "\n".join(l for l in texto.split("\n") if not l.lstrip().startswith("#"))
+
+
+def wf_jobs(texto):
+    jobs, cur, en = {}, None, False
+    for l in texto.split("\n"):
+        if l == "jobs:":
+            en = True
+            continue
+        if not en or l.lstrip().startswith("#"):
+            continue
+        m = re.match(r"^  ([\w-]+):\s*$", l)
+        if m:
+            cur = jobs.setdefault(m.group(1), [])
+        elif l.strip() and not l.startswith(" "):
+            cur = None
+        if cur is not None:
+            cur.append(l)
+    return jobs
+
+
+def wf_cabeza(job):
+    out = []
+    for l in job:
+        if re.match(r"^    steps:\s*$", l):
+            break
+        out.append(l)
+    return out
+
+
+def wf_pasos(job):
+    pasos, cur, en = [], None, False
+    for l in job:
+        if re.match(r"^    steps:\s*$", l):
+            en = True
+        elif en and re.match(r"^      - ", l):
+            cur = [l]
+            pasos.append(cur)
+        elif en and cur is not None:
+            cur.append(l)
+    return pasos
+
+
+def wf_val(lineas, clave, sang):
+    pat = re.compile(r"^(?: {%d}| {%d}- )%s:\s*(.*?)\s*$" % (sang, sang - 2, re.escape(clave)))
+    for l in lineas:
+        m = pat.match(l)
+        if m:
+            return m.group(1)
+    return None
+
+
+def wf_hijos(lineas, clave, sang):
+    """dict de los hijos escalares de `clave:` (o el texto, si la clave lleva su valor en la línea: `{}`)."""
+    for i, l in enumerate(lineas):
+        m = re.match(r"^ {%d}(?:- )?%s:\s*(.*?)\s*$" % (sang, re.escape(clave)), l)
+        if not m:
+            continue
+        if m.group(1):
+            return {} if m.group(1) == "{}" else m.group(1)
+        hijos = {}
+        for n in lineas[i + 1:]:
+            if not n.strip() or n.lstrip().startswith("#"):
+                continue
+            if len(n) - len(n.lstrip(" ")) <= sang:
+                break
+            h = re.match(r"^ {%d}([\w-]+):\s*(.*?)\s*$" % (sang + 2), n)
+            if h:
+                hijos[h.group(1)] = h.group(2)
+        return hijos
+    return None
+
+
+def wf_paso(paso, clave):
+    v = wf_val(paso, clave, 8)
+    return None if v is None else re.sub(r"\s+#.*$", "", v)
+
+
+def wf_nombrado(pasos, nombre):
+    for p in pasos:
+        if wf_paso(p, "name") == nombre:
+            return p
+    raise AssertionError("no hay un paso con name %r" % nombre)
+
+
+def wf_run(paso):
+    for i, l in enumerate(paso):
+        m = re.match(r"^(?: {8}| {6}- )run:\s*(.*?)\s*$", l)
+        if not m:
+            continue
+        if not re.match(r"^[|>][+-]?$", m.group(1)):
+            return m.group(1)
+        cuerpo = []
+        for n in paso[i + 1:]:
+            if n.strip() and len(n) - len(n.lstrip(" ")) < 10:
+                break
+            cuerpo.append(n[10:] if n.strip() else "")
+        return "\n".join(cuerpo).rstrip("\n") + "\n"
+    return None
+
+
+def wf_correr_bash(texto, env, cwd=None, path_extra=None):
+    e = {"PATH": (path_extra + os.pathsep if path_extra else "") + os.environ["PATH"], "HOME": os.environ.get("HOME", "/")}
+    e.update(env)
+    p = subprocess.run(["bash", "-e", "-c", texto], env=e, cwd=cwd, capture_output=True, text=True, timeout=60)
+    return p.returncode, p.stdout, p.stdout + p.stderr
+
+
+class WorkflowsBase:
+    RUTA = None
+
+    def setUp(self):
+        self.texto = wf_leer(self.RUTA)
+        self.activo = wf_activo(self.texto)
+        self.top = [l for l in self.texto.split("\n")[:self.texto.split("\n").index("jobs:")]]
+        self.jobs = wf_jobs(self.texto)
+
+    def cabeza(self, j):
+        return wf_cabeza(self.jobs[j])
+
+    def pasos(self, j):
+        return wf_pasos(self.jobs[j])
+
+    def permisos(self, j):
+        return wf_hijos(self.cabeza(j), "permissions", 4)
+
+    def test_los_permisos_de_arriba_estan_cerrados_y_cada_job_declara_los_suyos(self):
+        # AC-074.10 / AC-074.11. Bug: un `permissions:` de workflow con escritura que hereda un job nuevo, o un job
+        # sin bloque propio que recibe el default del repo.
+        self.assertEqual(wf_hijos(self.top, "permissions", 0), {})
+        for j in self.jobs:
+            self.assertIsInstance(self.permisos(j), dict, j)
+            self.assertTrue(self.permisos(j), j)
+
+    def test_las_actions_van_por_sha_y_nada_de_expresiones_en_un_run(self):
+        # AC-074.10 / AC-074.11. Bug: una action por tag movible; un tag, rama o cuerpo de PR interpolado dentro de un
+        # `run:` (inyección de shell): entran sólo por `env:`.
+        for j in self.jobs:
+            for p in self.pasos(j):
+                u = wf_val(p, "uses", 8)
+                if u is not None:
+                    self.assertRegex(u, RX_ACCION_FIJADA, "%s: %s" % (j, u))
+                run = wf_run(p)
+                if run is not None:
+                    self.assertNotIn("${{", run, "%s: %s" % (j, wf_paso(p, "name")))
+
+    def test_cada_job_de_verificar_tiene_techo_y_ninguno_lo_relaja_con_if(self):
+        # AC-074.10 / AC-074.11. Bug: un job colgado para siempre; un `if:` de job con always()/failure()/cancelled()
+        # que lo deja correr aunque `verificar` no haya dado verde.
+        self.assertRegex(wf_val(self.cabeza("verificar"), "timeout-minutes", 4) or "", r"^\d+$")
+        for j in self.jobs:
+            if j != "registrar":
+                self.assertIsNone(wf_val(self.cabeza(j), "if", 4), j)
+        for j, ls in self.jobs.items():
+            if j != "registrar":
+                for l in wf_activo("\n".join(ls)).split("\n"):
+                    if re.search(r"\bif:", l):
+                        for f in ("always()", "failure()", "cancelled()"):
+                            self.assertNotIn(f, l, j)
+
+    def test_el_checkout_va_por_sha_con_historia_y_sin_credenciales(self):
+        # AC-074.10 / AC-074.11. Bug: `probada` exige un clon no shallow (S ancestro de origin/master); un token
+        # persistido en .git/config de un job que luego corre código del árbol.
+        for j in self.jobs:
+            for p in self.pasos(j):
+                if "actions/checkout" in (wf_val(p, "uses", 8) or ""):
+                    self.assertEqual(wf_val(p, "uses", 8), CHECKOUT_FIJADO)
+                    w = wf_hijos(p, "with", 8)
+                    self.assertEqual(w.get("persist-credentials"), "false", j)
+                    if j != "publish":
+                        self.assertEqual(w.get("fetch-depth"), "0", j)
+
+    def test_ningun_input_ni_nombre_de_escape(self):
+        # AC-074.10 / AC-074.11 (D8, D73). Bug: un input, variable o secreto que reabra el atajo que se sacó.
+        self.assertNotIn("saltear_espera_ci", self.texto)
+        self.assertNotIn("inputs", self.activo)
+        self.assertIsNone(re.search(r"(?i)\bsaltear\b|\bskip[_-]?ci\b|\bforce\b", self.activo))
+
+
+class TestWorkflowCorte(WorkflowsBase, unittest.TestCase):
+    RUTA = RP_YML
+
+    def test_solo_disparo_manual_y_la_cola_no_cancela_un_corte_en_curso_AC_074_10(self):
+        # AC-074.10. Bug: volver a `push: master` (un PR de release por merge); dos cortes que se pisan o un corte
+        # cancelado a medias entre el tag y el PR.
+        on = wf_hijos(self.texto.split("\n"), "on", 0)
+        self.assertEqual(list(on), ["workflow_dispatch"])
+        c = wf_hijos(self.texto.split("\n"), "concurrency", 0)
+        self.assertEqual(c, {"group": "release-please", "cancel-in-progress": "false"})
+
+    def test_permisos_verificar_sin_escritura_cortar_los_de_hoy_AC_074_10(self):
+        # AC-074.10 (S4: único permiso nuevo, `actions: read`). Bug: `verificar` con escritura; `cortar` con `actions`
+        # o con más que lo de hoy.
+        self.assertEqual(self.permisos("verificar"), {"contents": "read", "actions": "read", "pull-requests": "read"})
+        self.assertEqual(self.permisos("cortar"), {"contents": "write", "pull-requests": "write"})
+        self.assertEqual(set(self.jobs), {"verificar", "cortar"})
+
+    def test_cortar_depende_de_verificar_sin_relajarlo_y_publica_sus_salidas_AC_074_10(self):
+        # AC-074.10. Bug: `cortar` sin `needs` (taguea sin que nadie haya verificado) o con un `if` que lo deja
+        # correr con `verificar` en rojo.
+        self.assertEqual(wf_val(self.cabeza("cortar"), "needs", 4), "verificar")
+        self.assertIsNone(wf_val(self.cabeza("cortar"), "if", 4))
+        o = wf_hijos(self.cabeza("verificar"), "outputs", 4)
+        self.assertEqual(o, {"corte": "${{ steps.pr.outputs.corte }}", "sha": "${{ steps.pr.outputs.sha }}"})
+
+    def test_se_niega_fuera_de_master_AC_074_10(self):
+        # AC-074.10. Bug: cortar desde una rama (el checkout, los tags y la action leerían otra historia).
+        p = self.pasos("verificar")[0]
+        self.assertEqual(wf_hijos(p, "env", 8), {"REF": "${{ github.ref }}"})
+        run = wf_run(p)
+        for ref, rc in (("refs/heads/master", 0), ("refs/heads/otra", 1), ("refs/tags/v2.29.0", 1), ("refs/heads/master2", 1), ("", 1)):
+            r, _, err = wf_correr_bash(run, {"REF": ref})
+            self.assertEqual(r, rc, ref)
+            if rc:
+                self.assertIn("master", err)
+
+    def test_el_pr_de_release_sale_de_la_cli_y_una_lectura_rota_corta_AC_074_10(self):
+        # AC-074.10. Bug: `|| true` o un pipe que traga el rc 1 de «dos PR pending»: el corte seguiría con `corte` vacío
+        # y la action tagearía igual.
+        paso = wf_nombrado(self.pasos("verificar"), "El PR de release mergeado")
+        self.assertEqual(wf_paso(paso, "id"), "pr")
+        run = wf_run(paso)
+        self.assertIn("python3 -I scripts/gate-attestation.py pr-de-release", run)
+        with tempfile.TemporaryDirectory() as d:
+            for cuerpo, rc, esperado in (("corte=true\nsha=%s\npr=7" % SHA_A, 0, "corte=true\nsha=%s\npr=7\n" % SHA_A),
+                                         ("corte=false", 0, "corte=false\n"), ("", 1, "")):
+                os.makedirs(os.path.join(d, "bin"), exist_ok=True)
+                py = os.path.join(d, "bin", "python3")
+                with open(py, "w") as f:
+                    f.write("#!/bin/sh\n" + ("cat <<'FIN'\n%s\nFIN\n" % cuerpo if rc == 0 else "exit 1\n"))
+                os.chmod(py, 0o755)
+                salida = os.path.join(d, "out")
+                open(salida, "w").close()
+                r, _, _ = wf_correr_bash(run, {"GITHUB_OUTPUT": salida}, cwd=d, path_extra=os.path.join(d, "bin"))
+                self.assertEqual(r, rc, cuerpo)
+                self.assertEqual(open(salida).read(), esperado, cuerpo)
+
+    def test_la_verificacion_corre_sobre_el_sha_del_pr_desde_un_worktree_con_el_script_del_workflow_AC_074_10(self):
+        # AC-074.10. Bug: probar `github.sha` (la punta de master, no el commit a tagear); correr el script del árbol de S
+        # (código que viene de un PR) o desde el checkout equivocado; hacerlo sin el modo aislado -I.
+        paso = wf_nombrado(self.pasos("verificar"), "Las ocho celdas probadas para un release")
+        self.assertEqual(wf_paso(paso, "if"), "steps.pr.outputs.corte == 'true'")
+        self.assertEqual(wf_hijos(paso, "env", 8), {"GH_TOKEN": "${{ github.token }}", "SHA": "${{ steps.pr.outputs.sha }}"})
+        run = wf_run(paso)
+        self.assertIn('git worktree add --detach "$RUNNER_TEMP/s" "$SHA"', run)
+        self.assertLess(run.index("git worktree add"), run.index('cd "$RUNNER_TEMP/s"'))
+        self.assertLess(run.index('cd "$RUNNER_TEMP/s"'), run.index("wait-for-ci.sh"))
+        self.assertLess(run.index("wait-for-ci.sh"), run.index("probada"))
+        self.assertIn('bash "$GITHUB_WORKSPACE/scripts/wait-for-ci.sh" "$SHA" "$RUNNER_TEMP/jobs.json"', run)
+        self.assertIn('python3 -I "$GITHUB_WORKSPACE/scripts/gate-attestation.py" probada', run)
+        self.assertIn('--sha "$SHA" --jobs "$RUNNER_TEMP/jobs.json" --resumen "$GITHUB_STEP_SUMMARY"', run)
+        self.assertNotIn("github.sha", self.activo)
+
+    def test_dos_invocaciones_el_tag_antes_que_el_pr_y_cada_una_sin_la_otra_AC_074_10(self):
+        # AC-074.10. Bug: el PR del próximo release antes del tag (o sin él); una invocación sin su `skip-*` que hace las
+        # dos cosas con el tag aún sin verificar.
+        ps = self.pasos("cortar")
+        acc = [i for i, p in enumerate(ps) if wf_val(p, "uses", 8) == RELEASE_PLEASE_FIJADA]
+        self.assertEqual(len(acc), 2)
+        tag, pr = ps[acc[0]], ps[acc[1]]
+        self.assertEqual(wf_paso(tag, "id"), "tag")
+        w = wf_hijos(tag, "with", 8)
+        self.assertEqual(w.get("skip-github-pull-request"), "true")
+        self.assertNotIn("skip-github-release", w)
+        w2 = wf_hijos(pr, "with", 8)
+        self.assertEqual(w2.get("skip-github-release"), "true")
+        self.assertNotIn("skip-github-pull-request", w2)
+        for w_ in (w, w2):
+            self.assertEqual(w_.get("config-file"), "release-please-config.json")
+            self.assertEqual(w_.get("manifest-file"), ".release-please-manifest.json")
+        exigir = ps.index(wf_nombrado(ps, "Exigir que la action creo el release"))
+        apunta = ps.index(wf_nombrado(ps, "El tag apunta al commit verificado"))
+        self.assertTrue(acc[0] < exigir < apunta < acc[1])
+
+    def test_sin_corte_corre_solo_la_del_pr_y_con_corte_los_pasos_del_tag_se_encadenan_AC_074_10(self):
+        # AC-074.10. Bug: crear el tag cuando `verificar` no encontró PR (corte=false); que el PR del próximo release
+        # tenga un `if` que lo saltee en el caso sin corte, o que corra con el tag comprobado en rojo.
+        ps = self.pasos("cortar")
+        for n in ("Exigir que la action creo el release", "El tag apunta al commit verificado"):
+            self.assertEqual(wf_paso(wf_nombrado(ps, n), "if"), "needs.verificar.outputs.corte == 'true'", n)
+        self.assertEqual(wf_paso(ps[1], "if"), "needs.verificar.outputs.corte == 'true'")
+        self.assertIsNone(wf_paso(ps[-1], "if"))
+        self.assertEqual(wf_val(ps[-1], "uses", 8), RELEASE_PLEASE_FIJADA)
+
+    def test_release_created_se_exige_con_el_valor_exacto_AC_074_10(self):
+        # AC-074.10. Bug: la action sale verde sin crear nada si el PR no parsea; sin esta exigencia el corte «pasa» sin tag.
+        p = wf_nombrado(self.pasos("cortar"), "Exigir que la action creo el release")
+        self.assertEqual(wf_hijos(p, "env", 8), {"CREATED": "${{ steps.tag.outputs.release_created }}"})
+        run = wf_run(p)
+        for v, rc in (("true", 0), ("", 1), ("false", 1), ("True", 1), ("yes", 1)):
+            r, _, err = wf_correr_bash(run, {"CREATED": v})
+            self.assertEqual(r, rc, repr(v))
+            if rc:
+                self.assertIn("no creo el release", err)
+
+    def test_tag_apunta_recibe_el_tag_de_la_action_y_el_sha_de_verificar_AC_074_10(self):
+        # AC-074.10 («el sha verificado es el sha tageado»). Bug: comparar contra `github.sha`, o no comparar.
+        p = wf_nombrado(self.pasos("cortar"), "El tag apunta al commit verificado")
+        self.assertEqual(wf_hijos(p, "env", 8), {"GH_TOKEN": "${{ github.token }}", "TAG": "${{ steps.tag.outputs.tag_name }}",
+                                                 "SHA": "${{ needs.verificar.outputs.sha }}"})
+        self.assertEqual(wf_run(p).strip(), 'python3 -I scripts/gate-attestation.py tag-apunta --tag "$TAG" --sha "$SHA"')
+
+
+class TestWorkflowPublish(WorkflowsBase, unittest.TestCase):
+    RUTA = PB_YML
+
+    def test_triggers_tag_y_dispatch_sin_inputs_AC_074_11(self):
+        # AC-074.11. Bug: el input `saltear_espera_ci` (o cualquiera) que vuelve; un trigger nuevo.
+        on = wf_hijos(self.texto.split("\n"), "on", 0)
+        self.assertEqual(sorted(on), ["push", "workflow_dispatch"])
+        self.assertRegex(self.texto, r'\n  push:\n    tags: \["v\*"\]\n  workflow_dispatch:\n\n')
+
+    def test_se_niega_si_no_es_un_tag_antes_de_todo_AC_074_11(self):
+        # AC-074.11. Bug: una rama llamada `v2.29.0` dispara el workflow con `ref_type: branch` y se publica.
+        p = self.pasos("verificar")[0]
+        self.assertEqual(wf_hijos(p, "env", 8), {"REF_TYPE": "${{ github.ref_type }}"})
+        for t, rc in (("tag", 0), ("branch", 1), ("", 1), ("tags", 1)):
+            r, _, err = wf_correr_bash(wf_run(p), {"REF_TYPE": t})
+            self.assertEqual(r, rc, t)
+            if rc:
+                self.assertIn("tag", err)
+
+    def test_permisos_packages_write_solo_en_publish_AC_074_11(self):
+        # AC-074.11. Bug: `packages: write` en el job que decide (o heredado de arriba); `publish` con más de lo que usa.
+        self.assertEqual(self.permisos("verificar"), {"contents": "read", "actions": "read"})
+        self.assertEqual(self.permisos("publish"), {"packages": "write", "contents": "read"})
+        self.assertEqual(self.permisos("registrar"), {"actions": "read"})
+        self.assertEqual(self.activo.count("packages: write"), 1)
+        self.assertNotIn(": write", self.activo.replace("packages: write", ""))
+
+    def test_publish_depende_de_verificar_sin_if_en_macos_AC_074_11(self):
+        # AC-074.11. Bug: `if: always()` o `!cancelled()` que lo deja correr con `verificar` en rojo, cancelado o salteado;
+        # volver el decisor a macOS (10x el minutaje) o publicar desde ubuntu (no compila iOS).
+        self.assertEqual(wf_val(self.cabeza("publish"), "needs", 4), "verificar")
+        self.assertIsNone(wf_val(self.cabeza("publish"), "if", 4))
+        self.assertEqual(wf_val(self.cabeza("publish"), "runs-on", 4), "macos-latest")
+        self.assertEqual(wf_val(self.cabeza("verificar"), "runs-on", 4), "ubuntu-latest")
+        self.assertEqual(wf_hijos(self.cabeza("verificar"), "outputs", 4), {"sha": "${{ github.sha }}"})
+
+    def test_verificar_espera_prueba_y_comprueba_el_tag_en_ese_orden_sobre_github_sha_AC_074_11(self):
+        # AC-074.11. Bug: publicar sin esperar al CI; probar otro sha; no pasar el tag (la negativa no sabría qué relanzar);
+        # no comprobar que el tag es la versión de gradle.properties; usar un archivo de jobs distinto al de la espera.
+        ps = self.pasos("verificar")
+        self.assertEqual(wf_hijos(ps[1], "with", 8).get("ref"), "${{ github.sha }}")
+        esp = wf_nombrado(ps, "Esperar a que el CI de este tag termine")
+        pro = wf_nombrado(ps, "Las ocho celdas probadas para un release")
+        tag = wf_nombrado(ps, "El tag apunta a este commit y es la version de gradle.properties")
+        self.assertTrue(ps.index(esp) < ps.index(pro) < ps.index(tag))
+        for p in (esp, pro, tag):
+            self.assertEqual(wf_hijos(p, "env", 8)["SHA"], "${{ github.sha }}")
+        self.assertEqual(wf_run(esp).strip(), 'bash scripts/wait-for-ci.sh "$SHA" "$RUNNER_TEMP/jobs.json"')
+        r = wf_run(pro)
+        self.assertIn('python3 -I scripts/gate-attestation.py probada --sha "$SHA" --jobs "$RUNNER_TEMP/jobs.json"', r)
+        self.assertIn('--tag "$GITHUB_REF_NAME" --resumen "$GITHUB_STEP_SUMMARY"', r)
+        self.assertEqual(wf_run(tag).strip(), 'python3 -I scripts/gate-attestation.py tag-apunta --tag "$GITHUB_REF_NAME" --sha "$SHA"')
+
+    def test_publish_compila_el_sha_verificado_y_lo_comprueba_antes_de_compilar_AC_074_11(self):
+        # AC-074.11 («el sha verificado es el publicado»). Bug: el checkout del tag (movible entre verificar y publish);
+        # un checkout que no es el sha y se compila igual.
+        ps = self.pasos("publish")
+        self.assertEqual(wf_hijos(ps[0], "with", 8).get("ref"), "${{ needs.verificar.outputs.sha }}")
+        c = wf_nombrado(ps, "Comprobar que el checkout es el commit verificado")
+        self.assertEqual(ps.index(c), 1)
+        self.assertEqual(wf_hijos(c, "env", 8), {"VERIFICADO": "${{ needs.verificar.outputs.sha }}"})
+        with tempfile.TemporaryDirectory() as d:
+            _git(d, "init", "-q")
+            _git(d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a")
+            cabeza = _git(d, "rev-parse", "HEAD").strip()
+            self.assertEqual(wf_correr_bash(wf_run(c), {"VERIFICADO": cabeza}, cwd=d)[0], 0)
+            for otro in (SHA_A, "", cabeza[:12]):
+                self.assertEqual(wf_correr_bash(wf_run(c), {"VERIFICADO": otro}, cwd=d)[0], 1, otro)
+
+    def test_publish_ya_no_espera_y_conserva_sus_pasos_AC_074_11(self):
+        # AC-074.11. Bug: la espera repetida en el job caro; haber perdido un paso del build al mover cosas.
+        nombres = [wf_paso(p, "name") or wf_paso(p, "uses") for p in self.pasos("publish")]
+        self.assertFalse([n for n in nombres if n and "Esperar" in n])
+        self.assertNotIn("wait-for-ci", "\n".join(wf_run(p) or "" for p in self.pasos("publish")))
+        for n in ("Extract version from tag", "Verify tag matches Gradle version", "Build release", "Publish to GitHub Packages",
+                  "Flags del release nativo — MINI-036"):
+            self.assertIn(n, nombres)
+        v = wf_nombrado(self.pasos("publish"), "Verify tag matches Gradle version")
+        self.assertEqual(wf_hijos(v, "env", 8), {"TAG_VERSION": "${{ steps.version.outputs.VERSION }}"})
+
+    def test_registrar_corre_siempre_con_la_semantica_de_hoy_AC_074_11(self):
+        # AC-074.11 (4.6). Bug: el registro dentro de `publish` (no corre si `verificar` falla); que bloquee o no tenga techo;
+        # que pierda los secretos o cambie el sha registrado.
+        h = self.cabeza("registrar")
+        self.assertEqual(wf_val(h, "needs", 4), "[verificar, publish]")
+        self.assertEqual(wf_val(h, "if", 4), "always()")
+        self.assertEqual(wf_val(h, "runs-on", 4), "ubuntu-latest")
+        p = wf_nombrado(self.pasos("registrar"), "Registrar el deploy en ops")
+        self.assertEqual(len(self.pasos("registrar")), 1)
+        self.assertEqual(wf_paso(p, "continue-on-error"), "true")
+        self.assertEqual(wf_paso(p, "timeout-minutes"), "2")
+        self.assertEqual(wf_hijos(p, "env", 8), {
+            "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}", "OPS_DEPLOY_URL": "${{ secrets.OPS_DEPLOY_URL }}",
+            "OPS_DEPLOY_SECRETO": "${{ secrets.OPS_DEPLOY_SECRETO }}", "VERIFICAR_RESULT": "${{ needs.verificar.result }}",
+            "PUBLISH_RESULT": "${{ needs.publish.result }}", "DEPLOY_SHA": "${{ github.sha }}", "DEPLOY_RAMA": "${{ github.ref_name }}"})
+        self.assertNotIn("registrar", "\n".join(wf_run(q) or "" for j in ("verificar", "publish") for q in self.pasos(j)))
+        self.assertNotIn("Registrar", "\n".join(wf_paso(q, "name") or "" for j in ("verificar", "publish") for q in self.pasos(j)))
+
+    def test_la_concurrencia_por_tag_se_conserva_AC_074_11(self):
+        # AC-074.11. Bug: dos publicaciones del mismo tag a la vez, o una cancelada a mitad de subir el AAR.
+        c = wf_hijos(self.texto.split("\n"), "concurrency", 0)
+        self.assertEqual(c, {"group": "publish-${{ github.ref_name }}", "cancel-in-progress": "false"})
+
+
+class TestResultadoParaOps(unittest.TestCase):
+    """AC-074.11 (4.6): el resultado que se registra, derivado de needs.*.result, ejecutando el `case` del workflow."""
+
+    def bloque(self):
+        p = wf_nombrado(wf_pasos(wf_jobs(wf_leer(PB_YML))["registrar"]), "Registrar el deploy en ops")
+        run = wf_run(p)
+        ini = run.index('case "$PUBLISH_RESULT:$VERIFICAR_RESULT" in')
+        fin = run.index("esac", ini) + len("esac")
+        return run[ini:fin]
+
+    def resultado(self, publish, verificar):
+        rc, out, _ = wf_correr_bash('ESTADO_JOB=\n%s\necho "ESTADO=$ESTADO_JOB"\n' % self.bloque(),
+                                    {"PUBLISH_RESULT": publish, "VERIFICAR_RESULT": verificar})
+        self.assertEqual(rc, 0)
+        m = re.search(r"^ESTADO=(.*)$", out, re.M)
+        return m.group(1) if m else None
+
+    def test_tabla_de_resultados_AC_074_11(self):
+        # AC-074.11. Bug: un deploy fallido por una negativa de `verificar` que no se registra; una cancelación registrada
+        # como fallo; un publish exitoso registrado por un estado ajeno.
+        tabla = [("success", "success", "success"), ("failure", "success", "failure"), ("skipped", "failure", "failure"),
+                 ("cancelled", "failure", "failure"), ("cancelled", "success", None), ("skipped", "cancelled", None),
+                 ("skipped", "skipped", None), ("cancelled", "cancelled", None), ("skipped", "success", None),
+                 ("failure", "cancelled", "failure"), ("", "", None), ("raro", "raro", None)]
+        for publish, verificar, esperado in tabla:
+            self.assertEqual(self.resultado(publish, verificar), esperado, "publish=%s verificar=%s" % (publish, verificar))
+
+
 if __name__ == "__main__":
     unittest.main()
