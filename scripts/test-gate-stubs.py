@@ -80,7 +80,7 @@ if os.path.exists("/bin/bash") and os.path.realpath("/bin/bash") != os.path.real
 # Lo que ejecutan los stubs (se escribe en el estado de cada caso: lib.py)
 # ---------------------------------------------------------------------------
 LIB = r'''
-import contextlib, fcntl, json, os, re, shlex, subprocess, sys, time, uuid
+import contextlib, fcntl, json, os, re, shlex, signal, subprocess, sys, time, uuid
 
 STATE = os.environ["STUB_STATE"]
 
@@ -146,6 +146,13 @@ def ejecutar(acc):
             f.write("%d\n" % os.getpid())
         while True:
             time.sleep(1)
+    if acc.startswith("senal:"):
+        nombre, _, texto = acc[6:].partition(":")
+        if texto:
+            print(texto, file=sys.stderr, flush=True)
+        signal.signal(getattr(signal, "SIG" + nombre), signal.SIG_DFL)
+        os.kill(os.getpid(), getattr(signal, "SIG" + nombre))
+        time.sleep(30)
     if acc.startswith("sh:"):
         subprocess.call(acc[3:], shell=True)
         return 0
@@ -1053,6 +1060,37 @@ class TestSimuladorPropio(Base):
         r = c.correr("--only", "ios")
         self.assertEqual(0, r.rc, r.salida[-2500:])
         self.assertEqual(2, len(self._corridas_del_test(c)))
+
+    def test_una_muerte_por_senal_que_el_watcher_no_causo_es_rojo_sin_reintento_AC_074_12(self):
+        # AC-074.12. Atrapa: tomar todo rc >= 128 por timeout (lo que hacía run_with_timeout): un 139 de gradlew a los 0 s
+        # se reintentaba y el gate podía salir 0.
+        self._una_falla_sin_reintento("senal:SEGV", "murio por la señal 11 (rc=139)")
+
+    def test_una_muerte_por_senal_con_una_firma_de_coresimulator_en_el_log_sigue_roja_AC_074_12(self):
+        # AC-074.12. Atrapa: mirar la firma antes que la señal: un 139 con ruido de CoreSimulator en el log se reintentaría.
+        self._una_falla_sin_reintento("senal:SEGV:" + FIRMAS_DE_CORESIMULATOR[0], "murio por la señal 11 (rc=139)")
+
+    def test_el_harness_muerto_por_senal_es_rojo_sin_reintento_AC_074_12(self):
+        # AC-074.12. Atrapa: lo mismo en build-harness.sh, el otro paso de simulador.
+        c = self.clon()
+        c.plan("build-harness.sh", "", "senal:SEGV", "ok")
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc, r.salida[-2500:])
+        self.assertIn("murio por la señal 11 (rc=139)", r.salida)
+        self.assertEqual(1, len(c.llamadas("build-harness.sh")))
+        self.assertNotIn("venció el timeout", r.salida)
+
+    def test_la_marca_del_timeout_no_sobrevive_al_intento_AC_074_12(self):
+        # AC-074.12. Atrapa: una marca que pasa de un intento al otro: el timeout del primero haría de 124 a la señal
+        # (139) del reintento, que es la que el gate tiene que ver tal cual.
+        c = self.clon()
+        c.techos(paso=4)
+        c.plan("gradlew", "iosSimulatorArm64Test", "hang", "senal:SEGV")
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc, r.salida[-2500:])
+        self.assertEqual(2, len(self._corridas_del_test(c)))
+        self.assertEqual(1, r.salida.count("venció el timeout de 4s"), r.salida[-2500:])
+        self.assertIn("rc=139", r.salida)
 
     def test_el_harness_con_una_falla_sin_firma_no_reintenta_AC_074_12(self):
         c = self.clon()

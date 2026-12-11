@@ -36,6 +36,12 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   `needs.*.outputs`, `steps.*.outputs`; sin distinguir mayúsculas) adentro de un `run:` (van por `env:`). Un `run:` es
   su valor más las líneas que lo siguen, más indentadas que la clave: bloque `|`/`>` con cualquier indicador, o plano.
 
+## Timeouts de pasos
+
+- `run_with_timeout` devuelve 124 sólo si su watcher dejó la marca (`$WORK_DIR/marca-timeout.<pid>`, propia del
+  intento: se borra antes y después, el paso no sabe dónde está) antes de matar. Una muerte por señal que el paso se
+  buscó (un 139 de gradlew a los 0 s) conserva su rc: en un paso de simulador es rojo sin reintento, con su motivo.
+
 ## Sanitizers y nativo
 
 - `run-cpp-tests.sh` con `SANITIZE` reusa `build-san/<config>` (borra sólo con `CLEAN=1` o si cambia la config).

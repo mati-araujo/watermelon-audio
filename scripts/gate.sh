@@ -430,12 +430,16 @@ start_heartbeat() {
 fmt_elapsed() { printf '%dm%02ds' $(( $1 / 60 )) $(( $1 % 60 )); }
 
 # `timeout(1)` no existe en macOS y `gtimeout` requiere coreutils, asi que se
-# implementa a mano. Devuelve 124 al vencer, como GNU timeout.
+# implementa a mano. Devuelve 124 al vencer, como GNU timeout. Un rc >= 128 es 124 SOLO si el watcher dejo la marca
+# antes de matar: una señal que el paso se busco (un 139 de gradlew a los 0 s) conserva su rc y no se toma por timeout.
+# La marca es propia del intento (lleva su pid, se borra antes y despues) y el paso no sabe donde esta.
 run_with_timeout() {
     local secs="$1"; shift
     "$@" &
     local pid=$!
     PASO_PID="$pid"
+    local marca="$WORK_DIR/marca-timeout.$pid"
+    rm -f "$marca"
     (
         local waited=0
         while [ "$waited" -lt "$secs" ]; do
@@ -444,6 +448,7 @@ run_with_timeout() {
             waited=$(( waited + 1 ))
         done
         # El paso puede ser una funcion (corre en una subshell): matar sólo su pid dejaba a su hijo vivo.
+        : > "$marca"
         # shellcheck disable=SC2046
         kill -9 $(descendants "$pid") "$pid" 2>/dev/null
     ) &
@@ -452,7 +457,8 @@ run_with_timeout() {
     local rc=$?
     PASO_PID=""
     kill "$watcher" 2>/dev/null
-    [ "$rc" -ge 128 ] && rc=124
+    [ "$rc" -ge 128 ] && [ -e "$marca" ] && rc=124
+    rm -f "$marca"
     return "$rc"
 }
 
@@ -1014,6 +1020,8 @@ sim_reintentable() {
         SIM_MOTIVO="el log dice que corrieron tests y alguno fallo: un test rojo no se tapa con un reintento"
     elif [ "$rc" -eq 124 ]; then
         return 0
+    elif [ "$rc" -ge 128 ]; then
+        SIM_MOTIVO="el paso murio por la señal $(( rc - 128 )) (rc=$rc) sin que venciera su timeout: no es un simulador que no responde"
     elif sim_no_responde "$log"; then
         return 0
     else
