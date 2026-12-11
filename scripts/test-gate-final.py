@@ -940,7 +940,7 @@ CI = os.environ.get("GATE_FINAL_CI") or os.path.join(os.path.dirname(AQUI), ".gi
 GATE_SH = os.path.join(AQUI, "gate.sh")
 SIETE = ["changes", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "cpp-tests-macos", "ios", "build"]
 NUEVOS = ["lints", "windows-cross", "gate-final"]
-CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+CHECKOUT_USO = re.compile(r"actions/checkout@([0-9a-f]{40}) # (v\d[\w.]*)\s*$")
 HASH_FILTER = "e0257a304871e1932039f866e989b1ae35af20f5b914c887400879c429bd48bc"
 SALIDAS_CELDAS = OCHO + ["filtro", "release"]
 
@@ -1111,13 +1111,17 @@ class TestCiSombra(unittest.TestCase):
     def test_todo_checkout_con_el_mismo_sha_y_sin_credenciales_AC_074_8(self):
         # AC-074.8: ningún paso posterior usa el token (git local, sin fetch), así que no se persiste.
         n = 0
+        usos = set()
         for j, ps in self.pasos.items():
             for p in ps:
                 if "actions/checkout@" in p[0]:
                     n += 1
-                    self.assertIn("actions/checkout@%s # v7.0.1" % CHECKOUT_SHA, p[0], j)
+                    m = CHECKOUT_USO.search(p[0])
+                    self.assertIsNotNone(m, "%s: el checkout va con un sha de 40 hexadecimales y su tag" % j)
+                    usos.add(m.group(0))
                     self.assertIn("persist-credentials: false", "\n".join(p), j)
         self.assertEqual(n, len(SIETE) + len(NUEVOS))
+        self.assertEqual(len(usos), 1, "un único sha y tag entre todos los checkouts: %r" % sorted(usos))
 
 
 class TestCiGuarda(unittest.TestCase):
@@ -1672,7 +1676,7 @@ class TestCiWindowsCross(unittest.TestCase):
         self.assertNotIn("${{", run)
         usos = [p[0] for p in self.ps if "uses:" in p[0]]
         self.assertEqual(len(usos), 1)
-        self.assertIn("actions/checkout@%s # v7.0.1" % CHECKOUT_SHA, usos[0])
+        self.assertRegex(usos[0], CHECKOUT_USO)
 
     def resumen(self, log):
         """Corre el paso «Objetos y exports» del YAML con un log de cruce dado; devuelve el resumen del run."""
@@ -1779,7 +1783,7 @@ class TestCiAtestacionPorCelda(unittest.TestCase):
 
 class TestCiIosMetadata(unittest.TestCase):
     def test_compila_el_source_set_compartido_de_ios_AC_074_12(self):
-        # AC-074.12: iosMain compartido sólo lo compila un consumidor KMP; ni gate.sh ni el CI lo miraban.
+        # AC-074.12: iosMain compartido lo compila un consumidor KMP; gate.sh ya lo compila y el job ios no.
         t, jobs, pasos = ci_cargar()
         ps = pasos["ios"]
         nombres = [nombre_de(p) for p in ps]
@@ -1812,7 +1816,7 @@ class TestCiGateFinal(unittest.TestCase):
         # AC-074.7: `always()` evita que un job rojo lo saltee; sin checkout no hay gate-final.py que correr.
         self.assertEqual(v_job(self.j, "if"), "${{ always() }}")
         self.assertEqual(v_job(self.j, "runs-on"), "ubuntu-latest")
-        self.assertIn("actions/checkout@%s # v7.0.1" % CHECKOUT_SHA, self.ps[0][0])
+        self.assertRegex(self.ps[0][0], CHECKOUT_USO)
         self.assertIsNone(v_job(self.j, "continue-on-error"))
 
     def test_el_veredicto_recibe_needs_y_evento_por_env_AC_074_8(self):

@@ -412,8 +412,22 @@ WC = "TestCiWindowsCross."
 AT = "TestCiAtestacionPorCelda."
 IO = "TestCiIosMetadata."
 GFN = "TestCiGateFinal."
-CO = ("      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+CO = ("      - uses: actions/checkout@{CK}\n"
       "        with:\n          persist-credentials: false\n")
+
+
+def _checkout_del_yaml():
+    # El sha y el tag de actions/checkout salen del propio ci.yml: aquí no se copian.
+    m = re.search(r"actions/checkout@([0-9a-f]{40}) # (\S+)", open(CI, encoding="utf-8").read())
+    if not m:
+        raise ErrorDelCorredor("ci.yml no trae un checkout con sha de 40 hexadecimales y su tag")
+    return m.group(1), m.group(2)
+
+
+def _con_checkout(texto):
+    sha, tag = _checkout_del_yaml()
+    otro = ("0" if sha[0] != "0" else "1") + sha[1:]
+    return texto.replace("{CK_CORTO}", "%s # %s" % (sha[:39], tag)).replace("{CK_OTRO}", "%s # %s" % (otro, tag)).replace("{CK}", "%s # %s" % (sha, tag))
 
 
 def G_(*n): return [GU + x for x in n]
@@ -584,8 +598,8 @@ MUTANTES_CI = [
        [("    timeout-minutes: 5  # peor medido: 0.1 min\n", "    timeout-minutes: 5  # peor medido: 0.1 min\n    needs: lints\n")],
        O_("test_los_siete_requeridos_intactos")),
     ci("requeridos", "cpp-tests-asan depende también de lints",
-       [("(run 43206186559, 5 intentos, 2026-11-12)\n    needs: changes\n    if: needs.changes.outputs.code == 'true'\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n      # Instala SOLO lo que falte.",
-         "(run 43206186559, 5 intentos, 2026-11-12)\n    needs: [changes, lints]\n    if: needs.changes.outputs.code == 'true'\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n      # Instala SOLO lo que falte.")],
+       [("(run 43206186559, 5 intentos, 2026-11-12)\n    needs: changes\n    if: needs.changes.outputs.code == 'true'\n    steps:\n      - uses: actions/checkout@{CK}\n        with:\n          persist-credentials: false\n      # Instala SOLO lo que falte.",
+         "(run 43206186559, 5 intentos, 2026-11-12)\n    needs: [changes, lints]\n    if: needs.changes.outputs.code == 'true'\n    steps:\n      - uses: actions/checkout@{CK}\n        with:\n          persist-credentials: false\n      # Instala SOLO lo que falte.")],
        O_("test_los_siete_requeridos_intactos")),
     ci("requeridos", "cpp-tests-macos depende de windows-cross",
        [("MINI-057 D23)\n    needs: changes\n", "MINI-057 D23)\n    needs: [changes, windows-cross]\n")],
@@ -610,16 +624,19 @@ MUTANTES_CI = [
        [("          fetch-depth: 0\n          persist-credentials: false\n", "          fetch-depth: 0\n")],
        O_("test_todo_checkout_con_el_mismo_sha_y_sin_credenciales")),
     ci("seguridad", "el checkout de gate-final persiste credenciales",
-       [(CO + "\n      - name: Veredicto por celda", "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n\n      - name: Veredicto por celda")],
+       [(CO + "\n      - name: Veredicto por celda", "      - uses: actions/checkout@{CK}\n\n      - name: Veredicto por celda")],
        O_("test_todo_checkout_con_el_mismo_sha_y_sin_credenciales")),
     ci("seguridad", "el checkout de lints persiste credenciales",
-       [("    steps:\n" + CO + "\n      - name: Portabilidad — self-test", "    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n\n      - name: Portabilidad — self-test")],
+       [("    steps:\n" + CO + "\n      - name: Portabilidad — self-test", "    steps:\n      - uses: actions/checkout@{CK}\n\n      - name: Portabilidad — self-test")],
        O_("test_todo_checkout_con_el_mismo_sha_y_sin_credenciales")),
     ci("seguridad", "el checkout de windows-cross persiste credenciales",
-       [(CO + "\n      - name: Construir la imagen", "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n\n      - name: Construir la imagen")],
+       [(CO + "\n      - name: Construir la imagen", "      - uses: actions/checkout@{CK}\n\n      - name: Construir la imagen")],
        O_("test_todo_checkout_con_el_mismo_sha_y_sin_credenciales")),
     ci("seguridad", "un checkout con otro sha",
-       [("    steps:\n" + CO + "\n      - name: Portabilidad — self-test", "    steps:\n" + CO.replace("3d3c42e5", "3d3c42e6") + "\n      - name: Portabilidad — self-test")],
+       [("    steps:\n" + CO + "\n      - name: Portabilidad — self-test", "    steps:\n" + CO.replace("{CK}", "{CK_OTRO}") + "\n      - name: Portabilidad — self-test")],
+       O_("test_todo_checkout_con_el_mismo_sha_y_sin_credenciales")),
+    ci("seguridad", "un checkout con un sha que no son 40 hexadecimales",
+       [("    steps:\n" + CO + "\n      - name: Portabilidad — self-test", "    steps:\n" + CO.replace("{CK}", "{CK_CORTO}") + "\n      - name: Portabilidad — self-test")],
        O_("test_todo_checkout_con_el_mismo_sha_y_sin_credenciales")),
     ci("seguridad", "lints pide permisos propios",
        [("  lints:\n    runs-on: ubuntu-latest\n", "  lints:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n")],
@@ -832,12 +849,12 @@ MUTANTES_CI = [
          'verificar ios || rc=$?\n          if [ "$rc" -eq 1 ]; then\n            echo "sin atestación por celda vigente (informativo: no decide nada)"\n            exit 0\n          fi\n          exit 0')],
        A_("test_rc_1_es_informativo_y_el_resto_no")),
     ci("atestación por celda", "el job build no publica atestado_viejo",
-       [("    needs: changes\n    if: needs.changes.outputs.code == 'true'\n    outputs:\n      atestado_viejo: ${{ steps.attest.outputs.valid }}\n\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build",
-         "    needs: changes\n    if: needs.changes.outputs.code == 'true'\n\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build")],
+       [("    needs: changes\n    if: needs.changes.outputs.code == 'true'\n    outputs:\n      atestado_viejo: ${{ steps.attest.outputs.valid }}\n\n    steps:\n      - uses: actions/checkout@{CK}\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build",
+         "    needs: changes\n    if: needs.changes.outputs.code == 'true'\n\n    steps:\n      - uses: actions/checkout@{CK}\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build")],
        A_("test_el_job_publica_atestado_viejo")),
     ci("atestación por celda", "el job ios lee otro output",
-       [("      atestado_viejo: ${{ steps.attest.outputs.valid }}\n\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build",
-         "      atestado_viejo: ${{ steps.attest.outputs.otro }}\n\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build")],
+       [("      atestado_viejo: ${{ steps.attest.outputs.valid }}\n\n    steps:\n      - uses: actions/checkout@{CK}\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build",
+         "      atestado_viejo: ${{ steps.attest.outputs.otro }}\n\n    steps:\n      - uses: actions/checkout@{CK}\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build")],
        A_("test_el_job_publica_atestado_viejo")),
     # --- E. iosMain compartido
     ci("iosMain", "el paso de iosMain se pierde",
@@ -947,6 +964,7 @@ def mutar(tmp, i, mutante, modulo):
     origen = ARCHIVOS[clave]
     texto = original = open(origen, encoding="utf-8").read()
     for ancla, reemplazo in sustituciones:
+        ancla, reemplazo = _con_checkout(ancla), _con_checkout(reemplazo)
         if texto.count(ancla) != 1:
             raise ErrorDelCorredor("mutante «%s»: el ancla %r aparece %d veces en %s (se espera 1)"
                                    % (nombre, ancla, texto.count(ancla), os.path.basename(origen)))
