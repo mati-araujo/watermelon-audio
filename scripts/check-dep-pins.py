@@ -41,9 +41,9 @@
 #                    ci.yml (corre el codigo de cualquier PR): TODO checkout lleva
 #                    `persist-credentials: false` (haya o no escritura), ningun
 #                    `pull_request_target`, y un `${{ }}` con datos del PR
-#                    (`github.event` entero o `.*`, `github.head_ref`, ambos tambien con
-#                    corchetes `github['event']`, `needs.*.outputs`,
-#                    `steps.*.outputs`) no aparece adentro de un `run:`: entra por
+#                    (`github` entero, `github.event` entero o `.*`, `github.head_ref`, ambos
+#                    tambien con corchetes `github['event']`, `needs.*.outputs`,
+#                    `steps.*.outputs`, con punto o corchetes, sin distinguir mayusculas) no aparece adentro de un `run:`: entra por
 #                    `env:`. Unica excepcion declarada: el paso `filter` del job
 #                    `changes`. Que ningun job suba de `contents: read` ya lo
 #                    cubre `permissions`.
@@ -105,10 +105,12 @@ NO_PERSIST = re.compile(r"^persist-credentials:\s*['\"]?false['\"]?\s*(#.*)?$", 
 CI_WORKFLOW = WORKFLOWS_DIR + "ci.yml"
 PR_TARGET = re.compile(r"(?<![\w-])pull_request_target(?![\w-])")
 EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
-PR_DATA = re.compile(r"github\.event(?!\w)|github\.head_ref|github\[\s*'(?:event|head_ref)'\s*\]"
-                     r"|needs\.[^}]*outputs|steps\.[^}]*outputs")
+PR_DATA = re.compile(r"(?<![\w.-])github\s*\.\s*(?:event(?!\w)|head_ref)"
+                     r"|(?<![\w.-])github\s*\[\s*['\"](?:event|head_ref)['\"]\s*\]"
+                     r"|(?<![\w.'\"-])github(?![\w.'\"\[-])"
+                     r"|(?<![\w.-])(?:needs|steps)\s*[.\[][^}]*outputs", re.I)
 RUN_KEY = re.compile(r"^(\s*)(- )?run:\s*(.*?)\s*$")
-BLOCK_SCALAR = re.compile(r"^[|>][+-]?\d*\s*(#.*)?$")
+BLOCK_SCALAR = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?\s*(#.*)?$")
 ID_FILTER = re.compile(r"^(- )?id:\s*['\"]?filter['\"]?\s*(#.*)?$")
 
 SDK_PKG = re.compile(r"\b(ndk|cmake);[0-9]")
@@ -506,16 +508,14 @@ def check_permissions(root, files, findings):
 
 
 def run_bodies(job_lines):
-    """(k, texto) de cada `run:` del job: una linea (`run: cmd`) o el bloque (`run: |`)."""
+    """(k, texto) de cada `run:` del job: su valor y las lineas que lo siguen, mas indentadas que la clave
+    (el bloque `run: |`, o la continuacion de un `run:` plano o entre comillas)."""
     for k, line in enumerate(job_lines):
         m = RUN_KEY.match(line)
         if not m or line.lstrip().startswith("#"):
             continue
         key_indent = len(m.group(1)) + (2 if m.group(2) else 0)
-        if not BLOCK_SCALAR.match(m.group(3)):
-            yield k, m.group(3)
-            continue
-        body = []
+        body = [] if BLOCK_SCALAR.match(m.group(3)) else [m.group(3)]
         for nxt in job_lines[k + 1:]:
             if nxt.strip() and indent_of(nxt) <= key_indent:
                 break
@@ -1011,6 +1011,36 @@ CASES = [
     ("un paso que no es filter dentro de changes no es la excepcion", mutate(
         ".github/workflows/ci.yml", "jobs:\n",
         "jobs:\n" + JOB_CHANGES.replace("id: filter", "id: otro")), "ci-inyeccion"),
+    ("GITHUB.EVENT en mayusculas dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo ${{ GitHub.Event.pull_request.title }}\n"), "ci-inyeccion"),
+    ("toJSON(github) entero dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo '${{ toJSON(github) }}'\n"), "ci-inyeccion"),
+    ("${{ github }} entero dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo ${{ github }}\n"), "ci-inyeccion"),
+    ("needs['x'].outputs con corchetes dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo ${{ needs['changes'].outputs.code }}\n"), "ci-inyeccion"),
+    ("steps['x']['outputs'] con corchetes dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo ${{ steps['attest']['outputs']['valid'] }}\n"), "ci-inyeccion"),
+    ("github['event'] con comillas dobles dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo ${{ github[\"event\"].pull_request.title }}\n"), "ci-inyeccion"),
+    ("un run con el indicador de bloque |2-", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: |2-\n          echo ${{ github.head_ref }}\n"), "ci-inyeccion"),
+    ("un run con el indicador de bloque >+1", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: >+1\n          echo ${{ github.head_ref }}\n"), "ci-inyeccion"),
+    ("un run plano que sigue en las lineas siguientes", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo hola\n          ${{ github.head_ref }}\n"), "ci-inyeccion"),
+    ("un run entre comillas que sigue en las lineas siguientes", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: \"echo hola\n          ${{ github.head_ref }}\"\n"), "ci-inyeccion"),
     ("uses por tag en una composite action local", add(
         ".github/actions/setup/action.yml",
         "runs:\n  using: composite\n  steps:\n    - uses: actions/setup-java@v5\n"), "actions"),
@@ -1031,6 +1061,13 @@ GREEN_CASES = [
     ("github.event_name dentro de toJSON y con corchetes no es github.event", mutate(
         ".github/workflows/ci.yml", RUN_XCODE_IOS,
         RUN_XCODE_IOS + "      - run: echo ${{ toJSON(github.event_name) }} ${{ github['event_name'] }}\n")),
+    ("github.event_name, github.sha y needs.x.result con otras formas no son datos del PR", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo ${{ GITHUB.event_name }} ${{ github['sha'] }} ${{ needs.changes.result }}"
+        " ${{ needs['changes'].result }}\n")),
+    ("los datos del PR por env: tras un run plano no son del run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo hola\n        env:\n          T: ${{ github.event.pull_request.title }}\n")),
     ("outputs de un paso en un if y en un with, no en un run", mutate(
         ".github/workflows/ci.yml", RUN_XCODE_IOS,
         RUN_XCODE_IOS + "      - if: steps.attest.outputs.valid != 'true'\n        uses: ./local-action\n"

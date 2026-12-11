@@ -282,8 +282,8 @@ run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún ch
   del filtro, filtro con rc 3 o con salida vacía, ruta con salto de línea y salida de `gate-final` fuera de
   vocabulario. `mutate-gate-final.py` muta `ci.yml` (guarda por guarda) y exige rojo.
 - **`check-dep-pins.py` y `ci.yml`.** Tres claves: `ci-persist-credentials` (todo checkout, haya o no escritura),
-  `ci-pull-request-target` y `ci-inyeccion` (`github.event` entero o `.*`, `github.head_ref`, ambos también con
-  corchetes, `needs.*.outputs` o `steps.*.outputs` dentro de un `run:`; sólo el paso `filter` de `changes` está exceptuado). Que ningún job suba
+  `ci-pull-request-target` y `ci-inyeccion` (`github` entero, `github.event` entero o `.*`, `github.head_ref`, ambos también con
+  corchetes, `needs.*.outputs` o `steps.*.outputs`, sin distinguir mayúsculas, dentro de un `run:` de bloque o plano; sólo el paso `filter` de `changes` está exceptuado). Que ningún job suba
   de `contents: read` ya lo cubre `permissions`.
 
 ## Tiempo real
