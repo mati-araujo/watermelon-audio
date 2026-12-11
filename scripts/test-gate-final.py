@@ -6,12 +6,12 @@
 #
 # Sale != 0 si algo falla. Sólo stdlib. El script a probar sale de GATE_FINAL (default:
 # scripts/gate-final.py): el corredor de mutantes apunta a una copia mutada y exige rojo.
-# GATE_FINAL_CI es la ruta del workflow que el corredor puede mutar; el CI en sombra todavía
-# no llama a esta CLI, así que ningún test la lee hasta que exista el job.
+# GATE_FINAL_CI es la ruta del workflow que el corredor puede mutar (los tests del YAML están al final).
 # Los tests de CLI copian gate-final.py a un tmpdir con un gate-attestation.py falso al lado:
 # el script de producción no tiene ninguna puerta trasera para eso.
 # Escrito desde los criterios; cada test dice qué bug plausible atrapa.
 # ============================================================================
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -920,6 +920,790 @@ class TestCeldas(unittest.TestCase):
         spec.loader.exec_module(m)
         self.assertEqual(tuple(GF.CELDAS), tuple(m.CELDAS))
         self.assertEqual(tuple(OCHO), tuple(m.CELDAS))
+
+
+# --- el workflow en sombra (ci.yml) ------------------------------------------------------------
+# GATE_FINAL_CI apunta a la copia que el corredor de mutantes muta. El YAML se lee con un parser de
+# indentación propio (sólo stdlib): jobs a 2 espacios, claves del job a 4, pasos a 6 con «- ».
+
+CI = os.environ.get("GATE_FINAL_CI") or os.path.join(os.path.dirname(AQUI), ".github", "workflows", "ci.yml")
+GATE_SH = os.path.join(AQUI, "gate.sh")
+SIETE = ["changes", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "cpp-tests-macos", "ios", "build"]
+NUEVOS = ["lints", "windows-cross", "gate-final"]
+CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+HASH_FILTER = "e0257a304871e1932039f866e989b1ae35af20f5b914c887400879c429bd48bc"
+SALIDAS_CELDAS = OCHO + ["filtro", "release"]
+
+
+def ci_jobs(texto):
+    jobs, cur, en = {}, None, False
+    for l in texto.split("\n"):
+        if l.startswith("jobs:"):
+            en = True
+            continue
+        if not en:
+            continue
+        m = re.match(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$", l)
+        if m:
+            cur = m.group(1)
+            jobs[cur] = []
+        elif l.strip() and not l.startswith(" "):
+            en, cur = False, None
+        elif cur is not None:
+            jobs[cur].append(l)
+    return jobs
+
+
+def ci_antes_de_pasos(lineas):
+    out = []
+    for l in lineas:
+        if re.match(r"^    steps:\s*$", l):
+            break
+        out.append(l)
+    return out
+
+
+def ci_pasos(lineas):
+    pasos, cur, en = [], None, False
+    for l in lineas:
+        if re.match(r"^    steps:\s*$", l):
+            en = True
+        elif en and re.match(r"^      - ", l):
+            cur = [l]
+            pasos.append(cur)
+        elif en and cur is not None:
+            cur.append(l)
+    return pasos
+
+
+def sin_cola(paso):
+    p = list(paso)
+    while p and (not p[-1].strip() or p[-1].lstrip().startswith("#")):
+        p.pop()
+    return p
+
+
+def valor_de(lineas, clave, sangria):
+    """Valor escalar de una clave a la sangría dada (la primera línea de un paso lleva «- » en vez)."""
+    pat = re.compile(r"^(?: {%d}| {%d}- )%s:\s*(.*?)\s*$" % (sangria, sangria - 2, re.escape(clave)))
+    for l in lineas:
+        m = pat.match(l)
+        if m:
+            return re.sub(r"\s+#.*$", "", m.group(1))
+    return None
+
+
+def v_job(lineas, clave):
+    return valor_de(ci_antes_de_pasos(lineas), clave, 4)
+
+
+def v_paso(paso, clave):
+    return valor_de(paso, clave, 8)
+
+
+def run_de(paso):
+    for i, l in enumerate(paso):
+        m = re.match(r"^(?: {8}| {6}- )run:\s*(.*?)\s*$", l)
+        if not m:
+            continue
+        if not re.match(r"^[|>][+-]?$", m.group(1)):
+            return m.group(1)
+        cuerpo = []
+        for n in paso[i + 1:]:
+            if n.strip() and len(n) - len(n.lstrip(" ")) < 10:
+                break
+            cuerpo.append(n[10:] if n.strip() else "")
+        return "\n".join(cuerpo).rstrip("\n") + "\n"
+    return None
+
+
+def nombre_de(paso):
+    return v_paso(paso, "name") or v_paso(paso, "id") or ""
+
+
+def ci_cargar():
+    t = leer(CI)
+    jobs = ci_jobs(t)
+    return t, jobs, {j: ci_pasos(ls) for j, ls in jobs.items()}
+
+
+def paso_por(pasos, **kw):
+    for p in pasos:
+        if all(v_paso(p, k) == v for k, v in kw.items()):
+            return p
+    raise AssertionError("no hay un paso con %r" % (kw,))
+
+
+def runs_de(pasos):
+    return [r.strip() for r in (run_de(p) for p in pasos) if r is not None and "\n" not in r.strip()]
+
+
+class TestCiSombra(unittest.TestCase):
+    def setUp(self):
+        self.texto, self.jobs, self.pasos = ci_cargar()
+
+    def test_los_siete_requeridos_intactos_AC_074_1(self):
+        # AC-074.1: la sombra no cambia ningún check requerido ni qué se saltea: claves, needs e if de hoy.
+        self.assertEqual(set(self.jobs), set(SIETE) | set(NUEVOS))
+        self.assertIsNone(v_job(self.jobs["changes"], "needs"))
+        self.assertIsNone(v_job(self.jobs["changes"], "if"))
+        for j in SIETE[1:]:
+            self.assertEqual(v_job(self.jobs[j], "needs"), "changes", j)
+            self.assertEqual(v_job(self.jobs[j], "if"), "needs.changes.outputs.code == 'true'", j)
+        for j in SIETE:
+            for l in ci_antes_de_pasos(self.jobs[j]):
+                for nuevo in NUEVOS:
+                    if re.match(r"^    needs:", l):
+                        self.assertNotIn(nuevo, l, "%s no puede depender de %s" % (j, nuevo))
+        self.assertEqual(v_job(self.jobs["changes"], "outputs"), "")
+
+    def test_el_filtro_actual_queda_byte_a_byte_AC_074_1(self):
+        # AC-074.1: el paso `filter` y la salida `code` no se tocan: el 'code' sigue alimentando los `if`.
+        self.assertIn("      code: ${{ steps.filter.outputs.code }}\n", self.texto)
+        f = paso_por(self.pasos["changes"], id="filter")
+        h = hashlib.sha256("\n".join(sin_cola(f)).encode()).hexdigest()
+        self.assertEqual(h, HASH_FILTER)
+
+    def test_celdas_va_despues_del_filtro_y_no_puede_poner_rojo_AC_074_1(self):
+        # AC-074.1: un paso en sombra con continue-on-error y techo corto no puede tumbar un requerido.
+        ps = self.pasos["changes"]
+        i = [v_paso(p, "id") for p in ps].index("filter")
+        c = ps[i + 1]
+        self.assertEqual(v_paso(c, "id"), "celdas")
+        self.assertEqual(v_paso(c, "continue-on-error"), "true")
+        self.assertRegex(v_paso(c, "timeout-minutes") or "", r"^[1-5]$")
+        self.assertEqual(len(ps), i + 2)
+
+    def test_los_datos_del_evento_entran_por_env_AC_074_8(self):
+        # AC-074.8: un `${{ }}` dentro del run es inyección de shell; el paso los recibe por env.
+        c = paso_por(self.pasos["changes"], id="celdas")
+        run = run_de(c)
+        self.assertNotIn("${{", run)
+        t = "\n".join(c)
+        for var, expr in (("EVENTO", "github.event_name"), ("BASE_PR", "github.event.pull_request.base.sha"),
+                          ("HEAD_PR", "github.event.pull_request.head.sha"), ("BASE_PUSH", "github.event.before"),
+                          ("HEAD_PUSH", "github.sha")):
+            self.assertIn("%s: ${{ %s }}" % (var, expr), t)
+
+    def test_los_outputs_de_changes_son_las_ocho_celdas_filtro_y_release_AC_074_1(self):
+        # AC-074.1: gate-final lee esos outputs; una celda sin cablear la volvería «no se sabe».
+        for k in SALIDAS_CELDAS:
+            self.assertIn("      %s: ${{ steps.celdas.outputs.%s }}\n" % (k, k), self.texto, k)
+
+    def test_ningun_job_nuevo_sube_permisos_AC_074_8(self):
+        # AC-074.8: el token sigue siendo contents: read; ningún job declara `permissions` propio.
+        self.assertIn("\npermissions:\n  contents: read\n", self.texto)
+        for j, ls in self.jobs.items():
+            self.assertIsNone(v_job(ls, "permissions"), j)
+            self.assertNotIn("\n    permissions:", "\n".join(ls))
+        self.assertNotIn("pull_request_target", re.sub(r"(?m)^\s*#.*$", "", self.texto))
+
+    def test_todo_checkout_con_el_mismo_sha_y_sin_credenciales_AC_074_8(self):
+        # AC-074.8: ningún paso posterior usa el token (git local, sin fetch), así que no se persiste.
+        n = 0
+        for j, ps in self.pasos.items():
+            for p in ps:
+                if "actions/checkout@" in p[0]:
+                    n += 1
+                    self.assertIn("actions/checkout@%s # v7.0.1" % CHECKOUT_SHA, p[0], j)
+                    self.assertIn("persist-credentials: false", "\n".join(p), j)
+        self.assertEqual(n, len(SIETE) + len(NUEVOS))
+
+
+class TestCiGuarda(unittest.TestCase):
+    """Corre el `run:` del paso `celdas` DEL YAML contra repos git descartables."""
+
+    FALSO_OK = "import sys\nopen('ejecutado', 'a').write('x')\nsys.exit(0)\n"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wma-test-guarda.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        _, jobs, pasos = ci_cargar()
+        self.run = run_de(paso_por(pasos["changes"], id="celdas"))
+        self.paso = os.path.join(self.tmp, "celdas.sh")
+        with open(self.paso, "w", encoding="utf-8") as f:
+            f.write(self.run)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@t")
+        self.git("config", "user.name", "t")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.quotepath", "off")
+
+    def git(self, *a, check=True):
+        p = subprocess.run(["git"] + list(a), cwd=self.repo, capture_output=True, text=True,
+                           env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        if check and p.returncode != 0:
+            raise AssertionError("git %s: %s" % (" ".join(a), p.stderr))
+        return p.stdout.strip()
+
+    def escribir(self, ruta, contenido):
+        full = os.path.join(self.repo, ruta)
+        os.makedirs(os.path.dirname(full) or self.repo, exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(contenido)
+
+    def commit(self, archivos, borrar=(), msg="c"):
+        for r, c in archivos.items():
+            self.escribir(r, c)
+        for r in borrar:
+            self.git("rm", "-q", "--", r)
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", msg)
+        return self.git("rev-parse", "HEAD")
+
+    def base(self, filtro=None, final=None):
+        """Primer commit: los dos scripts (reales salvo que se pida otra cosa) y un README."""
+        return self.commit({
+            "scripts/affected-gates.py": filtro if filtro is not None else leer(os.path.join(AQUI, "affected-gates.py")),
+            "scripts/gate-final.py": final if final is not None else leer(SCRIPT),
+            "README.md": "x\n"})
+
+    def correr(self, base, head, evento="pull_request", extra_env=None):
+        out = os.path.join(self.tmp, "salida.txt")
+        res = os.path.join(self.tmp, "resumen.md")
+        for r in (out, res):
+            open(r, "w").close()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(EVENTO=evento, GITHUB_OUTPUT=out, GITHUB_STEP_SUMMARY=res, PYTHONDONTWRITEBYTECODE="1",
+                   BASE_PR=base if evento == "pull_request" else "0" * 40,
+                   HEAD_PR=head if evento == "pull_request" else "1" * 40,
+                   BASE_PUSH=base if evento != "pull_request" else "2" * 40,
+                   HEAD_PUSH=head if evento != "pull_request" else "3" * 40)
+        env.update(extra_env or {})
+        p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", self.paso], cwd=self.repo, env=env,
+                           capture_output=True, text=True, timeout=120)
+        return p.returncode, leer(out), leer(res), p.stdout + p.stderr
+
+    def salidas(self, texto):
+        d = {}
+        for l in texto.splitlines():
+            k, _, v = l.partition("=")
+            self.assertNotIn(k, d, "clave repetida: %s" % k)
+            d[k] = v
+        return d
+
+    def verificar_diez(self, texto):
+        self.assertEqual([l.split("=")[0] for l in texto.splitlines()], SALIDAS_CELDAS, texto)
+        return self.salidas(texto)
+
+    def todas_true(self, d, filtro):
+        self.assertEqual({k: d[k] for k in OCHO}, {c: "true" for c in OCHO})
+        self.assertEqual(d["filtro"], filtro)
+        self.assertEqual(d["release"], "true")
+
+    def marcas(self):
+        return os.path.exists(os.path.join(self.repo, "ejecutado"))
+
+    def test_un_diff_de_prosa_da_solo_lints_AC_074_1(self):
+        b = self.base()
+        h = self.commit({"docs/a.md": "hola\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        d = self.verificar_diez(out)
+        self.assertEqual(d["lints"], "true")
+        self.assertEqual({d[c] for c in OCHO[1:]}, {"false"})
+        self.assertEqual((d["filtro"], d["release"]), ("decidido", "false"))
+        self.assertIn("Filtro de celdas", res)
+
+    def test_un_diff_de_codigo_afecta_celdas_AC_074_1(self):
+        b = self.base()
+        h = self.commit({"audio/src/commonMain/kotlin/A.kt": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        d = self.verificar_diez(out)
+        self.assertEqual((d["build"], d["ios"], d["cpp-tests"]), ("true", "true", "false"))
+
+    def test_un_push_usa_before_y_sha_AC_074_1(self):
+        # AC-074.1: el rango de un push sale de before/sha, no del PR; un cruce de variables miraría otro rango.
+        b = self.base()
+        h = self.commit({"audio/src/commonMain/kotlin/A.kt": "x\n"})
+        rc, out, res, log = self.correr(b, h, evento="push")
+        self.assertEqual(rc, 0, log)
+        d = self.verificar_diez(out)
+        self.assertEqual((d["build"], d["cpp-tests"], d["filtro"]), ("true", "false", "decidido"))
+
+    def test_tocar_el_filtro_con_el_filtro_roto_da_todas_sin_ejecutarlo_AC_074_1(self):
+        # AC-074.1: un cambio que rompe el filtro no puede decidir qué se exige: todas, y sin correr nada de él.
+        b = self.base()
+        roto = ("import sys\nopen('ejecutado', 'a').write('x')\nprint('{\"estado\":\"decidido\",\"celdas\":[\"lints\"],"
+                "\"release\":false,\"rutas\":[]}')\nsys.exit(0)\n")
+        h = self.commit({"scripts/affected-gates.py": roto})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        self.todas_true(self.verificar_diez(out), "guarda")
+        self.assertFalse(self.marcas())
+        self.assertIn("guarda", res)
+
+    def test_el_filtro_que_miente_sobre_si_mismo_AC_074_1(self):
+        # AC-074.1: el filtro nuevo dice «sólo lints» para su propio cambio; la guarda no le pregunta.
+        b = self.base()
+        h = self.commit({"scripts/affected-gates.py":
+                         "import sys\nopen('ejecutado','a').write('x')\nsys.exit(0)\n", "docs/b.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.todas_true(self.verificar_diez(out), "guarda")
+        self.assertFalse(self.marcas())
+
+    def test_tocar_gate_final_da_todas_sin_ejecutarlo_AC_074_1(self):
+        # AC-074.1: gate-final.py traduce la salida del filtro; si el diff lo toca, tampoco se ejecuta.
+        b = self.base()
+        h = self.commit({"scripts/gate-final.py": self.FALSO_OK})
+        rc, out, res, log = self.correr(b, h)
+        self.todas_true(self.verificar_diez(out), "guarda")
+        self.assertFalse(self.marcas())
+
+    def test_renombrar_el_filtro_tambien_dispara_la_guarda_AC_074_1(self):
+        # AC-074.1: con detección de renombres el diff sólo trae el nombre nuevo; --no-renames trae los dos.
+        b = self.base()
+        self.git("mv", "scripts/affected-gates.py", "scripts/otro-nombre.py")
+        self.git("commit", "-q", "-m", "mv")
+        h = self.git("rev-parse", "HEAD")
+        rc, out, res, log = self.correr(b, h)
+        self.todas_true(self.verificar_diez(out), "guarda")
+
+    def test_borrar_el_filtro_dispara_la_guarda_AC_074_1(self):
+        # AC-074.1: el diff incluye borrados; un filtro-diff-filter=AM los perdería.
+        b = self.base()
+        h = self.commit({}, borrar=["scripts/affected-gates.py"])
+        rc, out, res, log = self.correr(b, h)
+        self.todas_true(self.verificar_diez(out), "guarda")
+
+    def test_base_inexistente_vacia_o_rara_AC_074_1(self):
+        # AC-074.1: una base que no existe (primer push, historia incompleta) corre todo y no ejecuta el filtro.
+        b = self.base(filtro=self.FALSO_OK)
+        h = self.commit({"docs/a.md": "x\n"})
+        for mala in ("f" * 40, "", "0" * 40, "--output=x", "HEAD", "main"):
+            rc, out, res, log = self.correr(mala, h)
+            self.assertEqual(rc, 0, "%r: %s" % (mala, log))
+            self.todas_true(self.verificar_diez(out), "guarda")
+        self.assertFalse(self.marcas())
+
+    def test_cabeza_inexistente_AC_074_1(self):
+        b = self.base()
+        rc, out, res, log = self.correr(b, "e" * 40)
+        self.todas_true(self.verificar_diez(out), "guarda")
+
+    def test_sin_merge_base_AC_074_1(self):
+        # AC-074.1: historias sin ancestro común no tienen rango que acotar: todas.
+        b = self.base()
+        self.git("checkout", "-q", "--orphan", "otra")
+        self.git("rm", "-rfq", ".")
+        h = self.commit({"docs/a.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.todas_true(self.verificar_diez(out), "guarda")
+
+    def test_la_base_adelantada_manda_el_merge_base_AC_074_1(self):
+        # AC-074.1: master avanzó tocando el filtro; el PR sólo toca prosa. Diffear base..head vería el filtro.
+        b0 = self.base()
+        self.git("checkout", "-q", "-b", "master-avanza")
+        avanza = self.commit({"scripts/affected-gates.py": self.FALSO_OK})
+        self.git("checkout", "-q", "-b", "pr", b0)
+        h = self.commit({"docs/a.md": "x\n"})
+        rc, out, res, log = self.correr(avanza, h)
+        self.assertEqual(rc, 0, log)
+        d = self.verificar_diez(out)
+        self.assertEqual(d["filtro"], "decidido")
+        self.assertEqual({d[c] for c in OCHO[1:]}, {"false"})
+        self.assertFalse(self.marcas())
+
+    def test_el_filtro_con_rc_3_da_todas_AC_074_1(self):
+        f = "import sys\nprint('{\"estado\":\"indeterminado\",\"motivo\":\"x\"}')\nsys.exit(3)\n"
+        b = self.base(filtro=f)
+        h = self.commit({"docs/a.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        d = self.verificar_diez(out)
+        self.assertEqual({d[c] for c in OCHO}, {"true"})
+        self.assertEqual(d["release"], "true")
+        self.assertIn(d["filtro"], ("indeterminado", "invalido"))
+        self.assertNotEqual(d["filtro"], "decidido")
+
+    def test_salida_vacia_o_json_invalido_da_todas_AC_074_1(self):
+        for cuerpo in ("import sys\nsys.exit(0)\n", "print('esto no es json')\n", "print('{')\n",
+                       "print('[]')\n", "print('{\"estado\":\"decidido\"}')\n"):
+            self.setUp()
+            b = self.base(filtro=cuerpo)
+            h = self.commit({"docs/a.md": "x\n"})
+            rc, out, res, log = self.correr(b, h)
+            self.assertEqual(rc, 0, log)
+            d = self.verificar_diez(out)
+            self.assertEqual({d[c] for c in OCHO}, {"true"}, cuerpo)
+            self.assertEqual(d["filtro"], "invalido", cuerpo)
+
+    def test_el_filtro_que_explota_o_falta_da_todas_AC_074_1(self):
+        for cuerpo in ("raise SystemExit(7)\n", "import sys\nsys.exit(2)\n", "1/0\n"):
+            self.setUp()
+            b = self.base(filtro=cuerpo)
+            h = self.commit({"docs/a.md": "x\n"})
+            rc, out, res, log = self.correr(b, h)
+            self.assertEqual(rc, 0, log)
+            d = self.verificar_diez(out)
+            self.assertEqual({d[c] for c in OCHO}, {"true"}, cuerpo)
+            self.assertNotEqual(d["filtro"], "decidido")
+
+    def test_una_ruta_con_salto_de_linea_no_inyecta_salidas_AC_074_8(self):
+        # AC-074.8: un nombre de archivo es dato hostil; GITHUB_OUTPUT sólo recibe las diez líneas del vocabulario.
+        b = self.base()
+        h = self.commit({"audio/src/iosMain/x\nbuild=false": "x\n", "docs/y\nbuild=false.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        d = self.verificar_diez(out)
+        self.assertEqual(d["build"], "true")
+        self.assertEqual(len(out.splitlines()), 10)
+
+    def test_una_ruta_de_prosa_con_salto_de_linea_AC_074_8(self):
+        b = self.base()
+        h = self.commit({"docs/y\nbuild=true.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        d = self.verificar_diez(out)
+        self.assertEqual(d["build"], "false")
+        self.assertEqual(len(out.splitlines()), 10)
+
+    def test_una_salida_que_no_es_el_vocabulario_exacto_da_todas_AC_074_8(self):
+        # AC-074.8: nada llega a $GITHUB_OUTPUT si no son exactamente las diez líneas esperadas, en orden.
+        buenas = ["%s=false" % c for c in OCHO] + ["filtro=decidido", "release=false"]
+        buenas[0] = "lints=true"
+        malas = {
+            "una línea de más": buenas + ["extra=1"],
+            "una de menos": buenas[:-1],
+            "valor raro": buenas[:3] + ["build=quizas"] + buenas[4:],
+            "filtro propio": buenas[:8] + ["filtro=guarda", "release=false"],
+            "orden cambiado": buenas[1:2] + buenas[0:1] + buenas[2:],
+            "lints en false": ["lints=false"] + buenas[1:],
+            "no decidido con una false": buenas[:8] + ["filtro=indeterminado", "release=true"],
+            "vacía": [],
+            "CR al final": [l + "\r" for l in buenas],
+            "clave repetida": buenas + ["build=false"],
+        }
+        for nombre, ls in malas.items():
+            self.setUp()
+            final = "import sys\nsys.stdout.write(%r)\n" % "".join(l + "\n" for l in ls)
+            b = self.base(final=final)
+            h = self.commit({"docs/a.md": "x\n"})
+            rc, out, res, log = self.correr(b, h)
+            self.assertEqual(rc, 0, "%s: %s" % (nombre, log))
+            d = self.verificar_diez(out)
+            self.todas_true(d, "invalido")
+
+    def test_una_salida_valida_de_gate_final_se_acepta_AC_074_1(self):
+        # AC-074.1: la validación no rechaza lo bueno: la salida exacta de gate-final pasa tal cual.
+        buenas = ["%s=true" % c for c in OCHO] + ["filtro=indeterminado", "release=true"]
+        final = "import sys\nsys.stdout.write(%r)\n" % "".join(l + "\n" for l in buenas)
+        b = self.base(final=final)
+        h = self.commit({"docs/a.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(out, "".join(l + "\n" for l in buenas))
+
+    def test_gate_final_que_sale_distinto_de_cero_da_todas_AC_074_1(self):
+        buenas = ["%s=false" % c for c in OCHO] + ["filtro=decidido", "release=false"]
+        buenas[0] = "lints=true"
+        final = "import sys\nsys.stdout.write(%r)\nsys.exit(3)\n" % "".join(l + "\n" for l in buenas)
+        b = self.base(final=final)
+        h = self.commit({"docs/a.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        self.todas_true(self.verificar_diez(out), "invalido")
+
+    def test_nada_a_medias_en_github_output_AC_074_1(self):
+        # AC-074.1: un error a mitad de camino no deja líneas sueltas: o las diez del filtro o las diez de «todas».
+        b = self.base(filtro=self.FALSO_OK)
+        h = self.commit({"docs/a.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(len(out.splitlines()), 10)
+
+    def test_el_resumen_dice_que_hubo_guarda_AC_074_1(self):
+        # AC-074.1: con `guarda` gate-final no sabe el motivo; el resumen del run lo dice en claro.
+        b = self.base()
+        h = self.commit({"scripts/gate-final.py": self.FALSO_OK})
+        rc, out, res, log = self.correr(b, h)
+        self.assertRegex(res, r"(?i)guarda")
+        self.assertRegex(res, r"(?i)todas")
+        self.assertNotIn("::", res)
+
+
+class TestCiLints(unittest.TestCase):
+    # Lo que `cpp-tests` corre hoy y tiene que seguir corriendo ahí (los lints viven en los dos jobs).
+    EN_CPP_TESTS = [
+        "bash scripts/check-cpp-portability.sh --self-test", "bash scripts/check-cpp-portability.sh",
+        "python3 scripts/check-windows-not-run.py --self-test", "python3 scripts/check-windows-not-run.py",
+        "python3 scripts/check-rt-safety.py --self-test", "python3 scripts/check-rt-safety.py",
+        "bash scripts/test-attestation.sh",
+        "python3 scripts/check-test-waits.py --self-test", "python3 scripts/check-test-waits.py",
+        "python3 scripts/check-literal-rate.py --self-test", "python3 scripts/check-literal-rate.py",
+        "python3 scripts/check-mechanism-callers.py --self-test", "python3 scripts/check-mechanism-callers.py",
+        "python3 scripts/check-tsf-load-alloc.py --self-test", "python3 scripts/check-tsf-load-alloc.py",
+        "python3 scripts/check-jni-signatures.py --self-test", "python3 scripts/check-jni-signatures.py",
+        "python3 scripts/check-jni-results.py --self-test", "python3 scripts/check-jni-results.py",
+        "python3 scripts/check-jni-preinit.py --self-test", "python3 scripts/check-jni-preinit.py",
+        "python3 scripts/check-jni-usb-access.py --self-test", "python3 scripts/check-jni-usb-access.py",
+        "python3 scripts/check-doc-counts.py --self-test", "python3 scripts/check-doc-counts.py",
+        "python3 scripts/check-doc-links.py --self-test", "python3 scripts/check-doc-links.py",
+        "python3 scripts/check-dep-pins.py --self-test", "python3 scripts/check-dep-pins.py",
+        "python3 scripts/diff-published-artifact.py --self-test",
+    ]
+    # Lo de `cpp-tests` que `lints` NO corre, con su razón: una excepción nueva es una decisión.
+    EXCEPCIONES_SIMPLES = {
+        "bash scripts/run-cpp-tests.sh": "compila y corre la suite: necesita el toolchain y es lo que `cpp-tests` mide",
+    }
+    EXCEPCIONES_PASOS = {
+        "Install build tools": "instala cmake/ninja/g++ para la suite; `lints` no compila nada",
+        "stb_vorbis con buffer acotado": "compila TUs en 32 bits (g++-multilib): es toolchain, no un lint",
+        "Ningun test depende del reloj": "check-time-dependence.sh necesita la suite compilada y su traza",
+    }
+    TESTS_DE_SCRIPTS = ["bash scripts/test-touches-native.sh", "python3 scripts/test-affected-gates.py",
+                        "python3 scripts/test-gate-final.py", "bash scripts/test-attestation.sh",
+                        "python3 scripts/mutate-affected-gates.py", "python3 scripts/mutate-gate-final.py"]
+
+    def setUp(self):
+        self.texto, self.jobs, self.pasos = ci_cargar()
+        self.lints = self.pasos["lints"]
+        self.runs = runs_de(self.lints)
+        spec = importlib.util.spec_from_file_location("affected_gates", os.path.join(AQUI, "affected-gates.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        self.lista = list(m.LISTA_CERRADA)
+
+    @staticmethod
+    def cmd(nombre):
+        return ("bash " if nombre.endswith(".sh") else "python3 ") + "scripts/" + nombre
+
+    def guardrails(self):
+        t = leer(GATE_SH)
+        cuerpo = t.split("gate_guardrails() {\n", 1)[1].split("\n}\n", 1)[0]
+        cmds = []
+        for l in cuerpo.splitlines():
+            m = re.match(r"^\s*step guardrails \S+\s+(.*?)\s*\|\|\s*return 1\s*$", l)
+            if m:
+                cmds.append(m.group(1))
+        return cmds
+
+    def test_lints_contiene_todo_gate_guardrails_AC_074_14(self):
+        # AC-074.14: el job `lints` es la celda de lints del esquema nuevo; lo que el gate local corre y a él le falta
+        # es un lint que el CI nuevo no ejecutaría.
+        gg = self.guardrails()
+        self.assertGreaterEqual(len(gg), 30)
+        faltan = [c for c in gg if c not in self.runs]
+        self.assertEqual(faltan, [])
+
+    def test_lints_contiene_todo_lint_o_test_de_script_de_cpp_tests_AC_074_14(self):
+        # AC-074.14: un paso nuevo de cpp-tests sin clasificar no puede escaparse de `lints`.
+        for p in self.pasos["cpp-tests"]:
+            run = run_de(p)
+            if run is None:
+                continue
+            nombre = nombre_de(p)
+            if "\n" in run.strip():
+                ok = any(nombre.startswith(k) or k in nombre for k in self.EXCEPCIONES_PASOS)
+                self.assertTrue(ok, "paso multilínea de cpp-tests sin clasificar: %s" % nombre)
+                continue
+            r = run.strip()
+            if r in self.EXCEPCIONES_SIMPLES:
+                continue
+            if re.match(r"^(python3|bash) scripts/", r):
+                self.assertIn(r, self.runs, "falta en lints: %s" % r)
+
+    def test_las_excepciones_son_nombradas_y_justificadas_AC_074_14(self):
+        for k, razon in list(self.EXCEPCIONES_SIMPLES.items()) + list(self.EXCEPCIONES_PASOS.items()):
+            self.assertGreater(len(razon), 20, k)
+        self.assertEqual(sorted(self.EXCEPCIONES_SIMPLES), ["bash scripts/run-cpp-tests.sh"])
+        nombres = [nombre_de(p) for p in self.pasos["cpp-tests"]]
+        for k in self.EXCEPCIONES_PASOS:
+            self.assertTrue(any(k in n for n in nombres), "la excepción %r ya no existe en cpp-tests" % k)
+        self.assertNotIn("bash scripts/run-cpp-tests.sh", self.runs)
+
+    def test_los_14_de_la_lista_cerrada_con_self_test_antes_AC_074_14(self):
+        # AC-074.14: un lint sin su --self-test antes queda verde para siempre si su parser se rompe.
+        self.assertEqual(len(self.lista), 14)
+        for n in self.lista:
+            c = self.cmd(n)
+            self.assertIn(c + " --self-test", self.runs, n)
+            self.assertIn(c, self.runs, n)
+            self.assertLess(self.runs.index(c + " --self-test"), self.runs.index(c), n)
+        for c in ("python3 scripts/check-windows-not-run.py", "bash scripts/check-no-ui-in-library.sh"):
+            self.assertIn(c, self.runs)
+        self.assertIn("python3 scripts/check-windows-not-run.py --self-test", self.runs)
+        self.assertIn("python3 scripts/diff-published-artifact.py --self-test", self.runs)
+
+    def test_los_tests_de_scripts_van_despues_de_los_lints_AC_074_14(self):
+        # AC-074.14: los lints baratos primero; los tests y mutantes de scripts, al final y en este orden.
+        idx = [self.runs.index(c) for c in self.TESTS_DE_SCRIPTS]
+        self.assertEqual(idx, sorted(idx))
+        ultimo_lint = max(self.runs.index(self.cmd(n)) for n in self.lista)
+        for c in self.TESTS_DE_SCRIPTS[1:]:
+            self.assertGreater(self.runs.index(c), ultimo_lint, c)
+        self.assertGreater(self.runs.index("bash scripts/test-touches-native.sh"), -1)
+
+    def test_lints_corre_siempre_AC_074_14(self):
+        # AC-074.14: `lints` es la única celda que nunca se saltea: sin needs, sin if y sin continue-on-error.
+        j = self.jobs["lints"]
+        for l in j:
+            s = l.strip()
+            s = s[2:] if s.startswith("- ") else s
+            self.assertFalse(re.match(r"^(needs|if|continue-on-error):", s), l)
+        self.assertEqual(v_job(j, "runs-on"), "ubuntu-latest")
+        self.assertRegex(v_job(j, "timeout-minutes") or "", r"^\d+$")
+        self.assertIn("peor medido", "\n".join(j))
+
+    def test_los_lints_siguen_tambien_en_cpp_tests_AC_074_14(self):
+        # AC-074.14: duplicar no es mover: `cpp-tests` conserva sus lints hasta que el esquema nuevo sea el que decide.
+        runs = runs_de(self.pasos["cpp-tests"])
+        for c in self.EN_CPP_TESTS:
+            self.assertIn(c, runs, c)
+        self.assertNotIn("bash scripts/test-touches-native.sh", runs)
+
+
+class TestCiWindowsCross(unittest.TestCase):
+    def setUp(self):
+        self.texto, self.jobs, self.pasos = ci_cargar()
+        self.j = self.jobs["windows-cross"]
+        self.ps = self.pasos["windows-cross"]
+        self.todo = "\n".join(self.j)
+
+    def test_job_requerido_de_hoy_se_comporta_como_los_demas_AC_074_1(self):
+        # AC-074.1 (D58): igual que los otros jobs de código: needs changes, mismo if y sin continue-on-error.
+        self.assertEqual(v_job(self.j, "needs"), "changes")
+        self.assertEqual(v_job(self.j, "if"), "needs.changes.outputs.code == 'true'")
+        self.assertEqual(v_job(self.j, "runs-on"), "ubuntu-latest")
+        self.assertIsNone(v_job(self.j, "continue-on-error"))
+        self.assertNotRegex(self.todo, r"(?m)^\s*(- )?continue-on-error:")
+        self.assertRegex(v_job(self.j, "timeout-minutes") or "", r"^\d+$")
+
+    def test_construye_la_imagen_y_corre_el_gate_adentro_AC_074_1(self):
+        # AC-074.1 (D58): la imagen sale de build-image.sh (base por digest) y el gate corre adentro, sin acciones nuevas.
+        corridas = [run_de(p) for p in self.ps if run_de(p)]
+        run = "\n".join(corridas)
+        self.assertIn("bash scripts/windows-cross/build-image.sh", run)
+        self.assertIn("bash scripts/gate.sh --only windows-cross", run)
+        self.assertRegex(run, r"docker run --init --rm")
+        self.assertIn('--user "$(id -u):$(id -g)"', run)
+        self.assertRegex(run, r"HOME=")
+        self.assertRegex(run, r"safe\.directory")
+        self.assertNotIn("${{", run)
+        usos = [p[0] for p in self.ps if "uses:" in p[0]]
+        self.assertEqual(len(usos), 1)
+        self.assertIn("actions/checkout@%s # v7.0.1" % CHECKOUT_SHA, usos[0])
+
+    def test_el_resumen_cuenta_objetos_y_exports_AC_074_1(self):
+        # AC-074.1 (D58): objetos y exports van al resumen para compararlos con la Mac; lo que no se puede contar se dice.
+        run = "\n".join(r for r in (run_de(p) for p in self.ps) if r)
+        self.assertIn("GITHUB_STEP_SUMMARY", run)
+        self.assertRegex(run, r"objetos")
+        self.assertRegex(run, r"exports")
+        self.assertRegex(run, r"no se pudo contar")
+
+    def test_el_safe_directory_esta_acotado_al_repo_AC_074_1(self):
+        # AC-074.1: `safe.directory=*` abriría cualquier repo del contenedor; sólo el montado.
+        run = "\n".join(r for r in (run_de(p) for p in self.ps) if r)
+        self.assertNotIn("safe.directory *", run)
+        self.assertNotRegex(run, r"safe\.directory['\"=\s]+\*")
+        self.assertRegex(run, r"GIT_CONFIG_VALUE_0=/src")
+
+
+class TestCiAtestacionPorCelda(unittest.TestCase):
+    NOMBRE = "Atestación por celda (informa, no decide)"
+
+    def setUp(self):
+        self.texto, self.jobs, self.pasos = ci_cargar()
+        self.tmp = tempfile.mkdtemp(prefix="wma-test-att.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_el_paso_va_justo_despues_de_attest_AC_074_6(self):
+        # AC-074.6: informa la atestación por celda sin decidir: continue-on-error, techo corto y sin outputs.
+        for j in ("build", "ios", "cpp-tests-macos"):
+            ps = self.pasos[j]
+            i = [v_paso(p, "id") for p in ps].index("attest")
+            p = ps[i + 1]
+            self.assertEqual(v_paso(p, "name"), self.NOMBRE, j)
+            self.assertEqual(v_paso(p, "continue-on-error"), "true", j)
+            self.assertRegex(v_paso(p, "timeout-minutes") or "", r"^[1-5]$", j)
+            self.assertIsNone(v_paso(p, "if"), j)
+            self.assertIsNone(v_paso(p, "id"), j)
+            self.assertIn("gate-attestation.py verificar %s" % j, run_de(p), j)
+            self.assertNotIn("GITHUB_OUTPUT", run_de(p), j)
+            self.assertNotIn("${{", run_de(p), j)
+
+    def test_el_job_publica_atestado_viejo_AC_074_6(self):
+        # AC-074.6: gate-final lee `atestado_viejo` del output `valid` del paso attest, sin otro cambio de salidas.
+        for j in ("build", "ios", "cpp-tests-macos"):
+            antes = "\n".join(ci_antes_de_pasos(self.jobs[j]))
+            self.assertIn("    outputs:\n      atestado_viejo: ${{ steps.attest.outputs.valid }}\n", antes, j)
+        for j in ("cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "lints", "windows-cross"):
+            self.assertNotIn("atestado_viejo", "\n".join(self.jobs[j]), j)
+
+    def test_rc_1_es_informativo_y_el_resto_no_AC_074_6(self):
+        # AC-074.6: «no vigente» (rc 1) no es un error del paso; un rc 2/3 sí lo deja rojo (informativo, pero visible).
+        p = paso_por(self.pasos["ios"], name=self.NOMBRE)
+        run = run_de(p)
+        os.makedirs(os.path.join(self.tmp, "scripts"))
+        sh = os.path.join(self.tmp, "paso.sh")
+        with open(sh, "w") as f:
+            f.write(run)
+        salida = os.path.join(self.tmp, "out")
+        for rc, texto, espera_cero in ((0, "vigente: ok", True), (1, "no vigente: x", True),
+                                       (2, "uso", False), (3, "error", False)):
+            with open(os.path.join(self.tmp, "scripts", "gate-attestation.py"), "w") as f:
+                f.write("import sys\nprint(%r + ' ' + sys.argv[1] + ' ' + sys.argv[2])\nsys.exit(%d)\n" % (texto, rc))
+            open(salida, "w").close()
+            q = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", sh], cwd=self.tmp,
+                               capture_output=True, text=True, env=dict(os.environ, GITHUB_OUTPUT=salida))
+            self.assertEqual(q.returncode == 0, espera_cero, (rc, q.stdout, q.stderr))
+            self.assertIn(texto, q.stdout)
+            self.assertIn("verificar ios", q.stdout)
+            self.assertEqual(leer(salida), "")
+
+
+class TestCiIosMetadata(unittest.TestCase):
+    def test_compila_el_source_set_compartido_de_ios_AC_074_12(self):
+        # AC-074.12: iosMain compartido sólo lo compila un consumidor KMP; ni gate.sh ni el CI lo miraban.
+        t, jobs, pasos = ci_cargar()
+        ps = pasos["ios"]
+        nombres = [nombre_de(p) for p in ps]
+        i = [k for k, n in enumerate(nombres) if n.startswith("Compile iOS targets")][0]
+        nuevo = ps[i + 1]
+        self.assertEqual(run_de(nuevo).strip(), "./gradlew :audio:compileIosMainKotlinMetadata")
+        self.assertEqual(v_paso(nuevo, "if"), "steps.attest.outputs.valid != 'true'")
+        self.assertEqual(v_paso(ps[i], "if"), v_paso(nuevo, "if"))
+        self.assertIn("AC-074.12", "\n".join(jobs["ios"]))
+        self.assertEqual(run_de(ps[i]).strip(),
+                         "./gradlew :audio:compileKotlinIosArm64 :audio:compileKotlinIosSimulatorArm64")
+        self.assertNotIn("compileIosMainKotlinMetadata", "\n".join(jobs["build"] + jobs["cpp-tests"]))
+
+
+class TestCiGateFinal(unittest.TestCase):
+    def setUp(self):
+        self.texto, self.jobs, self.pasos = ci_cargar()
+        self.j = self.jobs["gate-final"]
+        self.ps = self.pasos["gate-final"]
+
+    def test_needs_es_exactamente_el_resto_de_los_jobs_AC_074_7(self):
+        # AC-074.7: un job que gate-final no espera no figura en NEEDS_JSON y su resultado se vería como «falta».
+        v = v_job(self.j, "needs")
+        self.assertTrue(v.startswith("[") and v.endswith("]"), v)
+        necesarios = [x.strip() for x in v[1:-1].split(",")]
+        self.assertEqual(len(necesarios), len(set(necesarios)))
+        self.assertEqual(set(necesarios), set(self.jobs) - {"gate-final"})
+
+    def test_corre_siempre_y_con_checkout_AC_074_7(self):
+        # AC-074.7: `always()` evita que un job rojo lo saltee; sin checkout no hay gate-final.py que correr.
+        self.assertEqual(v_job(self.j, "if"), "${{ always() }}")
+        self.assertEqual(v_job(self.j, "runs-on"), "ubuntu-latest")
+        self.assertIn("actions/checkout@%s # v7.0.1" % CHECKOUT_SHA, self.ps[0][0])
+        self.assertIsNone(v_job(self.j, "continue-on-error"))
+
+    def test_el_veredicto_recibe_needs_y_evento_por_env_AC_074_8(self):
+        # AC-074.8: toJSON(needs) por env (nunca dentro del run) y el resumen en el archivo del run.
+        p = self.ps[-1]
+        t = "\n".join(p)
+        self.assertIn("NEEDS_JSON: ${{ toJSON(needs) }}", t)
+        self.assertIn("EVENTO: ${{ github.event_name }}", t)
+        self.assertEqual(run_de(p).strip(), 'python3 scripts/gate-final.py veredicto --resumen "$GITHUB_STEP_SUMMARY"')
+        self.assertEqual(len(self.ps), 2)
+
+    def test_las_celdas_coinciden_con_las_claves_de_job_AC_074_7(self):
+        # AC-074.7: gate-final lee needs[<celda>]; una celda sin job del mismo nombre es siempre «no figura».
+        self.assertTrue(set(GF.CELDAS) <= set(self.jobs))
+        self.assertEqual(set(self.jobs), set(GF.CELDAS) | {"changes", "gate-final"})
 
 
 if __name__ == "__main__":
