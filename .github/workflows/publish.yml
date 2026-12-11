@@ -5,43 +5,91 @@ name: Publish
 # que publicaba solo al mergear el PR de release. Ese job se saco: ahora publicar
 # es un gesto humano y explicito.
 #
-# 🔴 Y CON EL SE MOVIO SU GARANTIA, que era lo unico que no se podia perder en la
-# mudanza. Aquel job esperaba a que el CI del commit estuviera verde antes de
-# publicar (`scripts/wait-for-ci.sh`), fail-closed: si el CI no cierra verde, no
-# se publica. Este workflow NO esperaba, a proposito, porque era el rescate de
-# emergencia — asi se salvo v1.8.0.
+# 🔴 SIN ESCAPE (REQ-074 S4, AC-074.11). Ningun tag se publica sin que las ocho
+# celdas del CI esten «probadas para un release» sobre su commit, y no hay input,
+# variable ni nombre de rama que lo saltee: se niega ANTES de compilar nada, y la
+# negativa trae los comandos para salir (atestar el mismo contenido o relanzar el
+# job de Linux que falto). Son tres jobs:
+#   - `verificar` (ubuntu, `contents: read`): exige que lo disparado sea un TAG,
+#     espera al CI de su commit y corre `gate-attestation.py probada` y
+#     `tag-apunta`. Es el unico que decide.
+#   - `publish` (macOS, `packages: write`): depende de `verificar` y NO lleva `if:`
+#     que lo relaje; con `verificar` en rojo, cancelado o salteado no corre. Hace
+#     checkout del sha que `verificar` comprobo.
+#   - `registrar`: avisa a ops del resultado, tambien cuando `verificar` se nego.
 #
-# Las dos cosas se conservan, y la segura es el DEFAULT: se espera al CI salvo que
-# quien dispara pida explicitamente `saltear_espera_ci`. El atajo sigue existiendo;
-# ahora hay que pedirlo, en vez de obtenerlo por venir por esta puerta.
+# Un tag que ya existia antes de esto se publica con el workflow de ESE tag (el
+# trigger usa el archivo del commit tageado), no con este.
 #
 # El trigger `push: tags` es letra muerta en la practica: el tag lo crea el
-# GITHUB_TOKEN de release-please y GitHub no encadena workflows.
+# GITHUB_TOKEN de release-please y GitHub no encadena workflows. Se dispara a mano
+# sobre el tag.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      saltear_espera_ci:
-        description: "Publicar SIN esperar a que el CI del tag este verde (rescate)"
-        type: boolean
-        default: false
 
-permissions:
-  packages: write
-  contents: read
-  # Para que wait-for-ci.sh pueda LEER el estado de la corrida del CI. Con un
-  # bloque `permissions:` explicito, todo scope no listado queda en `none`: sin
-  # esta linea `gh api .../actions/runs` da 403 y la espera falla siempre — no
-  # publicaria, pero por el motivo equivocado.
-  actions: read
+permissions: {}
 
 concurrency:
   group: publish-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    # El techo de la espera al CI (`wait-for-ci.sh`) es de 45 min; el resto del job son segundos.
+    timeout-minutes: 60
+    # `actions: read` para que wait-for-ci.sh pueda LEER el estado de la corrida del CI: con un
+    # bloque `permissions:` explicito, todo scope no listado queda en `none` y `gh api
+    # .../actions/runs` da 403 (no publicaria, pero por el motivo equivocado).
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ github.sha }}
+    steps:
+      # Una rama llamada `v2.29.0` dispara este workflow con `ref_type: branch`: no es un release.
+      - name: Negarse si no es un tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" != "tag" ]; then
+            echo "::error::Publish se dispara sobre un tag, no sobre un(a) $REF_TYPE"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Esperar a que el CI de este tag termine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: bash scripts/wait-for-ci.sh "$SHA" "$RUNNER_TEMP/jobs.json"
+
+      - name: Las ocho celdas probadas para un release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 -I scripts/gate-attestation.py probada --sha "$SHA" --jobs "$RUNNER_TEMP/jobs.json" \
+            --tag "$GITHUB_REF_NAME" --resumen "$GITHUB_STEP_SUMMARY"
+
+      - name: El tag apunta a este commit y es la version de gradle.properties
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: python3 -I scripts/gate-attestation.py tag-apunta --tag "$GITHUB_REF_NAME" --sha "$SHA"
+
   publish:
+    needs: verificar
+    permissions:
+      packages: write
+      contents: read
     # macOS, no ubuntu — y no es una preferencia. Desde WA-3.1 las compilaciones de
     # iOS pasan por cinterop, que necesita el SDK de iOS para parsear
     # watermelon_audio.h y el .a que sólo produce Xcode. En Linux esto no corre.
@@ -55,19 +103,21 @@ jobs:
 
     steps:
       # Sin credenciales persistidas (REQ-047 S4, 4.13, del security-auditor): este job
-      # tiene `packages: write`, y ningun paso usa git autenticado. El token lo reciben
-      # por env sólo la espera del CI (`gh api`) y el publish de Gradle.
+      # tiene `packages: write`, y ningun paso usa git autenticado. El token lo recibe
+      # por env sólo el publish de Gradle.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verificar.outputs.sha }}
           persist-credentials: false
 
-      # La garantia que venia del job `publish` de release-please.yml. Se saltea
-      # solo si quien dispara lo pidio: el default es esperar.
-      - name: Esperar a que el CI de este tag este verde
-        if: ${{ !inputs.saltear_espera_ci }}
+      - name: Comprobar que el checkout es el commit verificado
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/wait-for-ci.sh "${{ github.sha }}"
+          VERIFICADO: ${{ needs.verificar.outputs.sha }}
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$VERIFICADO" ]; then
+            echo "::error::el checkout no es el commit que verificar comprobo ($VERIFICADO)"
+            exit 1
+          fi
 
       - name: Extract version from tag
         id: version
@@ -177,10 +227,20 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_ACTOR: ${{ github.actor }}
 
-      # Registro del deploy en el receptor de ops (POST /deploy, contrato en
-      # mati-araujo/ops docs/spec-deploys.md). ULTIMO paso y nunca bloquea: corre
-      # siempre, no puede hacer fallar el job y sale 0 ante cualquier problema.
-      #
+  # Registro del deploy en el receptor de ops (POST /deploy, contrato en
+  # mati-araujo/ops docs/spec-deploys.md). Nunca bloquea: corre siempre, no puede
+  # hacer fallar el workflow y sale 0 ante cualquier problema. Va en su propio job
+  # porque `verificar` puede negarse sin que `publish` llegue a correr, y ese deploy
+  # fallido tambien se registra.
+  registrar:
+    needs: [verificar, publish]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # `actions: read` para leer run_started_at del run.
+    permissions:
+      actions: read
+    steps:
       # Misma semantica que el backfill de ops (scripts/backfill-deploys.mjs, que
       # lee los runs de ESTE workflow), para que un deploy no quede en dos filas:
       # sha = head_sha del run, rama = head_branch (en un run sobre un tag es el
@@ -191,14 +251,14 @@ jobs:
       # Secretos del repo OPS_DEPLOY_URL y OPS_DEPLOY_SECRETO: si falta alguno,
       # un aviso y nada mas. El secreto viaja por stdin de curl, nunca por argv.
       - name: Registrar el deploy en ops
-        if: always()
         continue-on-error: true
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPS_DEPLOY_URL: ${{ secrets.OPS_DEPLOY_URL }}
           OPS_DEPLOY_SECRETO: ${{ secrets.OPS_DEPLOY_SECRETO }}
-          ESTADO_JOB: ${{ job.status }}
+          VERIFICAR_RESULT: ${{ needs.verificar.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
           DEPLOY_SHA: ${{ github.sha }}
           DEPLOY_RAMA: ${{ github.ref_name }}
         shell: bash --noprofile --norc {0}
@@ -207,9 +267,12 @@ jobs:
           set -u
           aviso() { echo "::warning::registrar deploy: $*"; exit 0; }
 
-          case "$ESTADO_JOB" in
-            success | failure) ;;
-            *) echo "job $ESTADO_JOB: no se registra"; exit 0 ;;
+          # publish manda; si no corrio porque verificar se nego, es un deploy fallido; cancelado o
+          # salteado por una cancelacion, no se registra (igual que un job cancelado antes).
+          case "$PUBLISH_RESULT:$VERIFICAR_RESULT" in
+            success:*) ESTADO_JOB=success ;;
+            failure:* | *:failure) ESTADO_JOB=failure ;;
+            *) echo "publish $PUBLISH_RESULT, verificar $VERIFICAR_RESULT: no se registra"; exit 0 ;;
           esac
           [ -n "$OPS_DEPLOY_URL" ] || aviso "falta el secreto OPS_DEPLOY_URL, no se registra"
           # CR/LF finales se recortan (un pegado en la UI), igual que registrar-deploy.sh.
