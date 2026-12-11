@@ -40,11 +40,12 @@
 #   ci-persist-credentials, ci-pull-request-target, ci-inyeccion
 #                    ci.yml (corre el codigo de cualquier PR): TODO checkout lleva
 #                    `persist-credentials: false` (haya o no escritura), ningun
-#                    `pull_request_target`, y todo `${{` de ci.yml (comentarios incluidos;
-#                    GitHub los interpola) va en una clave segura (`env:`, `with:`,
-#                    `outputs:`, `if:`, `group:`, `runs-on:`); cualquier otro sitio cuenta
-#                    como un `run:` y sólo admite `github.event_name` y `github.sha` (lista
-#                    blanca, fail-closed). Unica excepcion declarada: el paso `filter` del job
+#                    `pull_request_target`, y todo `${{` de ci.yml va bajo un padre
+#                    `env:`/`with:`/`outputs:` (`with:` no vale para `script:`) o en una
+#                    clave `if:`/`group:`/`runs-on:`; adentro de un escalar (un `run: |`) o en
+#                    cualquier otro sitio cuenta como un `run:` y sólo admite
+#                    `github.event_name` y `github.sha` (lista blanca, fail-closed; recorrido
+#                    por indentacion con una pila de claves, no un parser de YAML). Unica excepcion declarada: el paso `filter` del job
 #                    `changes`. Que ningun job suba de `contents: read` ya lo
 #                    cubre `permissions`.
 #   gradle-wrapper   gradle-wrapper.properties declara `distributionSha256Sum`
@@ -105,8 +106,11 @@ NO_PERSIST = re.compile(r"^persist-credentials:\s*['\"]?false['\"]?\s*(#.*)?$", 
 CI_WORKFLOW = WORKFLOWS_DIR + "ci.yml"
 PR_TARGET = re.compile(r"(?<![\w-])pull_request_target(?![\w-])")
 OK_EXPR = re.compile(r"\$\{\{\s*github\.(?:event_name|sha)\s*\}\}")
-SAFE_OWN_KEY = re.compile(r"^(?:-\s+)?(?:if|group|runs-on)\s*:")
-SAFE_PARENT = re.compile(r"^(?:-\s+)?(?:env|with|outputs):\s*(#.*)?$")
+SAFE_OWN_KEY = re.compile(r"^(?:if|group|runs-on)$")
+SAFE_PARENT = re.compile(r"^(?:env|with|outputs)$")
+YAML_ITEM = re.compile(r"(?:-\s+)+")
+YAML_KEY = re.compile(r"^([\w.-]+):(?:\s+(.*))?$")
+YAML_COMMENT = re.compile(r"(^|\s)#.*$")
 ID_FILTER = re.compile(r"^(- )?id:\s*['\"]?filter['\"]?\s*(#.*)?$")
 
 SDK_PKG = re.compile(r"\b(ndk|cmake);[0-9]")
@@ -469,7 +473,7 @@ def step_bounds(job_lines, k):
     end = start + 1
     while end < len(job_lines):
         l = job_lines[end]
-        if indent_of(l) < s_ind or (indent_of(l) == s_ind and l.lstrip().startswith("- ")):
+        if l.strip() and (indent_of(l) < s_ind or (indent_of(l) == s_ind and l.lstrip().startswith("- "))):
             break
         end += 1
     return start, end
@@ -501,11 +505,6 @@ def check_permissions(root, files, findings):
                 if not any(NO_PERSIST.match(l) for l in step):
                     findings.append(("persist-credentials", f"{rel}: el job `{job}` tiene permisos de escritura "
                                      f"y su checkout no lleva `persist-credentials: false`"))
-
-
-def col(line):
-    """Columna de la clave: cuenta el `- ` de una entrada de lista."""
-    return len(line) - len(line.lstrip(" -"))
 
 
 def filter_step(lines):
@@ -542,17 +541,40 @@ def check_ci(root, files, findings):
             if not any(NO_PERSIST.match(l) for l in step):
                 findings.append(("ci-persist-credentials", f"{CI_WORKFLOW}: el checkout del job `{job}` no "
                                  f"lleva `persist-credentials: false`"))
-    lines, exempt = text.splitlines(), filter_step(text.splitlines())
-    for n, line in enumerate(lines):
-        rest = OK_EXPR.sub("", line)
-        if "${{" not in rest or n in exempt or SAFE_OWN_KEY.match(line.strip()):
-            continue
-        parent = next((l.strip() for l in reversed(lines[:n]) if l.strip() and not l.lstrip().startswith("#")
-                       and col(l) < col(line)), None)
-        if (parent is None and line.lstrip().startswith("#")) or (parent and SAFE_PARENT.match(parent)):
-            continue  # fuera de un run: comentario de cabecera, o env/with/outputs
+    lines = text.splitlines()
+    for n in ci_injections(lines, filter_step(lines)):
         findings.append(("ci-inyeccion", f"{CI_WORKFLOW}:{n + 1}: `${{{{` fuera de env/with/outputs/if/group: "
                          f"solo `github.event_name` y `github.sha` pueden ir dentro de un `run:`; el resto, por `env:`"))
+
+
+def ci_injections(lines, exempt):
+    """Indices de las lineas con `${{` fuera de lo permitido. Una pila de claves abiertas (columna, clave,
+    valor en su linea) dice si la linea esta dentro de un escalar: ahi todo es texto del run."""
+    stack = []
+    for n, line in enumerate(lines):
+        s = line.strip()
+        if not s:
+            continue
+        ind, comment = indent_of(line), s.startswith("#")
+        keep = [e for e in stack if e[0] < ind]
+        item = YAML_ITEM.match(s)
+        body = s[item.end():] if item else s
+        key = YAML_KEY.match(body)
+        inside = any(e[2] for e in keep)
+        if not comment:
+            stack = keep + ([(ind + (item.end() if item else 0), key.group(1),
+                              bool(YAML_COMMENT.sub("", key.group(2) or "").strip()))] if key and not inside else [])
+        if "${{" not in OK_EXPR.sub("", line) or n in exempt:
+            continue
+        if inside:
+            yield n  # adentro de un escalar: comentarios incluidos, GitHub los interpola
+        elif comment:
+            continue
+        elif key and (SAFE_OWN_KEY.match(key.group(1)) or (keep and SAFE_PARENT.match(keep[-1][1])
+                                                            and not (keep[-1][1] == "with" and key.group(1) == "script"))):
+            continue
+        else:
+            yield n
 
 
 def check_wrapper(root, files, findings):
@@ -733,6 +755,10 @@ JOB_CHANGES = (
     "      - id: filter\n        run: |\n"
     "          BASE=\"${{ github.event.pull_request.base.sha }}\"\n"
     "          HEAD=\"${{ github.event.pull_request.head.sha }}\"\n")
+
+
+def after_xcode(text):
+    return mutate(".github/workflows/ci.yml", RUN_XCODE_IOS, RUN_XCODE_IOS + text)
 
 
 CASES = [
@@ -1071,6 +1097,39 @@ CASES = [
     ("la clave run en un mapa de flujo", mutate(
         ".github/workflows/ci.yml", RUN_XCODE_IOS,
         RUN_XCODE_IOS + "      - {run: 'echo ${{ github.head_ref }}'}\n"), "ci-inyeccion"),
+    ("un heredoc con env: y la expresion debajo, dentro de un run", after_xcode(
+        "      - run: |\n          cat <<EOF\n          env:\n            X: ${{ github.head_ref }}\n          EOF\n"),
+     "ci-inyeccion"),
+    ("un heredoc con with: y la expresion debajo, dentro de un run", after_xcode(
+        "      - run: |\n          cat <<EOF\n          with:\n            X: ${{ github.head_ref }}\n          EOF\n"),
+     "ci-inyeccion"),
+    ("un heredoc con outputs: y la expresion debajo, dentro de un run", after_xcode(
+        "      - run: |\n          cat <<EOF\n          outputs:\n            X: ${{ github.head_ref }}\n"
+        "          EOF\n"), "ci-inyeccion"),
+    ("la expresion tras un `if :;` dentro de un run", after_xcode(
+        "      - run: |\n          if :; then echo \"${{ github.head_ref }}\"; fi\n"), "ci-inyeccion"),
+    ("un renglon group: dentro de un run de varias lineas", after_xcode(
+        "      - run: |\n          group: ${{ github.head_ref }}\n"), "ci-inyeccion"),
+    ("un run con la clave en la columna del hijo de un env: anterior", after_xcode(
+        "      - name: x\n        env:\n          A: 1\n      -   run: echo ${{ github.head_ref }}\n"),
+     "ci-inyeccion"),
+    ("un run con la clave mas a la derecha que un env: anterior", after_xcode(
+        "      - name: x\n        env:\n          A: 1\n      -         run: echo ${{ github.head_ref }}\n"),
+     "ci-inyeccion"),
+    ("script: de un with: en una linea", after_xcode(
+        "      - uses: ./local-action\n        with:\n          script: echo ${{ github.head_ref }}\n"),
+     "ci-inyeccion"),
+    ("name: no es una clave segura", after_xcode(
+        "      - name: ${{ github.head_ref }}\n        run: echo hola\n"), "ci-inyeccion"),
+    ("un run con el valor en la linea siguiente", after_xcode(
+        "      - run:\n          echo ${{ github.head_ref }}\n"), "ci-inyeccion"),
+    ("un run con un mapa como valor, no un escalar", after_xcode(
+        "      - run:\n          X: ${{ github.head_ref }}\n"), "ci-inyeccion"),
+    ("una clave que solo empieza como env:", after_xcode(
+        "      - environment:\n          X: ${{ github.head_ref }}\n"), "ci-inyeccion"),
+    ("un segundo paso con inyeccion en el job changes, junto al filter", mutate(
+        ".github/workflows/ci.yml", "jobs:\n",
+        "jobs:\n" + JOB_CHANGES + "      - run: echo ${{ github.head_ref }}\n"), "ci-inyeccion"),
     ("uses por tag en una composite action local", add(
         ".github/actions/setup/action.yml",
         "runs:\n  using: composite\n  steps:\n    - uses: actions/setup-java@v5\n"), "actions"),
@@ -1097,6 +1156,9 @@ GREEN_CASES = [
         "        with:\n          x: ${{ needs.changes.outputs.code }}\n")),
     ("el paso filter del job changes es la excepcion declarada", mutate(
         ".github/workflows/ci.yml", "jobs:\n", "jobs:\n" + JOB_CHANGES)),
+    ("el paso filter tolera una linea en blanco dentro de su run", mutate(
+        ".github/workflows/ci.yml", "jobs:\n",
+        "jobs:\n" + JOB_CHANGES.replace("          HEAD", "\n          HEAD"))),
     ("googletest unico por URL de tarball con version", mutate(
         "audio/src/main/cpp/thirdparty/googletest.cmake",
         f"    GIT_REPOSITORY https://github.com/google/googletest.git\n    {GT_TAG_LINE}\n",

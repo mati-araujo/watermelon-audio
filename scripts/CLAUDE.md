@@ -32,9 +32,11 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - El paso `celdas` se prueba corriendo SU `run:` (extraído del YAML) en repos git descartables:
   `python3 scripts/test-gate-final.py`, y `python3 scripts/mutate-gate-final.py` muta el propio `ci.yml`.
 - `check-dep-pins.py` vigila `ci.yml`: todo checkout con `persist-credentials: false`, ningún `pull_request_target`,
-  y todo `${{` en una clave segura (`env:`, `with:`, `outputs:`, `if:`, `group:`, `runs-on:`); en cualquier otro sitio, comentarios
-  incluidos, cuenta como `run:` y sólo admite `github.event_name` y `github.sha` (lista blanca, fail-closed; GitHub interpola
-  hasta los comentarios del `run:`).
+  y todo `${{` en una clave segura (`env:`, `with:`, `outputs:` como padre; `if:`, `group:`, `runs-on:` como clave propia; `with:`
+  no vale para `script:`). Recorre el archivo con una pila de claves abiertas: lo que cae dentro de un escalar con valor (`run: |`,
+  texto, continuaciones), comentarios incluidos, es texto del `run:` y sólo admite `github.event_name` y `github.sha`; un comentario
+  fuera de todo escalar no se interpola. Lo que no clasifica como clave es rojo (fail-closed). Es un recorrido por indentación, no un
+  parser de YAML: no entiende anclas ni mapas de flujo (esos van a rojo).
 
 ## Timeouts de pasos
 
