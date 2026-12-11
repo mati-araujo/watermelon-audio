@@ -2015,7 +2015,8 @@ class RepoRel(Repo):
         self.poner_ref("refs/remotes/origin/atestacion/" + s, rev)
 
     def aparte(self, base, cambios, mensaje="aparte"):
-        """Un commit sobre `base` con `cambios` {ruta: texto | None (borrar)}; vuelve a `base` suelto."""
+        """Un commit sobre `base` con `cambios` {ruta: texto | None (borrar)}; vuelve al HEAD de antes."""
+        origen = self.sha()
         self.suelto(base)
         for ruta, texto in cambios.items():
             if texto is None:
@@ -2024,7 +2025,7 @@ class RepoRel(Repo):
                 self.escribir(ruta, texto)
         self.commit(mensaje)
         nuevo = self.sha()
-        self.suelto(base)
+        self.suelto(origen)
         return nuevo
 
     def doc_texto(self, doc=None):

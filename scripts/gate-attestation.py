@@ -152,7 +152,9 @@ def verificar_codigo(top, entradas, rutas):
         leer_verificado(top, entradas, ruta)
 
 
-def _verificar_este(top, entradas):
+def _verificar_este(top, entradas, ajeno_ok=False):
+    if ajeno_ok and os.path.commonpath([os.path.realpath(top), ESTE_REAL]) != os.path.realpath(top):
+        return  # `probada` corre el script de OTRO checkout (el de master); el digest lo calcula ese código, no el del árbol
     if ESTE_REAL != os.path.realpath(os.path.join(top, ESTE)):
         raise ErrorInterno("este script no es %s del repo: el digest lo calcularía código que no es el digerido" % ESTE)
     verificar_codigo(top, entradas, (ESTE,))
@@ -284,11 +286,11 @@ def pins_distintos(celda, observadas, pins):
 # Contexto: todo lo que un subcomando necesita del repo, calculado una vez.
 # ---------------------------------------------------------------------------
 class Contexto:
-    def __init__(self):
+    def __init__(self, ajeno_ok=False):
         self.top = toplevel()
         os.chdir(self.top)
         self.entradas = indice(self.top)
-        _verificar_este(self.top, self.entradas)
+        _verificar_este(self.top, self.entradas, ajeno_ok)
         self.filtro, self.motivo_filtro = cargar_modulo(self.top, self.entradas, FILTRO, "affected_gates")
         self.digests = calcular_digests(self.entradas, self.filtro)
         self._pins = None
@@ -451,7 +453,7 @@ def _detalle_atestada(celda, e):
 
 def cmd_estado(a):
     ctx = Contexto()
-    doc, _ = leer_doc(ctx.archivo(a.archivo))
+    doc, motivo_doc = leer_doc(ctx.archivo(a.archivo))
     afectadas, release, nota = ctx.afectadas(a.base)
     sucio = arbol_sucio(ctx.top)
     if sucio:
@@ -459,6 +461,19 @@ def cmd_estado(a):
     if nota:
         _aviso("aviso: %s: toda celda cuenta como afectada" % nota)
     lineas = []
+    if release:
+        # D77: en un release, los mismos veredictos que el corte y el publish, por la misma función.
+        fuente = ("el archivo", doc, "ok", None) if doc is not None else (
+            "el archivo", None, "ausente" if motivo_doc.startswith("no existe") else "ilegible", motivo_doc)
+        res = probada_para_release(ctx.digests, ctx.pins, [fuente], None)
+        for c in CELDAS:
+            if c in LINUX:
+                lineas.append("%s: no-se-sabe: %s" % (c, res[c]["motivo"]))
+            elif res[c]["ok"]:
+                lineas.append("%s: atestada: %s" % (c, _detalle_atestada(c, doc["celdas"][c])))
+            else:
+                lineas.append("%s: falta: %s" % (c, res[c]["motivo"]))
+        return "".join(_una_linea(l) + "\n" for l in lineas), 0
     for c in CELDAS:
         if c not in afectadas:
             lineas.append("%s: no-afectada: el filtro no la afecta" % c)
@@ -466,14 +481,10 @@ def cmd_estado(a):
             lineas.append("%s: corrida: no se sabe (la corre el CI)" % c)
         else:
             motivo = motivo_no_vigente(c, doc, ctx.digests[c], ctx.pins)
-            if motivo is None and release and c == MACOS and not (doc["celdas"][c].get("sf3")):
-                motivo = "release: la entrada se corrió sin el .sf3, lo que depende de él no se probó"
-            if motivo is None and release and c == MACOS and doc["celdas"][c].get("salteados_por_recurso"):
-                motivo = "release: la entrada salteó %s tests por recurso ausente" % doc["celdas"][c]["salteados_por_recurso"]
             if motivo is None:
                 lineas.append("%s: atestada: %s" % (c, _detalle_atestada(c, doc["celdas"][c])))
             else:
-                estado = "falta" if (c == "build" or release) else "pendiente"
+                estado = "falta" if c == "build" else "pendiente"
                 lineas.append("%s: %s: %s" % (c, estado, motivo))
     return "".join(_una_linea(l) + "\n" for l in lineas), 0
 
@@ -759,6 +770,380 @@ def cmd_sf3(a):
 
 
 # ---------------------------------------------------------------------------
+# «Probada para un release» (REQ-074 S4, AC-074.10 y .11; D77, D79): UNA función, que usan el corte, el publish,
+# `gate-final` y `--estado`. Pura: no lee git ni red; sus fuentes de atestación le llegan ya leídas.
+# ---------------------------------------------------------------------------
+LINUX = ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan")
+NEUTRAS = ("success", "cancelled", "skipped")
+FUENTE_ARBOL = "el árbol de S"
+FUENTE_MASTER = "origin/master"
+REF_MASTER = "refs/remotes/origin/master"
+TOPE_DOC = 1024 * 1024
+RX_CONCLUSION = re.compile(r"[a-z_]{1,40}")
+RX_SHA_MIN = re.compile(r"[0-9a-f]{40}")
+RX_TAG = re.compile(r"v[0-9][0-9A-Za-z.+-]{0,60}")
+
+
+def _concl(valor):
+    """La conclusión de un job como texto seguro: lo que no es un identificador de GitHub es «desconocida»."""
+    return valor if isinstance(valor, str) and RX_CONCLUSION.fullmatch(valor) else "desconocida"
+
+
+def _sf3_valido(sf3):
+    return (isinstance(sf3, dict) and set(sf3) == {"sha256", "origen"} and sf3["origen"] in ORIGENES_SF3
+            and isinstance(sf3["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", sf3["sha256"]) is not None)
+
+
+def _resultado(ok, motivo, fuente, *clase):
+    return {"ok": ok, "motivo": motivo, "fuente": fuente, "clase": tuple(clase)}
+
+
+def _celda_linux(celda, jobs):
+    if jobs is None:
+        return _resultado(False, "no se sabe acá: lo dice el run del CI", None, "no-se-sabe")
+    if celda not in jobs:
+        return _resultado(False, "el job no figura en el run del CI", None, "relanzar")
+    c = jobs[celda]
+    if c == "success":
+        return _resultado(True, "el job terminó en success en el run del CI", "run del CI", "ok")
+    if c is None:
+        return _resultado(False, "el job no terminó en el run del CI", None, "relanzar")
+    return _resultado(False, "el job terminó en %s y no en success" % _concl(c), None, "relanzar")
+
+
+def _bloqueo_local(celda, jobs):
+    """El motivo si el job de una celda local en el run la bloquea; None si no suma ni resta."""
+    if not jobs or celda not in jobs:
+        return None
+    c = jobs[celda]
+    if c is None or (isinstance(c, str) and c in NEUTRAS):
+        return None
+    return "el job terminó en %s en el run del CI: bloquea aunque esté atestada" % _concl(c)
+
+
+def _motivo_para_release(celda, doc, digest, pins):
+    """None si la entrada de `celda` en `doc` la prueba para un release; si no, el motivo."""
+    m = motivo_no_vigente(celda, doc, digest, pins)
+    if m is None and celda == MACOS and not _sf3_valido(doc["celdas"][celda].get("sf3")):
+        return "para un release: la entrada se corrió sin el .sf3 (o su sf3 está mal formado): lo que depende de él no se probó"
+    return m
+
+
+def probada_para_release(digests, pins, fuentes, jobs):
+    """{celda: {ok, motivo, fuente, clase}} de las ocho celdas.
+
+    digests: {celda local: digest} del árbol de S. fuentes: iterable perezoso de (nombre, doc, estado, motivo), en orden;
+    estado es ok | ausente | invalida | ilegible, y sólo se consume lo que haga falta. jobs: {celda: conclusión}
+    del run de S, o None si no hay run (uso local). Celda por celda vale la primera fuente que la pruebe."""
+    razones = {c: [] for c in CELDAS_LOCALES}
+    pruebas = {}
+    pendientes = list(CELDAS_LOCALES)
+    it = iter(fuentes)
+    while pendientes:
+        f = next(it, None)
+        if f is None:
+            break
+        nombre, doc, estado, motivo = f
+        for c in list(pendientes):
+            if estado != "ok":
+                razones[c].append((nombre, estado, motivo))
+                continue
+            m = _motivo_para_release(c, doc, digests[c], pins)
+            if m is None:
+                pruebas[c] = (nombre, doc["celdas"][c])
+                pendientes.remove(c)
+            else:
+                razones[c].append((nombre, "vigente", m))
+    res = {}
+    for c in CELDAS:
+        if c in LINUX:
+            res[c] = _celda_linux(c, jobs)
+            continue
+        bloqueo = _bloqueo_local(c, jobs)
+        if c in pruebas:
+            nombre, e = pruebas[c]
+            motivo = "atestada (digest %s) en %s" % (digests[c][:12], nombre)
+            n = e.get("salteados_por_recurso")
+            if c == MACOS and isinstance(n, int) and not isinstance(n, bool) and n > 0:
+                motivo += "; %d tests salteados por recurso ausente: no bloquean" % n
+            res[c] = _resultado(False, bloqueo, None, "relanzar") if bloqueo else _resultado(True, motivo, nombre, "ok")
+            continue
+        partes, clase = [], ["atestar"]
+        for nombre, estado, m in razones[c]:
+            if estado == "ilegible":
+                clase = ["ilegible"]
+                partes.append("%s: no se puede leer (%s)" % (nombre, m))
+            else:
+                partes.append("%s: %s" % (nombre, m or "no existe"))
+        motivo = "; ".join(partes) or "sin fuente de atestación"
+        if bloqueo:
+            motivo, clase = bloqueo + "; " + motivo, ["relanzar"] + clase
+        res[c] = _resultado(False, motivo, None, *clase)
+    return res
+
+
+# --- las fuentes de atestación de un commit S, leídas de refs ya bajadas -----------------------------------------
+
+def _commit_de_ref(top, ref):
+    """El sha del commit al que apunta la ref completa, o None si no existe."""
+    out = _texto(_git(top, "rev-parse", "--verify", "--quiet", ref + "^{commit}", ok=(0, 1))).strip()
+    return out or None
+
+
+def _es_ancestro(top, a, b):
+    try:
+        p = subprocess.run(["git", "merge-base", "--is-ancestor", a, b], cwd=top, capture_output=True)
+    except OSError as e:
+        raise ErrorInterno("no se pudo ejecutar git: %s" % e)
+    if p.returncode not in (0, 1):
+        raise ErrorInterno("`git merge-base --is-ancestor` salió con %d: %s" % (
+            p.returncode, p.stderr.decode("utf-8", "replace").strip()))
+    return p.returncode == 0
+
+
+def _atestacion_en(top, commit):
+    """(doc, estado, motivo) de la atestación tal como está en `commit` (sólo plumbing: nada se ejecuta)."""
+    try:
+        ent = _texto(_git(top, "ls-tree", "-z", commit, "--", ATESTACION)).rstrip("\0")
+        if not ent:
+            return None, "ausente", "no tiene %s" % ATESTACION
+        meta, _, _ruta = ent.partition("\t")
+        modo, tipo, blob = meta.split()
+        if modo != "100644" or tipo != "blob":
+            return None, "invalida", "%s no es un archivo regular (modo %s)" % (ATESTACION, _concl(modo))
+        datos = _git(top, "cat-file", "blob", blob)
+    except (ErrorInterno, ValueError) as e:
+        return None, "ilegible", _una_linea(e)[:160]
+    if len(datos) > TOPE_DOC:
+        return None, "ilegible", "%s pesa más de %d bytes" % (ATESTACION, TOPE_DOC)
+    try:
+        return json.loads(_texto(datos)), "ok", None
+    except (ValueError, RecursionError) as e:
+        return None, "ilegible", "JSON roto: %s" % str(e).splitlines()[0][:100]
+
+
+def _rama_de_atestacion(top, s, info):
+    """La atestación de `origin/atestacion/<S>` si su punta desciende de S y difiere de S sólo en la atestación."""
+    ref = "refs/remotes/origin/atestacion/" + s
+    nombre = "atestacion/" + s[:12]
+    try:
+        tip = _commit_de_ref(top, ref)
+        if tip is None:
+            info["rama"] = "ausente"
+            return (nombre, None, "ausente", "no existe la rama atestacion/%s" % s)
+        if tip == s or not _es_ancestro(top, s, tip):
+            info["rama"] = "invalida"
+            return (nombre, None, "invalida", "la punta de la rama no desciende de S")
+        crudo = _texto(_git(top, "diff-tree", "-r", "--no-renames", "--raw", "-z", "--no-abbrev", s, tip))
+    except ErrorInterno as e:
+        info["rama"] = "ilegible"
+        return (nombre, None, "ilegible", _una_linea(e)[:160])
+    campos = crudo.split("\0")
+    cambios = [(campos[i], campos[i + 1]) for i in range(0, len(campos) - 1, 2)]
+    if len(cambios) != 1 or cambios[0][1] != ATESTACION:
+        info["rama"] = "invalida"
+        return (nombre, None, "invalida", "la rama no toca exactamente %s (cambios: %d)" % (ATESTACION, len(cambios)))
+    meta = cambios[0][0].split()
+    if len(meta) != 5 or meta[1] != "100644" or meta[4] not in ("A", "M"):
+        info["rama"] = "invalida"
+        return (nombre, None, "invalida", "la atestación de la rama no es un archivo regular (modo %s)" % _concl(
+            meta[1] if len(meta) > 1 else ""))
+    doc, estado, motivo = _atestacion_en(top, tip)
+    info["rama"] = "valida" if estado == "ok" else estado
+    return (nombre, doc, estado, motivo)
+
+
+def fuentes_de(top, s, info):
+    """El árbol de S, la punta de origin/master y la rama atestacion/<S>, en ese orden y sin leer lo que no hace falta."""
+    doc, estado, motivo = _atestacion_en(top, s)
+    yield (FUENTE_ARBOL, doc, estado, motivo)
+    try:
+        tip = _commit_de_ref(top, REF_MASTER)
+        motivo = "falta %s" % REF_MASTER
+    except ErrorInterno as e:
+        tip, motivo = None, _una_linea(e)[:160]
+    if tip is None:
+        yield (FUENTE_MASTER, None, "ilegible", motivo)
+    else:
+        doc, estado, motivo = _atestacion_en(top, tip)
+        yield (FUENTE_MASTER, doc, estado, motivo)
+    yield _rama_de_atestacion(top, s, info)
+
+
+# --- la salida de `probada`: TSV para quien la consume, mensaje para quien la lee --------------------------------
+
+def _seguro(valor, largo=220):
+    """Texto ajeno apto para un log y para el resumen de Actions: lista blanca, sin nada activo."""
+    s = "".join(c if (c.isalnum() or c in " -_./,+=:()") else "?" for c in str(valor))
+    s = " ".join(s.split())
+    return s if len(s) <= largo else s[:largo - 3] + "..."
+
+
+def tsv_probada(res):
+    return "".join("%s\t%s\t%s\t%s\t%s\n" % (
+        c, "ok" if res[c]["ok"] else "no", "+".join(res[c]["clase"]), _seguro(res[c]["fuente"] or "-", 60),
+        _seguro(res[c]["motivo"])) for c in CELDAS)
+
+
+def _comandos_atestar(s, tag, rama):
+    s12 = s[:12]
+    cmds = []
+    if rama in ("invalida", "ilegible"):
+        cmds.append("git push origin --delete atestacion/%s" % s)
+    cmds += ["git fetch origin",
+             'git worktree add --detach "../atestacion-%s" %s' % (s12, "origin/atestacion/" + s if rama == "valida" else s),
+             'cd "../atestacion-%s"' % s12,
+             'cp "$(git rev-parse --git-common-dir)/../local.properties" .',
+             "WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend",
+             "git add .github/local-gate.json",
+             'git commit -m "ci: atestacion de %s"' % s12,
+             "git push origin HEAD:refs/heads/atestacion/%s" % s]
+    cmds.append("gh workflow run publish.yml --ref %s" % tag if tag else "gh workflow run release-please.yml")
+    return cmds
+
+
+def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None):
+    """Las líneas de la negativa: cada celda con su motivo y los comandos exactos para salir."""
+    mal = [c for c in CELDAS if not res[c]["ok"]]
+    clases = {k for c in mal for k in res[c]["clase"]}
+    out = ["NO probada para un release: %s (%d de 8 celdas sin probar)" % (s[:12], len(mal))]
+    if "entorno" in clases or "sin-salida" in clases:
+        out.append("  todas las celdas: %s" % _seguro(res[mal[0]]["motivo"]))
+    else:
+        out += ["  - %s: %s" % (c, _seguro(res[c]["motivo"])) for c in mal]
+    if "sin-salida" in clases:
+        out += ["", "Este commit no tiene el gate por celda: no tiene salida. Hay que cortar otra versión."]
+        return out
+    if "entorno" in clases:
+        out += ["", "Corregí lo anterior y volvé a correr la comprobación."]
+        return out
+    if "atestar" in clases or rama == "ilegible":
+        celdas = [c for c in mal if "atestar" in res[c]["clase"]]
+        out += ["", "Para atestar %s sobre %s (worktree suelto fuera del repo; gate.sh necesita local.properties,"
+                    " que un worktree nuevo no trae):" % (", ".join(celdas) or "las celdas", s)]
+        out += ["    " + k for k in _comandos_atestar(s, tag, rama)]
+    rerun = [c for c in mal if "relanzar" in res[c]["clase"]]
+    if rerun:
+        if run_id is None:
+            out += ["", "No hay run de ci.yml para %s en master: sin él Linux no se puede probar; esperá a que corra." % s[:12]]
+        else:
+            out += ["", "Para volver a correr %s en el run %d:" % (", ".join(rerun), run_id)]
+            fallidos = [c for c in rerun if (jobs or {}).get(c) not in (None, "skipped")]
+            if fallidos:
+                out.append("    gh run rerun %d --failed" % run_id)
+            if len(fallidos) < len(rerun):
+                out.append("    gh run rerun %d    # los que quedaron skipped o ausentes sólo se corren sin --failed" % run_id)
+            out.append("    # y después volvé a disparar el workflow")
+    if "ilegible" in clases:
+        out += ["", "Lo que no se puede leer no cuenta como probado: arreglá la lectura (en un clon shallow,"
+                    " `git fetch --unshallow origin`) y volvé a disparar."]
+    return out
+
+
+def resumen_markdown(res, lineas_extra, s, titulo="Probada para un release"):
+    out = ["### %s: %s" % (titulo, s[:12]), "", "| celda | estado | fuente | motivo |", "|---|---|---|---|"]
+    for c in CELDAS:
+        r = res[c]
+        out.append("| %s | %s | %s | %s |" % (c, "ok" if r["ok"] else "NO", _seguro(r["fuente"] or "-", 60), _seguro(r["motivo"])))
+    if lineas_extra:
+        out += ["", "```"] + lineas_extra + ["```"]
+    return "\n".join(out) + "\n"
+
+
+def _agregar(ruta, texto):
+    try:
+        with open(ruta, "a", encoding="utf-8", errors="replace") as f:
+            f.write(texto)
+    except OSError as e:
+        raise ErrorInterno("no se pudo escribir el resumen %s: %s" % (ruta, e.strerror or e))
+
+
+def _informar(res, s, a, run_id, jobs, rama):
+    todas = all(r["ok"] for r in res.values())
+    lineas = [] if todas else mensaje_negativa(res, s, getattr(a, "tag", None), run_id, jobs, rama)
+    for l in lineas:
+        print(l, file=sys.stderr)
+    if getattr(a, "resumen", None):
+        _agregar(a.resumen, resumen_markdown(res, lineas, s))
+    return tsv_probada(res), 0 if todas else 1
+
+
+def _negar_todo(motivo, s, clase, a):
+    res = {c: _resultado(False, motivo, None, clase) for c in CELDAS}
+    return _informar(res, s, a, None, None, None)
+
+
+def _leer_jobs(ruta, s):
+    """({celda: conclusión}, run_id) del archivo de `jobs-del-run`; falla si no es del mismo S."""
+    try:
+        with open(ruta, "rb") as f:
+            crudo = f.read(TOPE_DOC + 1)
+    except OSError as e:
+        raise EntradaInvalida("no se pudo leer el archivo de jobs: %s" % (e.strerror or e))
+    if len(crudo) > TOPE_DOC:
+        raise EntradaInvalida("el archivo de jobs pesa demasiado")
+    try:
+        doc = json.loads(crudo.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        raise EntradaInvalida("el archivo de jobs no es JSON")
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    if not isinstance(jobs, dict) or not all(k in CELDAS and (v is None or isinstance(v, str)) for k, v in jobs.items()):
+        raise EntradaInvalida("el archivo de jobs no trae {jobs: {celda: conclusión}}")
+    if s is not None and doc.get("sha") != s:
+        raise EntradaInvalida("el archivo de jobs no es del sha %s (dice %s): los jobs de otro commit no prueban S" % (
+            s[:12], _seguro(doc.get("sha"), 12)))
+    run_id = doc.get("run_id")
+    return jobs, run_id if isinstance(run_id, int) and not isinstance(run_id, bool) else None
+
+
+def cmd_probada(a):
+    s = a.sha
+    if not RX_SHA_MIN.fullmatch(s):
+        return _negar_todo("el sha pedido no son 40 hexadecimales en minúscula", "0" * 40, "entorno", a)
+    if a.tag is not None and not RX_TAG.fullmatch(a.tag):
+        raise EntradaInvalida("--tag no es un nombre de tag v<versión>")
+    try:
+        top = toplevel()
+        if _texto(_git(top, "rev-parse", "--is-shallow-repository")).strip() != "false":
+            return _negar_todo("el clon es shallow: no se puede leer la historia para juzgar la descendencia de la rama", s, "entorno", a)
+        head = _texto(_git(top, "rev-parse", "--verify", "HEAD")).strip()
+        if head != s:
+            return _negar_todo("HEAD (%s) no es S (%s): la comprobación corre con el checkout de S" % (head[:12], s[:12]), s, "entorno", a)
+        if subprocess.run(["git", "diff-index", "--cached", "--quiet", "HEAD", "--"], cwd=top).returncode != 0:
+            return _negar_todo("el índice difiere de HEAD: el digest sale del índice", s, "entorno", a)
+        tip = _commit_de_ref(top, REF_MASTER)
+        if tip is None:
+            return _negar_todo("no se puede leer %s: falta la ref (¿git fetch origin?)" % REF_MASTER, s, "entorno", a)
+        if not _es_ancestro(top, s, tip):
+            return _negar_todo("S no es ancestro de origin/master: el commit no llegó a master", s, "entorno", a)
+        try:
+            jobs, run_id = _leer_jobs(a.jobs, s)
+        except EntradaInvalida as e:
+            return _negar_todo(str(e), s, "entorno", a)
+        ctx = Contexto(ajeno_ok=True)
+        if ESTE not in {r for _m, _b, r in ctx.entradas} or ctx.filtro is None:
+            return _negar_todo("el árbol de S no trae el filtro ni el script del gate por celda (%s): es un commit anterior" % (
+                ctx.motivo_filtro or ESTE), s, "sin-salida", a)
+        info = {}
+        res = probada_para_release(ctx.digests, ctx.pins, fuentes_de(top, s, info), jobs)
+    except ErrorInterno as e:
+        return _negar_todo("no se puede leer el árbol de S: %s" % _una_linea(e)[:160], s, "entorno", a)
+    return _informar(res, s, a, run_id, jobs, info.get("rama"))
+
+
+def cmd_probada_pr(a):
+    """El modo del PR de release (`gate-final`): una sola fuente, el árbol del checkout; los jobs, de `needs`."""
+    ctx = Contexto()
+    s = _texto(_git(ctx.top, "rev-parse", "--verify", "HEAD")).strip()
+    jobs, _ = _leer_jobs(a.jobs, None)
+    doc, estado, motivo = _atestacion_en(ctx.top, "HEAD")
+    res = probada_para_release(ctx.digests, ctx.pins, [(FUENTE_ARBOL, doc, estado, motivo)], jobs)
+    if a.resumen:
+        _agregar(a.resumen, resumen_markdown(res, [], s, "Probada para un release (PR)"))
+    return tsv_probada(res), 0 if all(r["ok"] for r in res.values()) else 1
+
+
+# ---------------------------------------------------------------------------
 # CLI.
 # ---------------------------------------------------------------------------
 def _parser():
@@ -795,6 +1180,17 @@ def _parser():
     s = nuevo("estado", "una línea `celda: estado: motivo` por cada una de las 8 celdas")
     s.add_argument("--base", required=True, help="ref base del filtro (modo árbol)")
     s.add_argument("--archivo", help="la atestación a leer (default: .github/local-gate.json del repo)")
+    s = nuevo("probada", "¿está S probado para un release? Corre en un checkout de S (el script puede ser de otro "
+                         "checkout, con `python3 -I`): stdout una fila TSV `celda<TAB>ok|no<TAB>clase<TAB>fuente<TAB>motivo` "
+                         "por celda, stderr la negativa con los comandos de salida; rc 0 sólo si las ocho están probadas")
+    s.add_argument("--sha", required=True, help="el commit S (40 hexadecimales en minúscula); HEAD tiene que ser S")
+    s.add_argument("--jobs", required=True, metavar="ARCHIVO", help="el JSON que deja `jobs-del-run` para S")
+    s.add_argument("--resumen", metavar="ARCHIVO", help="agrega el veredicto en markdown (GITHUB_STEP_SUMMARY)")
+    s.add_argument("--tag", help="el tag a publicar: la salida de la negativa vuelve a disparar `publish` sobre él")
+    s = nuevo("probada-pr", "lo mismo para el PR de release (`gate-final`): una sola fuente, el árbol del checkout; "
+                            "los jobs salen del `needs` del PR")
+    s.add_argument("--jobs", required=True, metavar="ARCHIVO", help="JSON {jobs: {celda: resultado}}")
+    s.add_argument("--resumen", metavar="ARCHIVO")
     nuevo("resolver", "en pleno merge, emite la atestación que prueba el árbol resultante (stdout) y qué "
                       "conservó y descartó (stderr)")
     s = nuevo("salteados", "desde un LastTest.log de ctest, JSON con tests, salteados_por_recurso y salteados_otros")
@@ -806,7 +1202,7 @@ def _parser():
 
 
 COMANDOS = {"digest": cmd_digest, "verificar": cmd_verificar, "plan": cmd_plan, "registrar": cmd_registrar,
-            "estado": cmd_estado, "resolver": cmd_resolver, "salteados": cmd_salteados, "sf3": cmd_sf3}
+            "estado": cmd_estado, "probada": cmd_probada, "probada-pr": cmd_probada_pr, "resolver": cmd_resolver, "salteados": cmd_salteados, "sf3": cmd_sf3}
 
 
 def _a_stderr(texto):
