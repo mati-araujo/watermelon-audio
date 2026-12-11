@@ -80,9 +80,12 @@ subirla. La versión es la de `gradle.properties`, y NoisyPad tiene que pedir ex
 # 4. Disparar `Release Please` OTRA VEZ: verifica que el merge commit está probado para un
 #    release (ocho celdas), crea el release y el tag vX.Y.Z. Es fácil olvidarlo; es idempotente.
 
-# 5. El push del tag dispara `Publish` (también se puede disparar a mano sobre el tag). Verifica
-#    lo mismo antes de publicar y no tiene vía de escape. Si se niega, la negativa trae los comandos
-#    (rama `atestacion/<sha>` para una celda local, relanzar el job para Linux).
+# 5. Disparar `Publish` a mano sobre el tag (`gh workflow run publish.yml --ref vX.Y.Z`, o desde la
+#    UI): el tag lo crea release-please con el GITHUB_TOKEN y GitHub no encadena workflows, así que
+#    el push del tag no lo dispara (el trigger `push: tags` sólo cubre un tag empujado por una
+#    persona). Verifica lo mismo antes de publicar y no tiene vía de escape. Si se niega, la negativa
+#    trae los comandos (rama `atestacion/<sha>` para una celda local; relanzar el job fallido de Linux,
+#    o un commit nuevo si el CI no corrió esa celda).
 
 # 6. Subir la versión en NoisyPad
 #    En cada build.gradle.kts: "com.watermellonstudios:audio:<versión>" (coordenada KMP)

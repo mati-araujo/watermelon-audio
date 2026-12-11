@@ -29,7 +29,7 @@ sequenceDiagram
   M->>RP: segundo disparo
   RP->>RP: verificar: ¿S está probado para un release?
   RP->>GH: cortar: tag vX.Y.Z sobre S
-  GH->>P: push del tag
+  M->>P: dispara Publish a mano sobre el tag
   P->>P: verificar: lo mismo, sobre el tag
   P->>R: 4 publicaciones
   M->>R: verifica los 4 artefactos (ver abajo)
@@ -73,8 +73,10 @@ Si corriera en cada push, cualquier merge abriría un PR de release y arrastrar�
    > merge del PR de release, así que `gradle.properties` dice la versión nueva y **no existe el tag**.
    > Es idempotente: sobre un PR ya mergeado sólo crea el release y el tag.
 
-6. **Publicar.** El push del tag `v*` dispara `Publish`; también se puede disparar a mano sobre el tag.
-   El job `verificar` (sólo lectura) se niega si el ref no es un tag, espera los jobs del CI de ese commit y
+6. **Publicar.** `Publish` **se dispara a mano sobre el tag** (`gh workflow run publish.yml --ref vX.Y.Z`, o
+   desde la UI de Actions): el tag lo crea release-please con el `GITHUB_TOKEN` y GitHub no encadena
+   workflows, así que ese push no dispara nada. El trigger `push: tags` sólo cubre un tag empujado por una
+   persona. El job `verificar` (sólo lectura) se niega si el ref no es un tag, espera los jobs del CI de ese commit y
    corre `probada` y `tag-apunta`. `publish` depende de él y hace checkout del sha verificado. El job
    `registrar` anota el deploy en ops con la misma semántica de siempre, también si `verificar` falla.
    No hay input para saltear la espera: un rescate también pasa por `verificar`.
@@ -113,9 +115,15 @@ Después se vuelve a disparar (`gh workflow run release-please.yml`, o `gh workf
 <tag>`). La rama tiene que descender de S y diferir de él **sólo** en `.github/local-gate.json`; si no, es
 inválida y la negativa da el comando para borrarla (`git push origin --delete atestacion/<S>`).
 
-Para una celda de Linux la salida es relanzar el job en el run de S: `gh run rerun <run> --failed` (los
-que quedaron `skipped` o ausentes sólo corren sin el filtro: `gh run rerun <run>`); después, volver a
-disparar. Si la espera vence (techo de 45 min, `WAIT_CEILING_SECONDS`), se cancela o relanza el job colgado.
+Si el `.github/local-gate.json` del árbol de S no se puede leer (marcas de conflicto, JSON roto), S no
+cambia: los comandos de la negativa lo sacan primero en un commit propio (`git rm` + commit `ci:`) para que
+`gate.sh` escriba uno nuevo, y la rama sigue difiriendo de S sólo en ese archivo. Si la ilegible es la de
+`origin/master`, se arregla ahí; si es la de la rama `atestacion/<S>`, se borra y se rehace.
+
+Para una celda de Linux que falló o se canceló la salida es relanzar el job en el run de S:
+`gh run rerun <run> --failed`; después, volver a disparar. Una celda `skipped` o ausente no la corrió el CI
+de ese commit, y relanzar el run no la hace correr (el skip viene del filtro `changes`): la salida es un
+commit nuevo, otra versión. Si la espera vence (techo de 45 min, `WAIT_CEILING_SECONDS`), se cancela o relanza el job colgado.
 
 Un commit sin el gate por celda (anterior a REQ-074) no tiene salida: hay que cortar otra versión.
 
