@@ -244,7 +244,7 @@ jobs:
   # --self-test ANTES: un parser roto deja el lint verde para siempre. scripts/CLAUDE.md, «El CI en sombra».
   lints:
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # peor medido: PENDIENTE min
+    timeout-minutes: 25  # peor medido: 4.2 min (contenedor ubuntu:24.04, --cpus 4, 2026-12-10; sin check-no-ui-in-library.sh ni la instalación de JDK, SDK, NDK y Gradle, que no se midieron)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1274,7 +1274,7 @@ jobs:
   # dice cuántos objetos compiló y cuántos exports tiene la DLL, para comparar a mano con la Mac.
   windows-cross:
     runs-on: ubuntu-latest
-    timeout-minutes: 45  # peor medido: PENDIENTE min
+    timeout-minutes: 30  # peor medido: 5.2 min el gate adentro (arm64, --cpus 4, 2026-12-10); la imagen y el runner no se midieron
     needs: changes
     if: needs.changes.outputs.code == 'true'
     steps:
@@ -1341,7 +1341,7 @@ jobs:
   # Un job nuevo va en `needs` (test-gate-final.py lo exige) y en la tabla de scripts/gate-final.py.
   gate-final:
     runs-on: ubuntu-latest
-    timeout-minutes: 10  # peor medido: PENDIENTE min
+    timeout-minutes: 10  # peor medido: sin medir en el runner (un paso de python3 sobre un JSON)
     needs: [changes, lints, cpp-tests, cpp-tests-asan, cpp-tests-tsan, build, windows-cross, cpp-tests-macos, ios]
     if: ${{ always() }}
     steps:
