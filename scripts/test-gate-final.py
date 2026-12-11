@@ -1309,6 +1309,7 @@ class TestCiGuarda(unittest.TestCase):
         rc, out, res, log = self.correr(b, h, extra_env={"PATH": falso + os.pathsep + os.environ["PATH"]})
         self.assertEqual(rc, 0, log)
         self.todas_true(self.verificar_diez(out), "guarda")
+        self.assertIn("temporal", res)
 
     def test_no_deja_temporales_AC_074_1(self):
         b = self.base()
@@ -1346,10 +1347,11 @@ class TestCiGuarda(unittest.TestCase):
         # AC-074.1: historias sin ancestro común no tienen rango que acotar: todas.
         b = self.base()
         self.git("checkout", "-q", "--orphan", "otra")
-        self.git("rm", "-rfq", ".")
         h = self.commit({"docs/a.md": "x\n"})
+        self.assertEqual(self.git("diff", "--name-only", b, h), "docs/a.md")
         rc, out, res, log = self.correr(b, h)
         self.todas_true(self.verificar_diez(out), "guarda")
+        self.assertIn("merge-base", res)
 
     def test_la_base_adelantada_manda_el_merge_base_AC_074_1(self):
         # AC-074.1: master avanzó tocando el filtro; el PR sólo toca prosa. Diffear base..head vería el filtro.
@@ -1424,18 +1426,18 @@ class TestCiGuarda(unittest.TestCase):
         buenas = ["%s=false" % c for c in OCHO] + ["filtro=decidido", "release=false"]
         buenas[0] = "lints=true"
         malas = {
-            "una línea de más": buenas + ["extra=1"],
-            "una de menos": buenas[:-1],
-            "valor raro": buenas[:3] + ["build=quizas"] + buenas[4:],
-            "filtro propio": buenas[:8] + ["filtro=guarda", "release=false"],
-            "orden cambiado": buenas[1:2] + buenas[0:1] + buenas[2:],
-            "lints en false": ["lints=false"] + buenas[1:],
-            "no decidido con una false": buenas[:8] + ["filtro=indeterminado", "release=true"],
-            "vacía": [],
-            "CR al final": [l + "\r" for l in buenas],
-            "clave repetida": buenas + ["build=false"],
+            "una línea de más": (buenas + ["extra=1"], "sobran"),
+            "una de menos": (buenas[:-1], "incompleta"),
+            "valor raro": (buenas[:3] + ["build=quizas"] + buenas[4:], "inesperada"),
+            "filtro propio": (buenas[:8] + ["filtro=guarda", "release=false"], "valor de filtro"),
+            "orden cambiado": (buenas[1:2] + buenas[0:1] + buenas[2:], "inesperada"),
+            "lints en false": (["lints=false"] + buenas[1:], "lints no puede"),
+            "no decidido con una false": (buenas[:8] + ["filtro=indeterminado", "release=true"], "sin decidir"),
+            "vacía": ([], "incompleta"),
+            "CR al final": ([l + "\r" for l in buenas], "inesperada"),
+            "clave repetida": (buenas + ["build=false"], "sobran"),
         }
-        for nombre, ls in malas.items():
+        for nombre, (ls, mensaje) in malas.items():
             self.setUp()
             final = "import sys\nsys.stdout.write(%r)\n" % "".join(l + "\n" for l in ls)
             b = self.base(final=final)
@@ -1444,6 +1446,7 @@ class TestCiGuarda(unittest.TestCase):
             self.assertEqual(rc, 0, "%s: %s" % (nombre, log))
             d = self.verificar_diez(out)
             self.todas_true(d, "invalido")
+            self.assertIn(mensaje, res, nombre)
 
     def test_una_salida_valida_de_gate_final_se_acepta_AC_074_1(self):
         # AC-074.1: la validación no rechaza lo bueno: la salida exacta de gate-final pasa tal cual.
@@ -1635,6 +1638,9 @@ class TestCiWindowsCross(unittest.TestCase):
         self.assertIn("bash scripts/windows-cross/build-image.sh", run)
         self.assertIn("bash scripts/gate.sh --only windows-cross", run)
         self.assertRegex(run, r"docker run --init --rm")
+        self.assertIn("-name '*.obj' -o -name '*.o'", run)
+        self.assertIn('echo "WMA_OBJETOS=$objetos"', run)
+        self.assertIn('echo "WMA_EXPORTS_DLL=$n"', run)
         self.assertIn('--user "$(id -u):$(id -g)"', run)
         self.assertRegex(run, r"HOME=")
         self.assertRegex(run, r"safe\.directory")
@@ -1643,13 +1649,44 @@ class TestCiWindowsCross(unittest.TestCase):
         self.assertEqual(len(usos), 1)
         self.assertIn("actions/checkout@%s # v7.0.1" % CHECKOUT_SHA, usos[0])
 
+    def resumen(self, log):
+        """Corre el paso «Objetos y exports» del YAML con un log de cruce dado; devuelve el resumen del run."""
+        tmp = tempfile.mkdtemp(prefix="wma-test-wc.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        paso = paso_por(self.ps, name="Objetos y exports del cruce (informa)")
+        self.assertEqual(v_paso(paso, "if"), "always()")
+        if log is not None:
+            with open(os.path.join(tmp, "cruce.log"), "w", encoding="utf-8") as f:
+                f.write(log)
+        res = os.path.join(tmp, "resumen.md")
+        open(res, "w").close()
+        p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run_de(paso)],
+                           env=dict(os.environ, RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=res),
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return leer(res)
+
     def test_el_resumen_cuenta_objetos_y_exports_AC_074_1(self):
-        # AC-074.1 (D58): objetos y exports van al resumen para compararlos con la Mac; lo que no se puede contar se dice.
-        run = "\n".join(r for r in (run_de(p) for p in self.ps) if r)
-        self.assertIn("GITHUB_STEP_SUMMARY", run)
-        self.assertRegex(run, r"objetos")
-        self.assertRegex(run, r"exports")
-        self.assertRegex(run, r"no se pudo contar")
+        # AC-074.1 (D58): objetos y exports van al resumen para compararlos con la Mac.
+        r = self.resumen("windows-cross: x\nWMA_OBJETOS=1\nruido\nWMA_OBJETOS=809\nWMA_EXPORTS_DLL=1\nWMA_EXPORTS_DLL=6077\n")
+        self.assertIn("objetos compilados (desktop, tests, tests-posix y DLL): 809", r)
+        self.assertIn("exports de la DLL: 6077", r)
+        self.assertNotIn("no se pudo contar", r)
+
+    def test_lo_que_no_se_puede_contar_se_dice_y_no_se_inventa_AC_074_1(self):
+        # AC-074.1 (D58): sin log, sin objetos o sin export, el resumen lo dice y no da número.
+        for log in (None, "", "  desktop: 100 objetos, 0 fallan\n", "WMA_OBJETOS=\nWMA_EXPORTS_DLL=\n",
+                    "WMA_OBJETOS=abc\nWMA_EXPORTS_DLL=abc\n", " WMA_OBJETOS=5\n"):
+            r = self.resumen(log)
+            self.assertIn("objetos compilados: no se pudo contar", r, repr(log))
+            self.assertIn("exports de la DLL: no se pudo contar", r, repr(log))
+            self.assertNotRegex(r, r"(objetos|exports)[^\n]*: \d", repr(log))
+        r = self.resumen("WMA_OBJETOS=3\n")
+        self.assertIn("objetos compilados (desktop, tests, tests-posix y DLL): 3", r)
+        self.assertIn("exports de la DLL: no se pudo contar", r)
+        r = self.resumen("WMA_EXPORTS_DLL=7\n")
+        self.assertIn("exports de la DLL: 7", r)
+        self.assertIn("objetos compilados: no se pudo contar", r)
 
     def test_el_safe_directory_esta_acotado_al_repo_AC_074_1(self):
         # AC-074.1: `safe.directory=*` abriría cualquier repo del contenedor; sólo el montado.

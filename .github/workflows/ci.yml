@@ -188,7 +188,7 @@ jobs:
           else
             BASE="${BASE_PUSH:-}"; HEAD="${HEAD_PUSH:-}"
           fi
-          T="$(mktemp -d)" || todas guarda "sin directorio temporal"
+          T="$(mktemp -d "${TMPDIR:-/tmp}/celdas.XXXXXX")" || todas guarda "sin directorio temporal"
           trap 'rm -rf "$T"' EXIT
 
           # Sólo shas de 40 (o 64) hexadecimales: nada que git pueda leer como opción o como nombre de rama.
@@ -339,7 +339,7 @@ jobs:
       - name: Un lugar por pin
         run: python3 scripts/check-dep-pins.py
 
-      - name: El diff del artefacto publicado puede fallar — self-test
+      - name: Diff del artefacto publicado — self-test
         run: python3 scripts/diff-published-artifact.py --self-test
 
       # check-no-ui-in-library.sh resuelve el classpath con Gradle: necesita el mismo JDK, SDK de Android y NDK
@@ -1299,6 +1299,8 @@ jobs:
           mkdir -p "$HOME"
           rc=0
           bash scripts/gate.sh --only windows-cross || rc=$?
+          objetos="$(find build/windows-cross \( -name '*.obj' -o -name '*.o' \) 2>/dev/null | wc -l | tr -d ' ')"
+          if [ "$objetos" -gt 0 ]; then echo "WMA_OBJETOS=$objetos"; fi
           dll="$(find build/windows-cross -name watermelon_audio.dll 2>/dev/null | head -n 1)"
           if [ -n "$dll" ]; then
             n="$("${WMA_CROSS_PREFIX}objdump" -p "$dll" | grep -c '+base\[' || true)"
@@ -1318,16 +1320,16 @@ jobs:
             echo
             objetos=""
             if [ -f "$log" ]; then
-              objetos="$(awk '$1 == "desktop:" || $1 == "tests:" { n += $2; v++ } END { if (v == 2) print n }' "$log")"
+              objetos="$(sed -n 's/^WMA_OBJETOS=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
             fi
             exports=""
             if [ -f "$log" ]; then
               exports="$(sed -n 's/^WMA_EXPORTS_DLL=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
             fi
             if [ -n "$objetos" ]; then
-              echo "- objetos compilados (desktop + tests): $objetos (la Mac da 809)"
+              echo "- objetos compilados (desktop, tests, tests-posix y DLL): $objetos (la Mac da 809)"
             else
-              echo "- objetos compilados: no se pudo contar (el log no trae las dos líneas «desktop:» y «tests:»)"
+              echo "- objetos compilados: no se pudo contar (el log no trae WMA_OBJETOS: el gate no llegó a compilar)"
             fi
             if [ -n "$exports" ]; then
               echo "- exports de la DLL: $exports (la Mac da 6077)"
