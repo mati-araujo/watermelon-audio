@@ -22,7 +22,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   entero (las 10 líneas, en orden) antes de tocar `$GITHUB_OUTPUT`; cualquier duda es `filtro=invalido`.
 - `lints` corre siempre (sin `needs`, `if` ni `continue-on-error`): lo de `gate_guardrails`, lo de `cpp-tests` que es
   lint o test de un script, y los tests y mutantes de los scripts del gate. Las únicas excepciones de `cpp-tests`
-  son la suite, el bloque de 32 bits y `check-time-dependence.sh`. Lo exige `test-gate-final.py` (AC-074.14).
+  son la suite, el bloque de 32 bits y `check-time-dependence.sh`; la de `gate_guardrails` es
+  `check-no-ui-in-library.sh` (Gradle, JDK, SDK y NDK: vive en `build`). Lo exige `test-gate-final.py` (AC-074.14).
 - El paso `celdas` se prueba corriendo SU `run:` (extraído del YAML) en repos git descartables:
   `python3 scripts/test-gate-final.py`, y `python3 scripts/mutate-gate-final.py` muta el propio `ci.yml`.
 - `check-dep-pins.py` vigila `ci.yml`: todo checkout con `persist-credentials: false`, ningún `pull_request_target`,
@@ -47,7 +48,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   va en `LECTURAS_EN_CORRIDA`.
 - Si tocás la tabla: `python3 scripts/test-affected-gates.py` y `python3 scripts/mutate-affected-gates.py`
   (`--con-gradle` si tocás los inputs de Gradle). Su diff contra el banco es la revisión: no se ajusta una
-  expectativa a lo que da.
+  expectativa a lo que da. En Linux el mutador informa aparte los «no evaluables acá» (mutantes cuyos tests de
+  macOS se saltearon todos; tope contra los marcados `darwin`): no son rojos ni sobrevivientes, en macOS sí.
 
 ## La atestación por celda (REQ-074)
 

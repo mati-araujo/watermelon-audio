@@ -242,7 +242,9 @@ y el resumen lo declara en NO CUBRE. `log stream` muere siempre, también con TE
 **Los tests.** `python3 scripts/test-affected-gates.py [Clase.test]` usa un banco de 32 PR reales
 (`affected-gates-banco.json`, sin red); `AFFECTED_GATES=<copia>` lo apunta a otro script. Tarda de 2 a 5 min con
 la máquina cargada. `mutate-affected-gates.py` corre cada mutante sobre una copia y exige rojo con el test que
-lo caza; si el ancla no está, es error del corredor.
+lo caza; si el ancla no está, es error del corredor. Fuera de macOS informa aparte los mutantes «no evaluables acá»
+(todos sus tests se saltearon, con tope contra los marcados `darwin`). `TestPerfilDeTraza` (corre en Linux) exige que
+ningún archivo trackeado del repo caiga bajo una exclusión del perfil de `--trazar`, derivadas del código.
 
 ## El CI en sombra (REQ-074)
 
@@ -260,12 +262,17 @@ run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún ch
   de línea que inyecte una clave.
 - **`lints`.** Un paso por lint, cada `--self-test` antes. Contiene todo `gate_guardrails`, los 14 de la lista
   cerrada de `affected-gates.py`, y los tests de `test-touches-native.sh`, `affected-gates`, `gate-final` y
-  `test-attestation.sh` y los mutantes de `gate-final`. No corre `mutate-affected-gates.py`: sus mutantes de
-  `--trazar` sólo los caza un test de macOS (`log stream`, `sandbox-exec`) y en Linux sobreviven 23. `check-no-ui-in-library.sh` resuelve el classpath con Gradle, así que el
-  job trae el mismo JDK, SDK de Android, NDK y Gradle que `build`. Los lints siguen también en `cpp-tests`.
+  `test-attestation.sh` y los mutantes del filtro y de `gate-final`. En Linux los mutantes de `--trazar` de
+  `mutate-affected-gates.py` no se pueden evaluar (sus tests, de macOS por `log stream` y `sandbox-exec`, se saltean):
+  se informan aparte como «no evaluables acá», con su cuenta y su motivo, ni rojos ni sobrevivientes; en macOS un
+  test salteado sigue siendo un sobreviviente, y un tope exige que lo no evaluable sea exactamente lo marcado
+  `skipUnless(... "darwin")` en `test-affected-gates.py`. `check-no-ui-in-library.sh` no está: resuelve el classpath
+  con Gradle (JDK, SDK de Android, NDK) y es un paso de `build`, su celda en la tabla; `test-gate-final.py` nombra la
+  excepción y comprueba que el paso siga ahí. Los lints siguen también en `cpp-tests`.
 - **`windows-cross`.** La imagen sale de `windows-cross/build-image.sh` (base por digest) y `gate.sh --only
   windows-cross` corre adentro con el uid del runner, `HOME` escribible y `safe.directory` acotado al repo. El
-  resumen cuenta objetos y exports de la DLL para compararlos a mano con la Mac.
+  resumen cuenta objetos y símbolos globales `T` de la DLL (`nm -g`, el método de la referencia de la Mac: 6077) para
+  compararlos a mano; los exports JNI (`objdump -p`, 676) van aparte, con su nombre.
 - **`gate-final`.** Espera a todos los demás jobs (`always()`) y escribe el veredicto. Un job nuevo va en su `needs`.
 - **Atestación por celda.** Un paso informativo después de `attest` en `build`, `ios` y `cpp-tests-macos`
   (`gate-attestation.py verificar`), y el output `atestado_viejo` = `steps.attest.outputs.valid`, que es lo que
