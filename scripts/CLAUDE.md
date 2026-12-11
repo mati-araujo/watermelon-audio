@@ -31,12 +31,44 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   `WMA_RC=n` en el log, el paso es rojo aunque docker salga 0.
 - El paso `celdas` se prueba corriendo SU `run:` (extraído del YAML) en repos git descartables:
   `python3 scripts/test-gate-final.py`, y `python3 scripts/mutate-gate-final.py` muta el propio `ci.yml`.
-- `check-dep-pins.py` vigila `ci.yml`: todo checkout con `persist-credentials: false`, ningún `pull_request_target`,
-  y todo `${{` en una clave segura (`env:`, `with:`, `outputs:` como padre; `if:`, `group:`, `runs-on:` como clave propia; `with:`
-  no vale para `script:`). Recorre el archivo con una pila de claves abiertas: lo que cae dentro de un escalar con valor (`run: |`,
-  texto, continuaciones), comentarios incluidos, es texto del `run:` y sólo admite `github.event_name` y `github.sha`; un comentario
-  fuera de todo escalar no se interpola. Lo que no clasifica como clave es rojo (fail-closed). Es un recorrido por indentación, no un
-  parser de YAML: no entiende anclas ni mapas de flujo (esos van a rojo).
+- `check-dep-pins.py` vigila **todos** los workflows (`.github/workflows/*.yml` y `*.yaml`; cero workflows es
+  rojo), no sólo `ci.yml`: todo checkout con `persist-credentials: false`, ningún `pull_request_target`, y todo
+  `${{` en una clave segura (`env:`, `with:`, `outputs:`, `concurrency:` como padre; `if:`, `group:`, `runs-on:`
+  como clave propia). `with:` no vale para `script`, `args`, `entrypoint`, `command`, `cmd`, `run` ni `shell`;
+  ninguna expresión en `shell:` ni en `BASH_ENV`/`ENV` y afines, ni bajo `env:`. Lo que cae dentro de un escalar
+  (`run: |`, continuaciones, comentarios incluidos) es texto del `run:` y sólo admite `github.event_name` y
+  `github.sha`. El paso `filter` de `changes` en `ci.yml` es la única excepción, y sólo para tres expresiones
+  (`github.event.pull_request.{base,head}.sha` y `github.event.before`). Es un recorrido por indentación con una
+  pila de claves, no un parser de YAML, y lo que no entiende es rojo: anclas, alias, `<<:`, claves entre comillas,
+  un `$`/`{` armado por escape o continuación de línea, y U+2028, U+2029 y U+0085.
+
+## El release (REQ-074 S4)
+
+- `gate-attestation.py probada --sha S --jobs ARCHIVO [--tag T] [--resumen F]`: «probada para un release» sobre
+  un checkout de S (HEAD tiene que ser S). stdout: una fila TSV por celda, `celda<TAB>ok|no<TAB>clase<TAB>fuente<TAB>motivo`;
+  stderr: la negativa con los comandos de salida. rc 0 sólo si las ocho están probadas, 1 si no, 2 uso, 3 error interno.
+  `probada-pr --jobs ARCHIVO` es lo mismo para el PR de release (una sola fuente, el árbol del checkout; lo usa
+  `gate-final`). Las dos usan `probada_para_release`, la única función de esa definición.
+- Las ocho celdas: las de Linux, `success` en su job del run `push` de S. Las locales, una entrada vigente en el
+  árbol de S, en `origin/master` o en `origin/atestacion/<S>` (esa rama tiene que descender de S y diferir sólo en
+  `.github/local-gate.json`). En una celda local, `cancelled` y `skipped` de su job no suman ni restan y
+  `failure` bloquea. `cpp-tests-macos` sin `.sf3` válido no vale. La vieja regla de «0 salteados» salió: los
+  salteados por recurso ausente se nombran en el motivo y no bloquean.
+- `jobs-del-run --sha S --salida F`: lee por `gh` (sólo GET, paginado completo) el run `push` de `ci.yml` sobre S en
+  master y deja `{sha, run_id, run_number, jobs: {celda: conclusión}}`. rc 0 terminó, **10** todavía no o la API no
+  se pudo leer (reintentar), **11** negativa definitiva (una de Linux sin `success`, una celda local en `failure`).
+- `pr-de-release`: líneas `clave=valor` aptas para `$GITHUB_OUTPUT`: `corte=false`, o `corte=true`, `sha=` y `pr=`.
+  rc 1 si hay más de un PR mergeado con `autorelease: pending`, si no sale de la rama de release-please de este repo
+  o si la API no se pudo leer. `tag-apunta --tag T --sha S`: rc 0 si el tag (dereferenciado) apunta a S y es `v` más
+  la `version=` de `gradle.properties` de S; si no, rc 1 con los comandos para borrar el release y el tag.
+- `wait-for-ci.sh SHA ARCHIVO`: bucle sobre `jobs-del-run` (cada 30 s, `WAIT_INTERVAL_SECONDS`) hasta el techo
+  `WAIT_CEILING_SECONDS` (default 2700). rc 0 con el JSON escrito; rc 1 con la negativa, el techo vencido o
+  cualquier rc que no conozca. El workflow no se elige: `ci.yml` es una constante del script (sale `CI_WORKFLOW_FILE`).
+- `gate-final.py`: si el filtro decidió y dice `release=true`, agrega al resumen del PR la sección «Probada para un
+  release (informativo, no decide)» con lo que dice `probada-pr`.
+- Los workflows: `release-please.yml` (sólo desde master) y `publish.yml` (tag `v*` o a mano sobre el tag, sin input de
+  escape) tienen un job `verificar` de sólo lectura que espera y corre `probada`; el que escribe depende de él. El
+  camino para el mantenedor: `docs/release.md`.
 
 ## Timeouts de pasos
 
@@ -59,6 +91,9 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - `--auditar CELDA|todas` contrasta la tabla con los inputs reales; sin `--traza` es rojo salvo `--sin-traza`.
   `--trazar` sale 4 si el comando salió 0 y `log stream` perdió mensajes (no escribe la traza): `gate.sh` lo trata
   como «suite verde, sin auditar», que ni atesta ni borra la entrada de la celda ni es un rojo, pero sale != 0.
+  La auditoría de `windows-cross` sólo mira `build/windows-cross/<prefijo propio>/` (`WMA_CROSS_PREFIX` o el
+  `DEFAULT_PREFIX` de `windows-cross/check.py`, sin el guion final): los build dirs de otro toolchain no cuentan. Un
+  prefijo indeterminable (ni legible, ni usable de nombre de carpeta, o con `WMA_CROSS_BUILD_DIR`) es rojo.
   🔴 Una discrepancia no se acalla ensanchando la tabla: se decide. Lo que un test lee al correr y ninja no ve
   va en `LECTURAS_EN_CORRIDA`.
 - Si tocás la tabla: `python3 scripts/test-affected-gates.py` y `python3 scripts/mutate-affected-gates.py`
@@ -114,6 +149,9 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   vencer el techo `ps` sigue mudo, el watcher avisa una vez y reintenta cada segundo hasta confirmarlo (y ahí señala) o
   hasta que `kill -0` vea que el gate no existe; el techo se mide por reloj (`SECONDS`), no por tajadas. Con `ps` roto,
   TERM y Ctrl-C matan al menos al hijo directo (`PASO_PID`) y dicen que no pudieron listar a los descendientes.
+- Los logs de los pasos de `gate.sh` van a una carpeta propia por corrida, `$TMPDIR/wma-gate-logs.XXXXXX`: con un
+  nombre fijo otra sesión los pisaba y `sim_step` decidía el reintento leyendo el log ajeno. En verde se borra al salir;
+  en rojo queda y se imprime su ruta.
 - `run-cpp-tests.sh` deja el `LastTest.log` de la suite en `<build dir>/LastTest.suite.log` (su `ctest -N` pisa el
   original con uno vacío); `gate.sh` lee esa copia.
 - Si tocás `gate.sh`, `gate-attestation.py` o `build-harness.sh`: `bash scripts/test-attestation.sh` (corre
@@ -171,7 +209,7 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 
 - `check-release-flags.py` (después de `assembleRelease`): flags efectivas del `.so` en las 4 ABIs, leídas
   del `build.ninja` que lo produjo, nunca del CMakeLists. Sin `-ffinite-math-only` ni lo que lo implique.
-- `check-dep-pins.py`: un lugar por pin. Todo job macOS fija Xcode con `ci-select-xcode.sh`. Reglas de `ci.yml`: arriba.
+- `check-dep-pins.py`: un lugar por pin. Todo job macOS fija Xcode con `ci-select-xcode.sh`. Reglas de los workflows: arriba.
 - `diff-published-artifact.py`: el gate corre sólo `--self-test`; el diff real lo corre la etapa que toca lo publicado.
 - `build-ios.sh`: `gate.sh` lo corre suelto y antes de Gradle; no es redundante.
 
