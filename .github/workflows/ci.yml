@@ -245,7 +245,7 @@ jobs:
   # primero; cada lint con su --self-test ANTES: un parser roto deja el lint verde para siempre. scripts/CLAUDE.md, «El CI en sombra».
   lints:
     runs-on: ubuntu-latest
-    timeout-minutes: 25  # peor medido: 4.7 min (contenedor ubuntu:24.04, --cpus 4, 2026-12-10; los 37 pasos en rc 0; sin el checkout ni la preparación del runner, que no se midieron)
+    timeout-minutes: 25  # peor medido: 8.7 min en el runner (run 48793944082, 2026-12-11); 4.7 min en el contenedor ubuntu:24.04 --cpus 4, sin checkout (2026-12-10)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1246,7 +1246,7 @@ jobs:
   # dice cuántos objetos compiló y cuántos símbolos globales T tiene la DLL (nm -g), para comparar a mano con la Mac.
   windows-cross:
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # peor medido: 5.2 min el gate adentro (arm64, --cpus 4, 2026-12-10); la imagen y el runner no se midieron
+    timeout-minutes: 30  # peor medido: 13.2 min en el runner (run 48793944082, 2026-12-11; 643 s de objetos, ~1.5 min de imagen); 5.2 min el gate adentro en arm64 --cpus 4 (2026-12-10)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     steps:
@@ -1329,7 +1329,7 @@ jobs:
   # Un job nuevo va en `needs` (test-gate-final.py lo exige) y en la tabla de scripts/gate-final.py.
   gate-final:
     runs-on: ubuntu-latest
-    timeout-minutes: 10  # peor medido: sin medir en el runner (un paso de python3 sobre un JSON)
+    timeout-minutes: 5  # peor medido: 0.1 min en el runner (run 48793944082, 2026-12-11; un paso de python3 sobre un JSON)
     needs: [changes, lints, cpp-tests, cpp-tests-asan, cpp-tests-tsan, build, windows-cross, cpp-tests-macos, ios]
     if: ${{ always() }}
     steps:
