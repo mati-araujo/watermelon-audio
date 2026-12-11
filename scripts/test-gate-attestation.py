@@ -1182,6 +1182,20 @@ class TestEstado(unittest.TestCase):
         self.assertEqual(filas[MACOS][0], "atestada")
         self.assertIn("salteados por recurso 28", filas[MACOS][1])
 
+    def test_release_las_de_linux_no_se_saben_y_nunca_figuran_probadas(self):
+        # AC-074.10. Bug (D77): en un release, `--estado` local dando por corridas las celdas que sólo el run del CI conoce.
+        r = Repo(self)
+        r.rama("f")
+        r.escribir("gradle.properties", "version=1.1.0\n")
+        r.commit()
+        r.doc(r.doc_valido())
+        filas, _ = r.estado()
+        for c in ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan"):
+            self.assertEqual(filas[c][0], "no-se-sabe", c)
+            self.assertIn("lo dice el run del CI", filas[c][1])
+        for c in LOCALES:
+            self.assertEqual(filas[c][0], "atestada", c)
+
     def test_arbol_sucio_lo_avisa(self):
         # AC-074.8. Bug: informar sobre el índice sin decir que el disco es otro.
         r = Repo(self)
@@ -2651,6 +2665,10 @@ class TestJobsDelRun(unittest.TestCase):
                                    a.poner(ep_jobs(900), rc=1, stderr="gh: Forbidden (HTTP 403)\n")),
             "jobs json roto": lambda a: (a.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]}),
                                          a.poner(ep_jobs(900), crudo="{roto")),
+            "total_count menor que lo leído": lambda a: (a.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]}),
+                                                        a.poner(ep_jobs(900), {"total_count": 5, "jobs": ocho_jobs()})),
+            "total_count de otro tipo": lambda a: (a.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]}),
+                                                   a.poner(ep_jobs(900), {"total_count": "8", "jobs": ocho_jobs()})),
         }
         for nombre, armar in casos.items():
             self.api = Api(self)
@@ -3003,7 +3021,7 @@ class TestEsperaCi(unittest.TestCase):
         e = self.api.env(WAIT_CEILING_SECONDS=techo, WAIT_INTERVAL_SECONDS="0", **(env or {}))
         a = args if args is not None else [SHA_A, self.salida]
         p = subprocess.run(["bash", os.path.join(self.dir, "wait-for-ci.sh")] + a, env=e, capture_output=True, text=True,
-                           timeout=120, cwd=self.api.tmp)
+                           timeout=40, cwd=self.api.tmp)
         return p.returncode, p.stdout, p.stderr
 
     def test_espera_y_sale_0_cuando_el_run_termina_dejando_el_json(self):
@@ -3030,7 +3048,7 @@ class TestEsperaCi(unittest.TestCase):
     def test_una_negativa_definitiva_sale_1_sin_seguir_esperando(self):
         # AC-074.11. Bug: reintentar hasta el techo con una celda de Linux ya en failure.
         servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(cpp_tests_asan="failure"))
-        rc, out, err = self.correr(techo="3600")
+        rc, out, err = self.correr(techo="5")
         self.assertEqual(rc, 1)
         self.assertIn("cpp-tests-asan", err)
         self.assertEqual(len([a for a in self.api.llamadas() if "/jobs" in a[-1]]), 1)
@@ -3041,7 +3059,7 @@ class TestEsperaCi(unittest.TestCase):
             marca = os.path.join(self.api.tmp, "n-" + rc_falso)
             with open(os.path.join(self.dir, "gate-attestation.py"), "w") as f:
                 f.write("import sys\nopen(%r, 'a').write('x')\nsys.exit(%s)\n" % (marca, rc_falso))
-            rc, out, err = self.correr(techo="3600")
+            rc, out, err = self.correr(techo="5")
             self.assertEqual(rc, 1, rc_falso)
             with open(marca) as f:
                 self.assertEqual(f.read(), "x", rc_falso)
@@ -3419,6 +3437,61 @@ class TestSalidaDePuntaAPunta(unittest.TestCase):
         self.seguir_los_comandos(clon, err)
         _git(clon, "fetch", "-q", "origin")
         self.probar(sombra, clon, s, 0)
+
+
+class TestProbadaPr(unittest.TestCase):
+    """El modo del PR de release (`gate-final`): la misma función, una sola fuente (el árbol) y jobs de `needs`."""
+
+    def correr(self, r, jobs, *extra):
+        ruta = os.path.join(r.raiz, "jobs-pr.json")
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump({"jobs": jobs}, f)
+        p = subprocess.run([sys.executable, "-I", os.path.join("scripts", "gate-attestation.py"), "probada-pr", "--jobs", ruta, *extra],
+                           cwd=r.d, env=_env(), capture_output=True, text=True, timeout=300)
+        self.assertNotIn("Traceback", p.stderr)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_con_la_atestacion_en_el_arbol_y_los_jobs_en_success_pasa_AC_074_10(self):
+        # AC-074.10. Bug: el modo del PR con otra regla que el del corte: dos definiciones de «probada».
+        r = RepoRel(self)
+        r.doc(r.doc_valido())
+        r.commit("atestación")
+        rc, out, err = self.correr(r, jobs_ok())
+        self.assertEqual(rc, 0, err)
+        filas = r.filas(out)
+        todas_las_ocho(self, filas)
+        self.assertTrue(all(f["ok"] for f in filas.values()))
+
+    def test_la_unica_fuente_es_el_arbol_y_no_origin_master_AC_074_10(self):
+        # AC-074.10. Bug: que el PR de release se apoye en la prueba de master o de una rama: el PR prueba su propio árbol.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.master(r.aparte(s, {ATESTACION: r.doc_texto()}))
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto()}))
+        rc, out, err = self.correr(r, jobs_ok())
+        self.assertEqual(rc, 1)
+        filas = r.filas(out)
+        for c in LOCALES:
+            self.assertFalse(filas[c]["ok"], c)
+
+    def test_los_jobs_de_needs_deciden_las_de_linux_y_un_failure_local_AC_074_10(self):
+        # AC-074.10. Bug: no pasar los resultados del PR a la función (skipped de TSan, failure de ios con atestación).
+        r = RepoRel(self)
+        r.doc(r.doc_valido())
+        r.commit("atestación")
+        rc, out, _ = self.correr(r, jobs_ok(cpp_tests_tsan="skipped", ios="failure"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(sorted(c for c, f in r.filas(out).items() if not f["ok"]), ["cpp-tests-tsan", "ios"])
+
+    def test_no_hay_flag_que_relaje_el_modo_AC_074_11(self):
+        # AC-074.11. Bug: un `--sha` o `--sin-linux` en el modo del PR que reabre el escape que D73 cerró.
+        r = RepoRel(self)
+        r.doc(r.doc_valido())
+        r.commit("atestación")
+        for extra in (["--sha", r.sha()], ["--sin-linux"], ["--relajar"], ["--tag", "v1.0.0"]):
+            rc, out, err = self.correr(r, jobs_ok(), *extra)
+            self.assertEqual(rc, 2, extra)
+            self.assertEqual(out, "")
 
 
 if __name__ == "__main__":

@@ -25,6 +25,8 @@ import unittest
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(AQUI, "gate-attestation.py")
+ESPERA = os.path.join(AQUI, "wait-for-ci.sh")
+ARCHIVOS = {"script": SCRIPT, "espera": ESPERA}
 TESTS = os.path.join(AQUI, "test-gate-attestation.py")
 TIMEOUT = 1500
 
@@ -37,6 +39,16 @@ R = "TestResolver."
 S = "TestSalteados."
 F = "TestSf3."
 C = "TestCli."
+PF = "TestProbadaFuncion."
+PS = "TestProbadaSubcomando."
+NG = "TestNegativas."
+EN = "TestEnsayoDeRelease."
+PP = "TestSalidaDePuntaAPunta."
+PPR = "TestProbadaPr."
+JR = "TestJobsDelRun."
+PR = "TestPrDeRelease."
+TA = "TestTagApunta."
+EC = "TestEsperaCi."
 
 SIN_FILTRO = "TestDigestPorCelda.test_un_filtro_que_no_clasifica_manda_la_ruta_a_todas_las_celdas"
 
@@ -45,7 +57,8 @@ class ErrorDelCorredor(Exception):
     pass
 
 
-# (guarda, mutante, [(ancla, reemplazo)], [tests que lo cazan]); cada ancla aparece una sola vez.
+# (guarda, mutante, [(ancla, reemplazo)], [tests que lo cazan][, archivo]); cada ancla aparece una sola vez.
+# El archivo es `script` (gate-attestation.py, por default) o `espera` (wait-for-ci.sh: los tests lo leen de WAIT_FOR_CI).
 MUTANTES = [
     # --- digest por celda (AC-074.3)
     ("digest por celda", "un digest global: toda ruta va a todas las celdas",
@@ -261,21 +274,15 @@ MUTANTES = [
      [R + "test_lo_ajeno_que_se_imprime_va_en_una_linea_y_sin_escapes_AC_074_5"]),
     # --- estado (AC-074.8)
     ("estado", "atestada por la mera existencia de la entrada",
-     [("            motivo = motivo_no_vigente(c, doc, ctx.digests[c], ctx.pins)\n            if motivo is None and release and c == MACOS and not",
-       "            motivo = None if isinstance(doc, dict) and c in (doc.get(\"celdas\") or {}) else motivo_no_vigente(c, doc, ctx.digests[c], ctx.pins)\n            if motivo is None and release and c == MACOS and not")],
+     [("            motivo = motivo_no_vigente(c, doc, ctx.digests[c], ctx.pins)\n            if motivo is None:\n",
+       "            motivo = None if isinstance(doc, dict) and c in (doc.get(\"celdas\") or {}) else motivo_no_vigente(c, doc, ctx.digests[c], ctx.pins)\n            if motivo is None:\n")],
      [E + "test_atestada_solo_con_una_entrada_vigente"]),
     ("estado", "build sin prueba figura como pendiente",
-     [('estado = "falta" if (c == "build" or release) else "pendiente"', 'estado = "falta" if release else "pendiente"')],
+     [('estado = "falta" if c == "build" else "pendiente"', 'estado = "pendiente"')],
      [E + "test_pendiente_y_falta_sin_prueba"]),
     ("estado", "un release sin prueba figura como pendiente",
-     [('estado = "falta" if (c == "build" or release) else "pendiente"', 'estado = "falta" if c == "build" else "pendiente"')],
+     [('                lineas.append("%s: falta: %s" % (c, res[c]["motivo"]))', '                lineas.append("%s: pendiente: %s" % (c, res[c]["motivo"]))')],
      [E + "test_release_sin_prueba_es_falta_y_nunca_pendiente"]),
-    ("estado", "un release acepta cpp-tests-macos sin el .sf3",
-     [('            if motivo is None and release and c == MACOS and not (doc["celdas"][c].get("sf3")):', "            if False:")],
-     [E + "test_release_con_cpp_tests_macos_sin_sf3_o_con_salteados_no_cuenta"]),
-    ("estado", "un release acepta cpp-tests-macos con salteados por recurso",
-     [('            if motivo is None and release and c == MACOS and doc["celdas"][c].get("salteados_por_recurso"):', "            if False:")],
-     [E + "test_release_con_cpp_tests_macos_sin_sf3_o_con_salteados_no_cuenta"]),
     ("estado", "una celda no afectada se evalúa como afectada",
      [("        if c not in afectadas:\n            lineas.append", "        if False:\n            lineas.append")],
      [E + "test_no_afectada", E + "test_una_linea_por_celda_en_el_orden_del_filtro"]),
@@ -367,6 +374,294 @@ MUTANTES = [
     ("rc", "una excepción inesperada sale con el rc de «no vigente»",
      [("        traceback.print_exc()\n        return 3", "        traceback.print_exc()\n        return 1")],
      [G + "test_una_excepcion_inesperada_sale_con_rc_3_y_sin_documento"]),
+    # --- «probada para un release» (REQ-074 S4: AC-074.10 y .11)
+    ("probada: .sf3", "la exigencia del .sf3 se saltea",
+     [('    if m is None and celda == MACOS and not _sf3_valido(doc["celdas"][celda].get("sf3")):', "    if False:")],
+     [PF + "test_cpp_tests_macos_sin_sf3_no_esta_probada", E + "test_release_con_cpp_tests_macos_sin_sf3_no_cuenta_y_con_salteados_si"]),
+    ("probada: .sf3", "cualquier sf3 truthy cuenta como presente",
+     [('    return (isinstance(sf3, dict) and set(sf3) == {"sha256", "origen"} and sf3["origen"] in ORIGENES_SF3\n            and isinstance(sf3["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", sf3["sha256"]) is not None)',
+       "    return bool(sf3)")],
+     [PF + "test_sf3_mal_formado_no_cuenta_como_presente"]),
+    ("probada: salteados", "se repone la regla de 0 salteados por recurso",
+     [("    return m\n\n\ndef probada_para_release(",
+       '    if m is None and celda == MACOS and doc["celdas"][celda].get("salteados_por_recurso"):\n        return "release: salteó tests"\n    return m\n\n\ndef probada_para_release(')],
+     [PF + "test_cpp_tests_macos_con_28_salteados_por_recurso_pasa_y_los_nombra", E + "test_release_con_cpp_tests_macos_sin_sf3_no_cuenta_y_con_salteados_si"]),
+    ("probada: salteados", "los salteados por recurso no se nombran",
+     [("            if c == MACOS and isinstance(n, int) and not isinstance(n, bool) and n > 0:", "            if False:")],
+     [PF + "test_cpp_tests_macos_con_28_salteados_por_recurso_pasa_y_los_nombra"]),
+    ("probada: corrida", "una celda local corrida sin atestar cuenta como probada",
+     [('        partes, clase = [], ["atestar"]\n',
+       '        if jobs and jobs.get(c) == "success":\n            res[c] = _resultado(True, "corrida", "run del CI", "ok")\n            continue\n        partes, clase = [], ["atestar"]\n')],
+     [PF + "test_celda_local_corrida_sin_atestar_no_esta_probada", PS + "test_rc_0_sólo_si_las_ocho_estan_probadas"]),
+    ("probada: job local", "el failure de una celda local atestada no bloquea",
+     [("    if c is None or (isinstance(c, str) and c in NEUTRAS):\n        return None\n    return \"el job",
+       "    if True:\n        return None\n    return \"el job")],
+     [PF + "test_celda_local_en_failure_bloquea_aunque_este_atestada", PS + "test_un_failure_de_una_celda_local_atestada_se_niega_con_el_job_relanzable"]),
+    ("probada: job local", "sólo failure bloquea (lista negra): timed_out o desconocida pasan",
+     [("    if c is None or (isinstance(c, str) and c in NEUTRAS):\n        return None\n    return \"el job",
+       "    if c != \"failure\":\n        return None\n    return \"el job")],
+     [PF + "test_cualquier_otra_conclusion_de_una_celda_local_bloquea"]),
+    ("probada: job local", "un cancelled de una celda local atestada bloquea",
+     [('NEUTRAS = ("success", "cancelled", "skipped")', 'NEUTRAS = ("success", "skipped")')],
+     [PF + "test_cancelled_skipped_o_ausente_de_una_celda_local_atestada_no_suma_ni_resta",
+      JR + "test_corta_antes_si_una_celda_local_dio_failure_pero_no_por_un_cancelled"]),
+    ("probada: Linux", "un skipped de Linux cuenta como success",
+     [('    if c == "success":\n        return _resultado(True, "el job terminó en success', '    if c in ("success", "skipped"):\n        return _resultado(True, "el job terminó en success')],
+     [PF + "test_linux_sólo_success_prueba", PS + "test_rc_0_sólo_si_las_ocho_estan_probadas"]),
+    ("probada: Linux", "un job de Linux ausente del run cuenta como probado",
+     [('    if celda not in jobs:\n        return _resultado(False, "el job no figura en el run del CI", None, "relanzar")',
+       '    if celda not in jobs:\n        return _resultado(True, "el job no figura en el run del CI", None, "ok")')],
+     [PF + "test_run_inexistente_deja_las_cuatro_de_linux_sin_probar", PF + "test_linux_sólo_success_prueba",
+      EN + "test_falta_cada_una_de_las_ocho_y_se_niega_nombrandola"]),
+    ("probada: Linux", "sin jobs (uso local) las de Linux figuran probadas",
+     [('    if jobs is None:\n        return _resultado(False, "no se sabe acá', '    if jobs is None:\n        return _resultado(True, "no se sabe acá')],
+     [PF + "test_sin_jobs_las_de_linux_no_se_saben_nunca_probadas"]),
+    ("probada: fuentes", "las fuentes se consumen todas aunque la primera pruebe",
+     [("    while pendientes:\n        f = next(it, None)", "    while True:\n        f = next(it, None)")],
+     [PF + "test_las_fuentes_siguientes_se_consultan_sólo_si_a_la_primera_le_falta_algo"]),
+    ("probada: fuentes", "vale la última fuente que prueba y no la primera",
+     [("                pruebas[c] = (nombre, doc[\"celdas\"][c])\n                pendientes.remove(c)", "                pruebas[c] = (nombre, doc[\"celdas\"][c])")],
+     [PF + "test_vale_la_primera_fuente_que_prueba_y_no_se_mezclan_campos"]),
+    ("probada: fuentes", "una fuente ilegible aborta aunque otra pruebe",
+     [("            if estado != \"ok\":\n                razones[c].append((nombre, estado, motivo))\n                continue",
+       "            if estado == \"ilegible\":\n                raise ErrorInterno(\"fuente ilegible\")\n            if estado != \"ok\":\n                razones[c].append((nombre, estado, motivo))\n                continue")],
+     [PF + "test_una_fuente_ilegible_no_tapa_lo_que_otra_prueba"]),
+    ("probada: fuentes", "lo ilegible se confunde con lo inexistente",
+     [('            if estado == "ilegible":\n                clase = ["ilegible"]', "            if False:\n                clase = [\"ilegible\"]")],
+     [PF + "test_fuente_ilegible_se_dice_distinto_de_inexistente", PS + "test_json_roto_es_no_se_puede_leer_y_no_inexistente"]),
+    ("probada: rama", "no se comprueba que la punta descienda de S",
+     [("        if tip == s or not _es_ancestro(top, s, tip):", "        if False:")],
+     [PS + "test_rama_que_no_desciende_de_S_no_prueba", PS + "test_punta_igual_a_S_no_prueba"]),
+    ("probada: rama", "la descendencia no es estricta (la punta igual a S pasa a mirar el diff)",
+     [("        if tip == s or not _es_ancestro(top, s, tip):", "        if not _es_ancestro(top, s, tip):")],
+     [PS + "test_punta_igual_a_S_no_prueba"]),
+    ("probada: rama", "no se comprueba que el diff toque sólo la atestación",
+     [("    if len(cambios) != 1 or cambios[0][1] != ATESTACION:", "    if False:")],
+     [PS + "test_rama_que_toca_otro_archivo_no_prueba", PS + "test_una_rama_sin_cambios_sobre_S_no_prueba"]),
+    ("probada: rama", "la atestación de la rama puede no ser un archivo regular",
+     [('    if len(meta) != 5 or meta[1] != "100644" or meta[4] not in ("A", "M"):', "    if False:"),
+      ('        if modo != "100644" or tipo != "blob":', "        if False:")],
+     [PS + "test_la_atestacion_de_la_rama_tiene_que_ser_un_archivo_regular"]),
+    ("probada: historia", "master: se busca en la historia y no sólo en la punta",
+     [("        doc, estado, motivo = _atestacion_en(top, tip)\n        yield (FUENTE_MASTER, doc, estado, motivo)",
+       "        for c in _texto(_git(top, \"rev-list\", tip)).split():\n            doc, estado, motivo = _atestacion_en(top, c)\n            if estado == \"ok\" and doc.get(\"celdas\"):\n                break\n        yield (FUENTE_MASTER, doc, estado, motivo)")],
+     [PS + "test_una_entrada_falsa_que_sólo_esta_en_la_historia_de_master_no_cuenta"]),
+    ("probada: historia", "la rama: se busca en la historia y no sólo en la punta",
+     [("    doc, estado, motivo = _atestacion_en(top, tip)\n    info[\"rama\"] =",
+       "    for c in _texto(_git(top, \"rev-list\", s + \"..\" + tip)).split():\n        doc, estado, motivo = _atestacion_en(top, c)\n        if estado == \"ok\" and doc.get(\"celdas\"):\n            break\n    info[\"rama\"] =")],
+     [PS + "test_una_entrada_falsa_que_sólo_esta_en_la_historia_de_la_rama_no_cuenta"]),
+    ("probada: refs", "las refs se resuelven por nombre corto (gana una rama local)",
+     [('REF_MASTER = "refs/remotes/origin/master"', 'REF_MASTER = "origin/master"'),
+      ('    ref = "refs/remotes/origin/atestacion/" + s', '    ref = "atestacion/" + s')],
+     [PS + "test_una_rama_o_un_tag_local_con_el_mismo_nombre_no_cuentan"]),
+    ("probada: entorno", "se acepta un clon shallow",
+     [('        if _texto(_git(top, "rev-parse", "--is-shallow-repository")).strip() != "false":', "        if False:")],
+     [PS + "test_clon_shallow_se_niega_diciendo_que_no_se_puede_leer"]),
+    ("probada: entorno", "HEAD no tiene que ser S",
+     [("        if head != s:", "        if False:")],
+     [PS + "test_HEAD_distinto_de_S_se_niega"]),
+    ("probada: entorno", "el índice puede diferir de HEAD",
+     [('        if subprocess.run(["git", "diff-index", "--cached", "--quiet", "HEAD", "--"], cwd=top).returncode != 0:', "        if False:")],
+     [PS + "test_indice_o_archivo_de_decision_tocados_se_niegan"]),
+    ("probada: entorno", "S no tiene que ser ancestro de origin/master",
+     [("        if not _es_ancestro(top, s, tip):\n            return _negar_todo(\"S no es ancestro", "        if False:\n            return _negar_todo(\"S no es ancestro")],
+     [PS + "test_S_tiene_que_ser_ancestro_de_master"]),
+    ("probada: entorno", "sin la ref de master se sigue",
+     [("        if tip is None:\n            return _negar_todo(\"no se puede leer %s", "        if False:\n            return _negar_todo(\"no se puede leer %s")],
+     [PS + "test_sin_la_ref_de_master_se_niega_diciendo_que_no_se_puede_leer"]),
+    ("probada: entorno", "el archivo de jobs puede ser de otro sha",
+     [('    if s is not None and doc.get("sha") != s:', "    if False:")],
+     [PS + "test_el_archivo_de_jobs_de_otro_sha_se_niega"]),
+    ("probada: entorno", "un sha que no son 40 hex se acepta",
+     [('RX_SHA_MIN = re.compile(r"[0-9a-f]{40}")', 'RX_SHA_MIN = re.compile(r".*")')],
+     [PS + "test_S_que_no_son_40_hex_se_niega_nombrando_las_ocho", JR + "test_los_rc_de_reintento_y_de_negativa_no_se_confunden_con_traceback_ni_uso"]),
+    ("probada: entorno", "un commit sin el filtro sigue y calcula con el filtro vacío",
+     [("        if ESTE not in {r for _m, _b, r in ctx.entradas} or ctx.filtro is None:", "        if False:")],
+     [PS + "test_un_commit_sin_el_gate_por_celda_se_niega_sin_traceback_y_sin_salida", EN + "test_2_28_0_se_niega_nombrando_lo_que_le_falta"]),
+    ("probada: entorno", "el script del árbol tiene que ser el que corre",
+     [("    if ajeno_ok and os.path.commonpath([os.path.realpath(top), ESTE_REAL]) != os.path.realpath(top):", "    if False:")],
+     [PS + "test_el_script_puede_venir_de_otro_checkout"]),
+    ("probada-pr", "el modo del PR también mira origin/master y la rama",
+     [("    res = probada_para_release(ctx.digests, ctx.pins, [(FUENTE_ARBOL, doc, estado, motivo)], jobs)",
+       "    res = probada_para_release(ctx.digests, ctx.pins, fuentes_de(ctx.top, s, {}), jobs)")],
+     [PPR + "test_la_unica_fuente_es_el_arbol_y_no_origin_master_AC_074_10"]),
+    ("probada-pr", "los jobs del PR no llegan a la función",
+     [("    jobs, _ = _leer_jobs(a.jobs, None)\n    doc, estado, motivo", "    jobs, _ = _leer_jobs(a.jobs, None)\n    jobs = None\n    doc, estado, motivo")],
+     [PPR + "test_los_jobs_de_needs_deciden_las_de_linux_y_un_failure_local_AC_074_10"]),
+    ("probada-pr", "el modo del PR acepta un --sha que lo relaja",
+     [('    s.add_argument("--jobs", required=True, metavar="ARCHIVO", help="JSON {jobs: {celda: resultado}}")',
+       '    s.add_argument("--jobs", required=True, metavar="ARCHIVO", help="JSON {jobs: {celda: resultado}}")\n    s.add_argument("--sha")')],
+     [PPR + "test_no_hay_flag_que_relaje_el_modo_AC_074_11"]),
+    # --- --estado en un release
+    ("estado en release", "--estado no usa la función en un release",
+     [("    if release:\n        # D77: en un release, los mismos veredictos", "    if False:\n        # D77: en un release, los mismos veredictos")],
+     [E + "test_release_con_cpp_tests_macos_sin_sf3_no_cuenta_y_con_salteados_si", E + "test_release_las_de_linux_no_se_saben_y_nunca_figuran_probadas"]),
+    ("estado en release", "las de Linux figuran corridas en un release",
+     [('                lineas.append("%s: no-se-sabe: %s" % (c, res[c]["motivo"]))', '                lineas.append("%s: corrida: %s" % (c, res[c]["motivo"]))')],
+     [E + "test_release_las_de_linux_no_se_saben_y_nunca_figuran_probadas"]),
+    # --- la salida de las negativas (4.7)
+    ("negativa", "el push no lleva el sha completo de la rama",
+     [('"git push origin HEAD:refs/heads/atestacion/%s" % s]', '"git push origin HEAD:refs/heads/atestacion/%s" % s12]')],
+     [NG + "test_celda_local_sin_prueba_trae_celda_motivo_y_los_comandos_exactos", PP + "test_tag_sin_prueba_negativa_comandos_y_vuelve_a_pasar"]),
+    ("negativa", "gate.sh sin --no-amend",
+     [('"WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend"', '"WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh"')],
+     [NG + "test_celda_local_sin_prueba_trae_celda_motivo_y_los_comandos_exactos"]),
+    ("negativa", "una rama inválida no se borra antes",
+     [('    if rama in ("invalida", "ilegible"):\n        cmds.append(', '    if False:\n        cmds.append(')],
+     [NG + "test_rama_que_existe_y_no_es_valida_empieza_por_borrarla", PP + "test_rama_invalida_en_el_remoto_se_borra_con_los_comandos_impresos_y_pasa"]),
+    ("negativa", "una rama válida no sirve de punto de partida",
+     [('"origin/atestacion/" + s if rama == "valida" else s)', 's)')],
+     [NG + "test_rama_valida_pero_incompleta_el_worktree_parte_de_su_punta", PP + "test_rama_valida_e_incompleta_el_worktree_sigue_desde_su_punta_y_pasa"]),
+    ("negativa", "el redisparo es siempre el corte",
+     [('"gh workflow run publish.yml --ref %s" % tag if tag else "gh workflow run release-please.yml"', '"gh workflow run release-please.yml"')],
+     [NG + "test_celda_local_sin_prueba_trae_celda_motivo_y_los_comandos_exactos"]),
+    ("negativa", "el rerun siempre con --failed",
+     [('fallidos = [c for c in rerun if (jobs or {}).get(c) not in (None, "skipped")]', "fallidos = rerun")],
+     [NG + "test_linux_trae_el_rerun_y_sin_failed_si_quedo_skipped_o_ausente"]),
+    ("negativa", "el tag se acepta con cualquier nombre",
+     [('RX_TAG = re.compile(r"v[0-9][0-9A-Za-z.+-]{0,60}")', 'RX_TAG = re.compile(r".*")')],
+     [NG + "test_un_tag_que_no_es_v_version_es_uso_incorrecto_y_no_llega_a_los_comandos", TA + "test_un_nombre_de_tag_que_no_es_v_version_es_uso_incorrecto"]),
+    ("saneo", "lo ajeno llega sin sanear a la salida y al resumen",
+     [('    s = "".join(c if (c.isalnum() or c in " -_./,+=:();\'") else "?" for c in str(valor))', "    s = str(valor)")],
+     [NG + "test_nada_ajeno_sin_sanear_en_la_salida_ni_en_el_resumen"]),
+    ("saneo", "un `::` al inicio de línea sobrevive",
+     [('re.sub(r":{2,}", ":", s)', "s")],
+     [NG + "test_nada_ajeno_sin_sanear_en_la_salida_ni_en_el_resumen"]),
+    ("resumen", "el resumen no lleva los comandos",
+     [('        out += ["", "```"] + lineas_extra + ["```"]', "        pass")],
+     [NG + "test_el_resumen_trae_las_ocho_filas_y_los_comandos"]),
+    # --- la API de GitHub (4.4 y 4.5)
+    ("jobs-del-run", "se toma la conclusión del run entero",
+     [('        run = max(cand, key=lambda r: r["run_number"])',
+       '        run = max(cand, key=lambda r: r["run_number"])\n        if run.get("status") == "completed" and run.get("conclusion") != "success":\n            raise Definitiva("la conclusión del run no es success")')],
+     [JR + "test_no_mira_la_conclusion_del_run_entero"]),
+    ("jobs-del-run", "se toma el primer run y no el de mayor run_number",
+     [('        run = max(cand, key=lambda r: r["run_number"])', "        run = cand[0]")],
+     [JR + "test_toma_el_run_de_mayor_run_number_de_push_en_master"]),
+    ("jobs-del-run", "cuenta un run de otra rama",
+     [('r.get("head_sha") == s and r.get("event") == "push" and r.get("head_branch") == "master":', 'r.get("head_sha") == s and r.get("event") == "push":')],
+     [JR + "test_toma_el_run_de_mayor_run_number_de_push_en_master"]),
+    ("jobs-del-run", "cuenta un run de otro evento",
+     [('r.get("head_sha") == s and r.get("event") == "push" and r.get("head_branch") == "master":', 'r.get("head_sha") == s and r.get("head_branch") == "master":')],
+     [JR + "test_toma_el_run_de_mayor_run_number_de_push_en_master"]),
+    ("jobs-del-run", "cuenta un run de otro sha",
+     [('r.get("head_sha") == s and r.get("event") == "push" and r.get("head_branch") == "master":', 'r.get("event") == "push" and r.get("head_branch") == "master":')],
+     [JR + "test_toma_el_run_de_mayor_run_number_de_push_en_master"]),
+    ("jobs-del-run", "el workflow sale de una variable de entorno",
+     [('CI_WORKFLOW = "ci.yml"', 'CI_WORKFLOW = os.environ.get("CI_WORKFLOW_FILE", "ci.yml")')],
+     [JR + "test_el_workflow_es_una_constante_sin_variable_de_entorno", EC + "test_el_workflow_no_se_cambia_por_variable_de_entorno"]),
+    ("jobs-del-run", "se ignora total_count (paginado incompleto)",
+     [('            if len(pag) < POR_PAGINA:\n                raise LecturaRota("paginado incompleto: leí %d de %d" % (len(items), total))',
+       '            if len(pag) < POR_PAGINA:\n                return items')],
+     [JR + "test_paginado_incompleto_es_reintentar_aunque_la_primera_pagina_traiga_las_ocho"]),
+    ("jobs-del-run", "más items que total_count se aceptan",
+     [("            if len(items) > total:", "            if False:")],
+     [JR + "test_api_que_no_contesta_es_reintentar_y_nunca_un_archivo"]),
+    ("jobs-del-run", "total_count de cualquier tipo",
+     [('            if not isinstance(d, dict) or not isinstance(d.get(clave), list) or not isinstance(d.get("total_count"), int) \\\n                    or isinstance(d.get("total_count"), bool):',
+       '            if not isinstance(d, dict) or not isinstance(d.get(clave), list):')],
+     [JR + "test_api_que_no_contesta_es_reintentar_y_nunca_un_archivo"]),
+    ("jobs-del-run", "sólo se lee la primera página de los jobs",
+     [("        if total is not None:\n            if len(items) == total:\n                return items", "        if total is not None:\n            return items")],
+     [JR + "test_lee_todas_las_paginas_y_la_celda_en_la_segunda_cuenta", JR + "test_paginado_incompleto_es_reintentar_aunque_la_primera_pagina_traiga_las_ocho"]),
+    ("jobs-del-run", "un job de otro commit se acepta",
+     [("        if hs != s:", "        if False:")],
+     [JR + "test_jobs_de_otro_sha_duplicados_o_sin_campos_son_negativa_definitiva"]),
+    ("jobs-del-run", "una celda duplicada se acepta",
+     [("            if nombre in celdas:", "            if False:")],
+     [JR + "test_jobs_de_otro_sha_duplicados_o_sin_campos_son_negativa_definitiva"]),
+    ("jobs-del-run", "un job sin campos se acepta",
+     [("        if not all(isinstance(x, str) and x for x in (nombre, status, hs)):", "        if False:")],
+     [JR + "test_jobs_de_otro_sha_duplicados_o_sin_campos_son_negativa_definitiva"]),
+    ("jobs-del-run", "no corta antes por una celda terminada en rojo",
+     [('            if (c in LINUX and concl != "success") or (c not in LINUX and concl not in NEUTRAS):', "            if False:")],
+     [JR + "test_corta_antes_si_una_de_linux_termino_en_algo_distinto_de_success",
+      JR + "test_corta_antes_si_una_celda_local_dio_failure_pero_no_por_un_cancelled"]),
+    ("jobs-del-run", "una celda ausente con el run en curso se da por terminada",
+     [('    if faltan and run["status"] != "completed":', "    if False:")],
+     [JR + "test_una_celda_que_no_termino_con_el_run_en_curso_es_reintentar_y_se_nombra"]),
+    ("jobs-del-run", "una celda ausente con el run completo no se escribe",
+     [('    if faltan and run["status"] != "completed":', "    if faltan:")],
+     [JR + "test_una_celda_ausente_con_el_run_completo_es_definitiva_y_se_escribe", JR + "test_2_28_0_con_su_run_real_no_trae_lints_ni_windows_cross"]),
+    ("jobs-del-run", "el reintento sale con el rc 1",
+     [("    except Reintentar as e:\n        _a_stderr(\"%s: %s\" % (a.cmd, e))\n        return RC_REINTENTAR", "    except Reintentar as e:\n        _a_stderr(\"%s: %s\" % (a.cmd, e))\n        return 1")],
+     [JR + "test_sin_run_todavia_es_reintentar", JR + "test_api_que_no_contesta_es_reintentar_y_nunca_un_archivo"]),
+    ("jobs-del-run", "la negativa definitiva sale con el rc del reintento",
+     [("    except Definitiva as e:\n        _a_stderr(\"%s: %s\" % (a.cmd, e))\n        return RC_DEFINITIVA", "    except Definitiva as e:\n        _a_stderr(\"%s: %s\" % (a.cmd, e))\n        return RC_REINTENTAR")],
+     [JR + "test_jobs_de_otro_sha_duplicados_o_sin_campos_son_negativa_definitiva"]),
+    ("pr-de-release", "un PR cerrado sin mergear cuenta",
+     [('            if p["merged_at"] is not None and any(l["name"] == LABEL_PENDING for l in p["labels"]):', '            if any(l["name"] == LABEL_PENDING for l in p["labels"]):')],
+     [PR + "test_pr_cerrado_sin_mergear_con_la_label_no_cuenta"]),
+    ("pr-de-release", "dos PR pending se aceptan",
+     [("        if len(cand) > 1:", "        if False:")],
+     [PR + "test_dos_pr_pending_mergeados_son_negativa_con_sus_numeros", PR + "test_un_pending_en_la_primera_pagina_y_otro_en_la_segunda_son_dos"]),
+    ("pr-de-release", "la label no es exacta",
+     [('any(l["name"] == LABEL_PENDING for l in p["labels"])', 'any(LABEL_PENDING in l["name"] for l in p["labels"])')],
+     [PR + "test_la_label_es_exacta"]),
+    ("pr-de-release", "sólo se lee la primera página de PR",
+     [("        elif len(pag) < POR_PAGINA:\n            return items", "        else:\n            return items")],
+     [PR + "test_lee_todas_las_paginas_hasta_una_de_menos_de_100", PR + "test_un_pending_en_la_primera_pagina_y_otro_en_la_segunda_son_dos"]),
+    ("pr-de-release", "el PR puede ser de otro repo",
+     [('        if not (isinstance(hrepo, dict) and hrepo.get("full_name") == repo):', "        if False:")],
+     [PR + "test_un_pr_con_datos_que_no_son_de_este_repo_o_de_release_please_es_negativa"]),
+    ("pr-de-release", "el PR puede salir de cualquier rama",
+     [("        if not (isinstance(head, dict) and head.get(\"ref\") == RAMA_RELEASE):", "        if False:")],
+     [PR + "test_un_pr_con_datos_que_no_son_de_este_repo_o_de_release_please_es_negativa"]),
+    ("pr-de-release", "el PR puede ser contra otra base",
+     [('        if not (isinstance(base, dict) and base.get("ref") == "master"):', "        if False:")],
+     [PR + "test_un_pr_con_datos_que_no_son_de_este_repo_o_de_release_please_es_negativa"]),
+    ("pr-de-release", "el merge_commit_sha no se valida",
+     [("        if not (isinstance(sha, str) and RX_SHA_MIN.fullmatch(sha)):", "        if False:")],
+     [PR + "test_un_pr_con_datos_que_no_son_de_este_repo_o_de_release_please_es_negativa", PR + "test_la_salida_es_apta_para_github_output"]),
+    ("pr-de-release", "un PR con forma rara no es negativa",
+     [("            _forma_pr(p)\n", "")],
+     [PR + "test_cualquier_lectura_rota_es_negativa_sin_salida"]),
+    ("pr-de-release", "el repo se adivina si falta el entorno",
+     [('    if not RX_REPO.fullmatch(r):', '    if False:')],
+     [PR + "test_sin_el_repo_en_el_entorno_es_negativa"]),
+    ("tag-apunta", "no se compara el sha del tag",
+     [('    if obj["sha"] != s:', "    if False:")],
+     [TA + "test_un_tag_en_otro_sha_es_negativa_con_los_comandos_para_borrarlo"]),
+    ("tag-apunta", "un tag anotado no se dereferencia",
+     [('            if obj.get("type") != "tag":\n                break', "            break")],
+     [TA + "test_un_tag_anotado_se_dereferencia_hasta_el_commit"]),
+    ("tag-apunta", "el tag no tiene que ser v + la version",
+     [('    if t != "v" + version:', "    if False:")],
+     [TA + "test_el_tag_tiene_que_ser_v_mas_la_version_del_gradle_de_S"]),
+    ("tag-apunta", "la version sale del disco y no de S",
+     [('_texto(_git(top, "show", "%s:gradle.properties" % s)).splitlines()', 'open(os.path.join(top, "gradle.properties"), encoding="utf-8").read().splitlines()')],
+     [TA + "test_la_version_sale_de_S_aunque_el_checkout_sea_otro_commit"]),
+    ("tag-apunta", "una respuesta por prefijo de otro ref vale",
+     [('        if not isinstance(d, dict) or d.get("ref") != "refs/tags/" + t or not isinstance(d.get("object"), dict):', '        if not isinstance(d, dict) or not isinstance(d.get("object"), dict):')],
+     [TA + "test_una_respuesta_por_prefijo_o_de_otro_ref_no_vale"]),
+    ("tag-apunta", "el tag que no apunta a un commit se acepta",
+     [('        if obj.get("type") != "commit" or not (isinstance(obj.get("sha"), str) and RX_SHA_MIN.fullmatch(obj["sha"])):', "        if False:")],
+     [TA + "test_api_rota_o_tag_inexistente_es_negativa"]),
+    ("tag-apunta", "la negativa no trae los comandos para borrar",
+     [('"`git push origin :refs/tags/%s`." % (t, t))', '"." % (t,))')],
+     [TA + "test_un_tag_en_otro_sha_es_negativa_con_los_comandos_para_borrarlo"]),
+    # --- wait-for-ci.sh (el mecanismo de archivo extra: se muta el .sh y los tests lo leen de WAIT_FOR_CI)
+    ("wait-for-ci", "un rc desconocido se reintenta",
+     [('        *)\n            echo "jobs-del-run salió con $rc, que no es un rc que conozca — NO se publica: $ultimo" >&2\n            exit 1\n            ;;', "        *)\n            ;;")],
+     [EC + "test_un_rc_desconocido_es_negativa_y_no_reintento"], "espera"),
+    ("wait-for-ci", "la negativa definitiva se reintenta",
+     [('        11)\n            echo "$ultimo" >&2\n            echo "negativa definitiva sobre $SHA — NO se publica" >&2\n            exit 1\n            ;;', "        11)\n            ;;")],
+     [EC + "test_una_negativa_definitiva_sale_1_sin_seguir_esperando"], "espera"),
+    ("wait-for-ci", "el techo no corta",
+     [('    if [ "$(date +%s)" -ge "$deadline" ]; then', "    if false; then")],
+     [EC + "test_techo_vencido_es_negativa_que_nombra_la_celda_y_la_salida"], "espera"),
+    ("wait-for-ci", "el techo vence sin decir qué celda faltaba",
+     [('        echo "último estado: $ultimo" >&2\n', "")],
+     [EC + "test_techo_vencido_es_negativa_que_nombra_la_celda_y_la_salida"], "espera"),
+    ("wait-for-ci", "el JSON no se deja donde lo lee `probada`",
+     [('--salida "$SALIDA" 2>&1', "--salida /dev/null 2>&1")],
+     [EC + "test_espera_y_sale_0_cuando_el_run_termina_dejando_el_json"], "espera"),
+    ("wait-for-ci", "un «todavía no» sale como negativa",
+     [("        10)\n            ;;", "        10)\n            exit 1\n            ;;")],
+     [EC + "test_espera_y_sale_0_cuando_el_run_termina_dejando_el_json"], "espera"),
+    ("wait-for-ci", "sin argumentos espera igual",
+     [('SALIDA="${2:?uso: scripts/wait-for-ci.sh <commit-sha> <archivo-de-jobs>}"', 'SALIDA="${2:-/dev/null}"')],
+     [EC + "test_sin_argumentos_es_uso_incorrecto"], "espera"),
 ]
 
 
@@ -390,6 +685,7 @@ def verificar_nombres(modulo):
 def correr(script, tests, extra_env=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GATE_ATTESTATION=script, PYTHONDONTWRITEBYTECODE="1")
+    env.update(extra_env or {})
     cmd = [sys.executable, TESTS] + tests
     try:
         p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=TIMEOUT)
@@ -399,12 +695,14 @@ def correr(script, tests, extra_env=None):
 
 
 def mutar(tmp, i, mutante):
-    guarda, nombre, sustituciones, tests = mutante
-    texto = original = open(SCRIPT, encoding="utf-8").read()
+    guarda, nombre, sustituciones, tests = mutante[:4]
+    clave = mutante[4] if len(mutante) > 4 else "script"
+    origen = ARCHIVOS[clave]
+    texto = original = open(origen, encoding="utf-8").read()
     for ancla, reemplazo in sustituciones:
         if texto.count(ancla) != 1:
-            raise ErrorDelCorredor("mutante «%s»: el ancla %r aparece %d veces en gate-attestation.py (se espera 1)"
-                                   % (nombre, ancla, texto.count(ancla)))
+            raise ErrorDelCorredor("mutante «%s»: el ancla %r aparece %d veces en %s (se espera 1)"
+                                   % (nombre, ancla, texto.count(ancla), os.path.basename(origen)))
         texto = texto.replace(ancla, reemplazo)
     if texto == original:
         raise ErrorDelCorredor("mutante «%s»: no cambió nada" % nombre)
@@ -412,10 +710,10 @@ def mutar(tmp, i, mutante):
         raise ErrorDelCorredor("mutante «%s»: sin tests que lo cacen" % nombre)
     destino = os.path.join(tmp, "m%02d" % i)
     os.makedirs(destino)
-    ruta = os.path.join(destino, "gate-attestation.py")
+    ruta = os.path.join(destino, os.path.basename(origen))
     with open(ruta, "w", encoding="utf-8") as f:
         f.write(texto)
-    rc, salida = correr(ruta, tests)
+    rc, salida = correr(ruta, tests) if clave == "script" else correr(SCRIPT, tests, {"WAIT_FOR_CI": ruta})
     cayeron = sorted({m.group(1) for m in re.finditer(r"^(?:FAIL|ERROR): (\w+) \(", salida, re.M)})
     nombres_cortos = {t.split(".")[-1]: t for t in tests}
     caen = [nombres_cortos[c] for c in cayeron if c in nombres_cortos]
@@ -455,7 +753,7 @@ def main(argv):
                     return 2
         print("\n| guarda | mutante | test que cae |\n|---|---|---|")
         sobrevivientes = []
-        for (guarda, nombre, _s, _t), caen in zip(mutantes, resultados):
+        for (guarda, nombre, *_), caen in zip(mutantes, resultados):
             print("| %s | %s | %s |" % (guarda, nombre, ", ".join(caen) if caen else "NINGUNO (sobrevivió)"))
             if not caen:
                 sobrevivientes.append(nombre)

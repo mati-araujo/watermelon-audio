@@ -1010,7 +1010,7 @@ def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None):
     clases = {k for c in mal for k in res[c]["clase"]}
     out = ["NO probada para un release: %s (%d de 8 celdas sin probar)" % (s[:12], len(mal))]
     if "entorno" in clases or "sin-salida" in clases:
-        out.append("  todas las celdas: %s" % _seguro(res[mal[0]]["motivo"]))
+        out.append("  las ocho celdas (%s): %s" % (", ".join(mal), _seguro(res[mal[0]]["motivo"])))
     else:
         out += ["  - %s: %s" % (c, _seguro(res[c]["motivo"])) for c in mal]
     if "sin-salida" in clases:

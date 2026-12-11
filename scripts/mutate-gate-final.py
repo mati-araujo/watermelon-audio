@@ -954,6 +954,48 @@ MUTANTES_CI = [
 ]
 MUTANTES += MUTANTES_CI
 
+# --- el PR de release informa «probada para un release» (AC-074.10): informa y no bloquea
+RE = "TestVeredictoRelease."
+
+
+def R_(*n): return [RE + x for x in n]
+
+
+MUTANTES_RELEASE = [
+    ("release", "informa también sin release=true",
+     [('    if salidas.get("filtro") == "decidido" and salidas.get("release") == "true":', "    if True:")],
+     R_("test_sin_release_o_sin_filtro_decidido_no_llama_a_la_funcion")),
+    ("release", "informa también con el filtro sin decidir",
+     [('    if salidas.get("filtro") == "decidido" and salidas.get("release") == "true":', '    if salidas.get("release") == "true":')],
+     R_("test_sin_release_o_sin_filtro_decidido_no_llama_a_la_funcion")),
+    ("release", "nunca informa",
+     [('    if salidas.get("filtro") == "decidido" and salidas.get("release") == "true":', "    if False:")],
+     R_("test_en_un_release_decidido_informa_con_la_funcion_y_sigue_en_sombra",
+        "test_en_push_tambien_informa")),
+    ("release", "un NO de la función cambia el rc del veredicto",
+     [('    return 1 if ev["contradicciones"] else 0', '    return 1 if ev["contradicciones"] or "| NO |" in md else 0')],
+     R_("test_el_rc_no_cambia_con_lo_que_diga_la_funcion")),
+    ("release", "no le pasa los jobs del PR a la función",
+     [('json.dump({"jobs": {c: r for c, r in resultados.items() if c in CELDAS}}, f)', 'json.dump({"jobs": {}}, f)')],
+     R_("test_le_pasa_a_la_funcion_los_resultados_de_los_jobs_del_pr")),
+    ("release", "una salida truncada se lee como las ocho probadas",
+     [('    if [f[0] for f in filas] != list(CELDAS) or any(len(f) != 5 or f[1] not in ("ok", "no") for f in filas):', "    if False:")],
+     R_("test_si_la_funcion_no_se_puede_leer_lo_dice_y_no_inventa_un_veredicto")),
+    ("release", "un rc de uso de la función se toma por veredicto",
+     [("    if p.returncode not in (0, 1):", "    if False:")],
+     R_("test_si_la_funcion_no_se_puede_leer_lo_dice_y_no_inventa_un_veredicto")),
+    ("release", "el motivo de la función llega sin sanear",
+     [('sanear_texto(f, 60), sanear_texto(m)) for c, ok, f, m in r]', 'f, m) for c, ok, f, m in r]')],
+     R_("test_lo_ajeno_se_sanea_en_el_resumen")),
+    ("release", "un `::` al inicio de línea sobrevive al saneo",
+     [('    return re.sub(r":{2,}", ":", sanear(valor, largo, PERMITIDOS_TEXTO))', "    return sanear(valor, largo, PERMITIDOS_TEXTO)")],
+     R_("test_lo_ajeno_se_sanea_en_el_resumen")),
+    ("release", "el saneo del motivo come la puntuación legible",
+     [("PERMITIDOS_TEXTO = PERMITIDOS + \":;()'\"", "PERMITIDOS_TEXTO = PERMITIDOS")],
+     R_("test_el_motivo_conserva_la_puntuacion_legible")),
+]
+MUTANTES += MUTANTES_RELEASE
+
 
 def cargar_tests():
     spec = importlib.util.spec_from_file_location("test_gate_final", TESTS)
