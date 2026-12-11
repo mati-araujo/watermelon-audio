@@ -1021,7 +1021,7 @@ sim_reintentable() {
     elif [ "$rc" -eq 124 ]; then
         return 0
     elif [ "$rc" -ge 128 ]; then
-        SIM_MOTIVO="el paso murio por la señal $(( rc - 128 )) (rc=$rc) sin que venciera su timeout: no es un simulador que no responde"
+        SIM_MOTIVO="el paso termino con rc=$rc (puede ser la señal $(( rc - 128 ))) sin que venciera su timeout: no es un simulador que no responde"
     elif sim_no_responde "$log"; then
         return 0
     else

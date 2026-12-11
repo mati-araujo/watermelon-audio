@@ -29,7 +29,8 @@
 #
 # Una acción del plan es "ok", "fail", "rc:N", "hang" (se cuelga hasta que lo maten y anota su
 # pid), "sh:COMANDO" (corre el comando en el clon y sale 0), "falla:TEXTO" (imprime TEXTO y sale 1: lo que dice el log de
-# un paso que falla) o "texto-y-hang:TEXTO" (lo imprime y se cuelga); la última se repite. Sólo para `xcrun simctl create`:
+# un paso que falla) "texto-y-hang:TEXTO" (lo imprime y se cuelga) o "senal:NOMBRE[:TEXTO]" (imprime TEXTO y se mata con esa señal;
+# los tests usan KILL, rc 137, porque SEGV deja crash reports reales en el sistema); la última se repite. Sólo para `xcrun simctl create`:
 # "crea-y-cuelga" (lo crea y se cuelga antes de imprimir el UDID) y "tarde:N" (se cuelga y N segundos después otro
 # proceso, huérfano, lo crea: CoreSimulator terminando cuando el cliente ya murió). La CLAVE es la
 # del stub: "gradlew", "build-ios.sh", "build-harness.sh", "run-cpp-tests.sh", "windows-cross/check.py",
@@ -150,7 +151,6 @@ def ejecutar(acc):
         nombre, _, texto = acc[6:].partition(":")
         if texto:
             print(texto, file=sys.stderr, flush=True)
-        signal.signal(getattr(signal, "SIG" + nombre), signal.SIG_DFL)
         os.kill(os.getpid(), getattr(signal, "SIG" + nombre))
         time.sleep(30)
     if acc.startswith("sh:"):
@@ -1062,35 +1062,35 @@ class TestSimuladorPropio(Base):
         self.assertEqual(2, len(self._corridas_del_test(c)))
 
     def test_una_muerte_por_senal_que_el_watcher_no_causo_es_rojo_sin_reintento_AC_074_12(self):
-        # AC-074.12. Atrapa: tomar todo rc >= 128 por timeout (lo que hacía run_with_timeout): un 139 de gradlew a los 0 s
+        # AC-074.12. Atrapa: tomar todo rc >= 128 por timeout (lo que hacía run_with_timeout): un 137 de gradlew a los 0 s
         # se reintentaba y el gate podía salir 0.
-        self._una_falla_sin_reintento("senal:SEGV", "murio por la señal 11 (rc=139)")
+        self._una_falla_sin_reintento("senal:KILL", "rc=137 (puede ser la señal 9)")
 
     def test_una_muerte_por_senal_con_una_firma_de_coresimulator_en_el_log_sigue_roja_AC_074_12(self):
-        # AC-074.12. Atrapa: mirar la firma antes que la señal: un 139 con ruido de CoreSimulator en el log se reintentaría.
-        self._una_falla_sin_reintento("senal:SEGV:" + FIRMAS_DE_CORESIMULATOR[0], "murio por la señal 11 (rc=139)")
+        # AC-074.12. Atrapa: mirar la firma antes que la señal: un 137 con ruido de CoreSimulator en el log se reintentaría.
+        self._una_falla_sin_reintento("senal:KILL:" + FIRMAS_DE_CORESIMULATOR[0], "rc=137 (puede ser la señal 9)")
 
     def test_el_harness_muerto_por_senal_es_rojo_sin_reintento_AC_074_12(self):
         # AC-074.12. Atrapa: lo mismo en build-harness.sh, el otro paso de simulador.
         c = self.clon()
-        c.plan("build-harness.sh", "", "senal:SEGV", "ok")
+        c.plan("build-harness.sh", "", "senal:KILL", "ok")
         r = c.correr("--only", "ios")
         self.assertNotEqual(0, r.rc, r.salida[-2500:])
-        self.assertIn("murio por la señal 11 (rc=139)", r.salida)
+        self.assertIn("rc=137 (puede ser la señal 9)", r.salida)
         self.assertEqual(1, len(c.llamadas("build-harness.sh")))
         self.assertNotIn("venció el timeout", r.salida)
 
     def test_la_marca_del_timeout_no_sobrevive_al_intento_AC_074_12(self):
         # AC-074.12. Atrapa: una marca que pasa de un intento al otro: el timeout del primero haría de 124 a la señal
-        # (139) del reintento, que es la que el gate tiene que ver tal cual.
+        # (137) del reintento, que es la que el gate tiene que ver tal cual.
         c = self.clon()
         c.techos(paso=4)
-        c.plan("gradlew", "iosSimulatorArm64Test", "hang", "senal:SEGV")
+        c.plan("gradlew", "iosSimulatorArm64Test", "hang", "senal:KILL")
         r = c.correr("--only", "ios")
         self.assertNotEqual(0, r.rc, r.salida[-2500:])
         self.assertEqual(2, len(self._corridas_del_test(c)))
         self.assertEqual(1, r.salida.count("venció el timeout de 4s"), r.salida[-2500:])
-        self.assertIn("rc=139", r.salida)
+        self.assertIn("rc=137", r.salida)
 
     def test_el_harness_con_una_falla_sin_firma_no_reintenta_AC_074_12(self):
         c = self.clon()

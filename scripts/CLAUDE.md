@@ -40,7 +40,7 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 
 - `run_with_timeout` devuelve 124 sólo si su watcher dejó la marca (`$WORK_DIR/marca-timeout.<pid>`, propia del
   intento: se borra antes y después, el paso no sabe dónde está) antes de matar. Una muerte por señal que el paso se
-  buscó (un 139 de gradlew a los 0 s) conserva su rc: en un paso de simulador es rojo sin reintento, con su motivo.
+  buscó (un 137 o 139 de gradlew a los 0 s) conserva su rc: en un paso de simulador es rojo sin reintento, con su motivo.
 
 ## Sanitizers y nativo
 
