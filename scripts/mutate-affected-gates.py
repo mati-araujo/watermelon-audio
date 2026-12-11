@@ -13,6 +13,12 @@
 #   - si un mutante sobrevive: lo nombra y sale rc 1
 # Sólo stdlib; no toca el repo. Lo corre el job `lints` (AC-074.14).
 #
+# «No evaluable acá»: fuera de macOS los tests de `--trazar` (`log stream`, `sandbox-exec`) se saltean. Un mutante
+# cuyos tests nombrados se saltearon TODOS en la corrida sin mutar (unittest los reportó skipped) no es ni rojo ni
+# sobreviviente: se informa aparte, con su cuenta y su motivo. En macOS un test salteado sigue contando como
+# sobreviviente. Tope: ese conjunto tiene que ser EXACTAMENTE el de los mutantes cuyos tests están marcados en
+# test-affected-gates.py con `skipUnless(... sys.platform == "darwin" ...)`; un skip nuevo no esconde mutantes (rc 2).
+#
 # `--con-gradle` agrega el mutante de D19, que SÍ toca el repo (un archivo, restaurado
 # en un `finally` y verificado con `git diff --quiet`) y necesita Gradle y los build
 # dirs de iOS: saca `**/*.md` del `exclude` de buildIosNativeLib y exige que
@@ -20,7 +26,9 @@
 # ============================================================================
 import concurrent.futures
 import json
+import ast
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +36,7 @@ import tempfile
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 ARCHIVOS = ("affected-gates.py", "touches-native.sh", "test-affected-gates.py",
-            "test-touches-native.sh", "affected-gates-banco.json")
+            "test-touches-native.sh", "affected-gates-banco.json", "mutate-affected-gates.py")
 FILTRO, VISTA = "affected-gates.py", "touches-native.sh"
 SH = "test-touches-native.sh"
 TIMEOUT = 900
@@ -47,6 +55,7 @@ def nunca(nombre):
 
 
 AUDITA = "TestAuditoria."
+PERFIL = "TestPerfilDeTraza.test_ningun_archivo_trackeado_cae_bajo_una_exclusion_del_perfil"
 LECTURAS = "TestTablaRutaCeldas.test_lo_que_se_lee_en_corrida_lo_da_la_tabla_para_cada_celda_que_declara"
 
 
@@ -360,6 +369,10 @@ MUTANTES = [
     stream("el perfil excluye también un archivo que se llama como una carpeta ignorada",
            '(require-not (regex #"^%s/(.*/)?(%s)/"))', '(require-not (regex #"^%s/(.*/)?(%s)(/|$)"))',
            ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado"]),
+    ("--trazar ve las lecturas con `log stream` (D49)", "el perfil excluye una carpeta trackeada (scripts)", FILTRO,
+     [('CARPETAS_IGNORADAS = ("build", ', 'CARPETAS_IGNORADAS = ("build", "scripts", ')], [PERFIL]),
+    ("--trazar ve las lecturas con `log stream` (D49)", "el perfil excluye `.git` sin la barra (se lleva .github/)", FILTRO,
+     [('(require-not (regex #"^%s/\\\\.git/"))))', '(require-not (regex #"^%s/\\\\.git"))))')], [PERFIL]),
     stream("la carpeta build ya no es ignorada",
            'CARPETAS_IGNORADAS = ("build", ', 'CARPETAS_IGNORADAS = (',
            ["test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_sigue_en_file_read_estrella",
@@ -476,6 +489,54 @@ def anclas_rotas():
     return rotas
 
 
+def salteado(rc, salida):
+    """True si unittest reportó que el único test de la corrida se saltó (fail-closed: cualquier otra cosa es no)."""
+    return (rc == 0 and re.search(r"^Ran 1 test in ", salida, re.M) is not None
+            and re.search(r"^OK \(skipped=1\)\s*$", salida, re.M) is not None)
+
+
+def motivo_del_skip(salida):
+    m = re.search(r"skipped '([^']*)'", salida)
+    return m.group(1) if m else "sin motivo"
+
+
+def tests_solo_macos(archivo):
+    """Los `Clase.test` de `archivo` cuyo decorador condiciona a `sys.platform == "darwin"`."""
+    with open(archivo, encoding="utf-8") as f:
+        arbol = ast.parse(f.read())
+    marcados = set()
+    for c in arbol.body:
+        if not isinstance(c, ast.ClassDef):
+            continue
+        for f in c.body:
+            if isinstance(f, ast.FunctionDef) and any(
+                    "skip" in ast.unparse(d) and "darwin" in ast.unparse(d) for d in f.decorator_list):
+                marcados.add("%s.%s" % (c.name, f.name))
+    return marcados
+
+
+def no_evaluables(mutantes, previos, plataforma):
+    """{nombre: motivo} de los mutantes que esta plataforma no puede evaluar: fuera de macOS y con TODOS sus tests
+    nombrados saltados en la corrida sin mutar. `previos`: {test: (rc, salida)}."""
+    if plataforma == "darwin":
+        return {}
+    res = {}
+    for _g, nombre, _a, _c, tests in mutantes:
+        runs = [previos.get(t) for t in tests]
+        if tests and all(r is not None and salteado(*r) for r in runs):
+            res[nombre] = ", ".join(sorted({motivo_del_skip(r[1]) for r in runs}))
+    return res
+
+
+def tope(mutantes, no_eval, marcados):
+    """Mensaje de error si lo no evaluable no es exactamente lo marcado como sólo-macOS; None si coincide."""
+    esperados = {n for _g, n, _a, _c, tests in mutantes if tests and all(t in marcados for t in tests)}
+    if set(no_eval) == esperados:
+        return None
+    return "no evaluables %d != %d mutantes marcados sólo-macOS; de más: %s; de menos: %s" % (
+        len(no_eval), len(esperados), sorted(set(no_eval) - esperados), sorted(esperados - set(no_eval)))
+
+
 def mutar(tmp, i, mutante):
     guarda, nombre, archivo, sustituciones, tests = mutante
     destino = os.path.join(tmp, "m%02d" % i, "scripts")
@@ -528,6 +589,14 @@ def main(argv):
             return 2
         print("sin mutar: test-affected-gates.py, %s y %d tests nombrados, verdes" % (SH, len(especificos)))
 
+        no_eval = no_evaluables(mutantes, {t: r for t, r in previos if t}, sys.platform)
+        if sys.platform != "darwin":
+            error = tope(mutantes, no_eval, tests_solo_macos(os.path.join(AQUI, "test-affected-gates.py")))
+            if error:
+                print("ERROR del corredor: %s" % error, file=sys.stderr)
+                return 2
+        mutantes = [m for m in mutantes if m[1] not in no_eval]
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             futuros = [ex.submit(mutar, tmp, i, m) for i, m in enumerate(mutantes)]
             resultados = []
@@ -556,8 +625,12 @@ def main(argv):
                   "| %s | %s | NINGUNO (sobrevivió) |" % (GUARDA_D19, NOMBRE_D19))
             if not cae:
                 sobrevivientes.append(NOMBRE_D19)
-        print("\n%d mutantes, %d rojos, %d sobrevivieron" % (
-            total, total - len(sobrevivientes), len(sobrevivientes)))
+        if no_eval:
+            print("\nno evaluables acá (%s): %d, sus tests se saltearon todos" % (sys.platform, len(no_eval)))
+            for nombre, motivo in sorted(no_eval.items()):
+                print("  - %s [%s]" % (nombre, motivo))
+        print("\n%d mutantes, %d rojos, %d no evaluables acá, %d sobrevivieron" % (
+            total, total - len(sobrevivientes), len(no_eval), len(sobrevivientes)))
         for nombre in sobrevivientes:
             print("SOBREVIVIÓ: %s" % nombre, file=sys.stderr)
         return 1 if sobrevivientes else 0

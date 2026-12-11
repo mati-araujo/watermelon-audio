@@ -27,6 +27,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -2104,6 +2105,107 @@ while True:
         r.escribir("forzado.dat", "uno\n")
         r.escribir("ignorado.dat", "x\n")
         self.assertEqual(m.huella_arbol(r.d), h0, "lo ignorado y no trackeado no cuenta")
+
+
+class TestPerfilDeTraza(unittest.TestCase):
+    """AC-074.2 (D60): lo que el perfil de `--trazar` deja de registrar. Corre también fuera de macOS: sólo lee el texto
+    del perfil y la lista de archivos trackeados."""
+
+    def test_ningun_archivo_trackeado_cae_bajo_una_exclusion_del_perfil(self):
+        # AC-074.2. Atrapa: una exclusión que tapa una carpeta trackeada (`scripts`, o `.git` sin la barra, que se lleva
+        # `.github/`): la traza no vería sus lecturas y la auditoría daría verde sin haberlas contrastado.
+        raiz = os.path.realpath(REPO_REAL)
+        perfil = modulo().perfil_de_traza(raiz)
+        regex = [re.compile(r.replace('\\"', '"')) for r in re.findall(r'regex #"((?:[^"\\]|\\.)*)"', perfil)]
+        self.assertGreaterEqual(len(regex), 2, "el perfil ya no excluye por regex: este test quedaría vacío")
+        p = subprocess.run(["git", "-C", raiz, "ls-files", "-z"], env=_env(), capture_output=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        trackeados = [x.decode("utf-8", "surrogateescape") for x in p.stdout.split(b"\0") if x]
+        self.assertGreater(len(trackeados), 100)
+        tapados = sorted(t for t in trackeados if any(r.search(raiz + "/" + t) for r in regex))
+        self.assertEqual(tapados[:5], [], "trackeados bajo una exclusión del perfil (%d)" % len(tapados))
+
+
+class TestCorredorDeMutantes(unittest.TestCase):
+    """AC-074.13: la lógica de «no evaluable acá» de mutate-affected-gates.py. Corre en Linux y en macOS: los tests
+    salteados salen de un módulo falso corrido con el unittest real, y la plataforma se pasa."""
+
+    FALSO = (
+        "import shutil, sys, unittest\n"
+        "class T(unittest.TestCase):\n"
+        "    @unittest.skip('sólo macOS')\n"
+        "    def test_salta(self): pass\n"
+        "    def test_corre(self): pass\n"
+        "    def test_cae(self): self.fail('x')\n"
+        "    @unittest.skipUnless(sys.platform == 'darwin', 'sólo macOS')\n"
+        "    def test_darwin(self): pass\n"
+        "    @unittest.skipUnless(shutil.which('no-existe'), 'sin la herramienta')\n"
+        "    def test_otro_skip(self): pass\n"
+        "    def test_sin_decorar(self): pass\n")
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("mutate_ag", os.path.join(AQUI, "mutate-affected-gates.py"))
+        cls.mut = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mut)
+        cls.tmp = tempfile.mkdtemp(prefix="wma-mut-falso.")
+        cls.archivo = os.path.join(cls.tmp, "t_falso.py")
+        with open(cls.archivo, "w", encoding="utf-8") as f:
+            f.write(cls.FALSO)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def corrida(self, nombre):
+        p = subprocess.run([sys.executable, "-m", "unittest", "-v", "t_falso.T." + nombre], cwd=self.tmp, env=_env(),
+                           capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout + p.stderr
+
+    def mutante(self, nombre, *tests):
+        return ("g", nombre, "f.py", [], ["T." + t for t in tests])
+
+    def test_un_test_saltado_se_reconoce_y_ninguno_mas_AC_074_13(self):
+        # Atrapa: tomar por «saltado» un test que corrió y pasó o que cayó (un mutante que SÍ corre quedaría fuera).
+        self.assertTrue(self.mut.salteado(*self.corrida("test_salta")))
+        self.assertFalse(self.mut.salteado(*self.corrida("test_corre")))
+        self.assertFalse(self.mut.salteado(*self.corrida("test_cae")))
+        self.assertFalse(self.mut.salteado(*self.corrida("test_noexiste")))
+        self.assertFalse(self.mut.salteado(0, ""))
+        self.assertFalse(self.mut.salteado(1, "Ran 1 test in 0.0s\n\nOK (skipped=1)\n"))
+        self.assertEqual(self.mut.motivo_del_skip(self.corrida("test_salta")[1]), "sólo macOS")
+
+    def previos(self, *nombres):
+        return {"T." + n: self.corrida(n) for n in nombres}
+
+    def test_no_evaluable_es_todo_saltado_y_fuera_de_macos_AC_074_13(self):
+        # Atrapa: dar por no evaluable un mutante con algún test que corrió (esconde un sobreviviente), o hacerlo en
+        # macOS (donde un test salteado es un sobreviviente de verdad).
+        previos = self.previos("test_salta", "test_corre", "test_cae")
+        todos = [self.mutante("A", "test_salta"), self.mutante("B", "test_salta", "test_corre"),
+                 self.mutante("C", "test_corre"), self.mutante("D", "test_cae"),
+                 self.mutante("E", "test_noexiste"), ("g", "F", "f.py", [], [])]
+        self.assertEqual(self.mut.no_evaluables(todos, previos, "linux"), {"A": "sólo macOS"})
+        self.assertEqual(self.mut.no_evaluables(todos, previos, "darwin"), {})
+        self.assertEqual(self.mut.no_evaluables(todos, previos, "win32"), {"A": "sólo macOS"})
+
+    def test_los_marcados_salen_de_los_decoradores_con_darwin_AC_074_13(self):
+        # Atrapa: marcar un skip que no es de plataforma (un `skipUnless` por falta de herramienta) o perder uno.
+        self.assertEqual(self.mut.tests_solo_macos(self.archivo), {"T.test_darwin"})
+        real = self.mut.tests_solo_macos(os.path.join(AQUI, "test-affected-gates.py"))
+        self.assertGreater(len(real), 10)
+        self.assertTrue(all(x.startswith("TestAuditoria.") for x in real), sorted(real))
+
+    def test_el_tope_exige_que_lo_no_evaluable_sea_exactamente_lo_marcado_AC_074_13(self):
+        # Atrapa: un skip nuevo (o un decorador sin `darwin`) que esconde mutantes sin que nadie lo vea, o un marcado
+        # que en realidad corre.
+        mut = [self.mutante("A", "test_salta"), self.mutante("B", "test_corre"), self.mutante("C", "test_darwin")]
+        marcados = {"T.test_salta", "T.test_darwin"}
+        self.assertIsNone(self.mut.tope(mut, {"A": "m", "C": "m"}, marcados))
+        self.assertIn("de más: ['A']", self.mut.tope(mut, {"A": "m", "C": "m"}, {"T.test_darwin"}))
+        self.assertIn("de menos: ['C']", self.mut.tope(mut, {"A": "m"}, marcados))
+        self.assertIn("2 != 1", self.mut.tope([mut[0]], {"A": "m", "B": "m"}, marcados))
+        self.assertIsNone(self.mut.tope(mut, {}, set()))
 
 
 if __name__ == "__main__":
