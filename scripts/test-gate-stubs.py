@@ -727,7 +727,8 @@ exec %s "$@"
     def env(self, **extra):
         e = {k: v for k, v in os.environ.items()
              if k not in ("CI", "WMA_SIMULATOR_UDID", "GATE_VERBOSE", "GATE_TIMINGS_FILE", "TMPDIR",
-                          "WMA_CROSS_PREFIX", "GATE_TIMINGS_DATE", "GATE_TIMINGS_SHA")}
+                          "WMA_CROSS_PREFIX", "GATE_TIMINGS_DATE", "GATE_TIMINGS_SHA",
+                          "WMA_GENERALUSER_SF3", "CTEST_JOBS", "SANITIZE")}
         e.update(PATH=self.bin + os.pathsep + os.environ["PATH"], STUB_STATE=self.estado,
                  STUB_LIB=os.path.join(self.estado, "lib.py"),
                  STUB_PINS=os.path.join(self.raiz, ".github/toolchain-pins.json"),
