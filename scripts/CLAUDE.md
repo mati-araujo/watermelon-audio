@@ -24,10 +24,16 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   lint o test de un script, y los tests y mutantes de los scripts del gate. Las únicas excepciones de `cpp-tests`
   son la suite, el bloque de 32 bits y `check-time-dependence.sh`; la de `gate_guardrails` es
   `check-no-ui-in-library.sh` (Gradle, JDK, SDK y NDK: vive en `build`). Lo exige `test-gate-final.py` (AC-074.14).
+- Lo que decide o informa (`affected-gates.py`, `gate-final.py`, `gate-attestation.py verificar`) corre con `python3 -I`:
+  un `scripts/glob.py` o `json.py` agregado por el PR tapa la stdlib y la guarda no lo ve. `gate-final.py` también
+  lanza el verificador con `-I`. El sha de `actions/checkout` vive sólo en `ci.yml`; tests y mutantes lo leen de ahí.
+- `windows-cross` pasa el script por stdin (`bash -s`): `gate.sh` va con `< /dev/null` y, sin la línea final
+  `WMA_RC=n` en el log, el paso es rojo aunque docker salga 0.
 - El paso `celdas` se prueba corriendo SU `run:` (extraído del YAML) en repos git descartables:
   `python3 scripts/test-gate-final.py`, y `python3 scripts/mutate-gate-final.py` muta el propio `ci.yml`.
 - `check-dep-pins.py` vigila `ci.yml`: todo checkout con `persist-credentials: false`, ningún `pull_request_target`,
-  y ningún dato del PR (`github.event.*`, `needs.*.outputs`, `steps.*.outputs`) adentro de un `run:` (van por `env:`).
+  y ningún dato del PR (`github.event` entero o `.*`, `github.head_ref`, con punto o corchetes, `needs.*.outputs`,
+  `steps.*.outputs`) adentro de un `run:` (van por `env:`).
 
 ## Sanitizers y nativo
 
