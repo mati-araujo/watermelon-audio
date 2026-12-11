@@ -56,17 +56,18 @@ def nunca(nombre):
 
 AUDITA = "TestAuditoria."
 PERFIL = "TestPerfilDeTraza.test_ningun_archivo_trackeado_cae_bajo_una_exclusion_del_perfil"
+PERFIL_REGEX = "TestPerfilDeTraza.test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_deja_lo_trackeable"
 LECTURAS = "TestTablaRutaCeldas.test_lo_que_se_lee_en_corrida_lo_da_la_tabla_para_cada_celda_que_declara"
 
 
 def audit(mutante, ancla, reemplazo, tests):
     return ("auditoría contra inputs reales (AC-074.2)", mutante, FILTRO, [(ancla, reemplazo)],
-            [AUDITA + t for t in tests])
+            [t if t.startswith("Test") else AUDITA + t for t in tests])
 
 
 def stream(mutante, ancla, reemplazo, tests):
     return ("--trazar ve las lecturas con `log stream` (D49)", mutante, FILTRO, [(ancla, reemplazo)],
-            [AUDITA + t for t in tests])
+            [t if t.startswith("Test") else AUDITA + t for t in tests])
 
 
 # (guarda, mutante, archivo, [(ancla, reemplazo)], [tests que lo cazan])
@@ -359,16 +360,16 @@ MUTANTES = [
            ["test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_sigue_en_file_read_estrella"]),
     stream("el perfil reporta el build dir",
            '(require-not (regex #"^%s/(.*/)?(%s)/")) ', '',
-           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado"]),
+           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
     stream("el perfil reporta los objetos de .git",
            ' (require-not (regex #"^%s/\\\\.git/"))', '',
-           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado"]),
+           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
     stream("el perfil excluye también lo que EMPIEZA como una carpeta ignorada (build-logic)",
            '(.*/)?(%s)/"))', '(.*/)?(%s)"))',
-           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado"]),
+           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
     stream("el perfil excluye también un archivo que se llama como una carpeta ignorada",
            '(require-not (regex #"^%s/(.*/)?(%s)/"))', '(require-not (regex #"^%s/(.*/)?(%s)(/|$)"))',
-           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado"]),
+           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
     ("--trazar ve las lecturas con `log stream` (D49)", "el perfil excluye una carpeta trackeada (scripts)", FILTRO,
      [('CARPETAS_IGNORADAS = ("build", ', 'CARPETAS_IGNORADAS = ("build", "scripts", ')], [PERFIL]),
     ("--trazar ve las lecturas con `log stream` (D49)", "el perfil excluye `.git` sin la barra (se lleva .github/)", FILTRO,
@@ -376,10 +377,10 @@ MUTANTES = [
     stream("la carpeta build ya no es ignorada",
            'CARPETAS_IGNORADAS = ("build", ', 'CARPETAS_IGNORADAS = (',
            ["test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_sigue_en_file_read_estrella",
-            "test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado"]),
+            "test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
     stream("la raíz va tal cual a la regex del perfil",
            "    r = _regex_sbpl(raiz)\n", "    r = raiz\n",
-           ["test_una_raiz_con_metacaracteres_de_regex_sigue_angostando"]),
+           ["test_una_raiz_con_metacaracteres_de_regex_sigue_angostando", PERFIL_REGEX]),
     stream("el `log stream` sobrevive a un TERM (el finally no lo mata)",
            "        _matar(proc)\n        _matar(stream)\n        if proc is not None", "        _matar(proc)\n        if proc is not None",
            ["test_ningun_log_stream_queda_vivo_despues_de_un_term"]),

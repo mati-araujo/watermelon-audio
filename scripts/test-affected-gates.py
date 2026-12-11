@@ -2111,12 +2111,16 @@ class TestPerfilDeTraza(unittest.TestCase):
     """AC-074.2 (D60): lo que el perfil de `--trazar` deja de registrar. Corre también fuera de macOS: sólo lee el texto
     del perfil y la lista de archivos trackeados."""
 
+    @staticmethod
+    def _exclusiones(raiz):
+        perfil = modulo().perfil_de_traza(raiz)
+        return [re.compile(r.replace('\\"', '"')) for r in re.findall(r'regex #"((?:[^"\\]|\\.)*)"', perfil)]
+
     def test_ningun_archivo_trackeado_cae_bajo_una_exclusion_del_perfil(self):
         # AC-074.2. Atrapa: una exclusión que tapa una carpeta trackeada (`scripts`, o `.git` sin la barra, que se lleva
         # `.github/`): la traza no vería sus lecturas y la auditoría daría verde sin haberlas contrastado.
         raiz = os.path.realpath(REPO_REAL)
-        perfil = modulo().perfil_de_traza(raiz)
-        regex = [re.compile(r.replace('\\"', '"')) for r in re.findall(r'regex #"((?:[^"\\]|\\.)*)"', perfil)]
+        regex = self._exclusiones(raiz)
         self.assertGreaterEqual(len(regex), 2, "el perfil ya no excluye por regex: este test quedaría vacío")
         p = subprocess.run(["git", "-C", raiz, "ls-files", "-z"], env=_env(), capture_output=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -2124,6 +2128,22 @@ class TestPerfilDeTraza(unittest.TestCase):
         self.assertGreater(len(trackeados), 100)
         tapados = sorted(t for t in trackeados if any(r.search(raiz + "/" + t) for r in regex))
         self.assertEqual(tapados[:5], [], "trackeados bajo una exclusión del perfil (%d)" % len(tapados))
+
+    def test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_deja_lo_trackeable(self):
+        # AC-074.2 (D60). Atrapa: un perfil que vuelve a reportar el build dir o los objetos de `.git` (`log stream`
+        # pierde mensajes), o que se pasa y tapa un nombre parecido: `build-logic/`, un archivo `docs/build`. Es el
+        # mismo caso que el de macOS con `sandbox-exec`, sobre las regex del perfil, y corre también en Linux; las
+        # raíces con metacaracteres de regex tienen que seguir angostando.
+        for raiz in ("/r/repo", "/r/a.b(c)+d[e]"):
+            regex = self._exclusiones(raiz)
+            tapa = lambda ruta: any(r.search(ruta) for r in regex)
+            for rel in ("audio/src/main/cpp/tests/build/ninja.log", "audio/.cxx/x/y.o", "x/build/z.txt", "build/w.txt",
+                        ".gradle/g.bin", ".deps/d", ".bench-build/b", "build-san/s", ".kotlin/k", ".git/objects/ab/cd"):
+                self.assertTrue(tapa(raiz + "/" + rel), "se reporta: %s (raíz %s)" % (rel, raiz))
+            for rel in ("build-logic/s.kts", "buildSrc/b.kt", "docs/build", "x/builder/y.txt", "x/.gradlew", ".github/ci.yml",
+                        ".gitignore", "audio/src/main/cpp/f007.cpp"):
+                self.assertFalse(tapa(raiz + "/" + rel), "se pierde: %s (raíz %s)" % (rel, raiz))
+            self.assertFalse(tapa("/otra" + raiz + "/build/z.txt"), "la regex está anclada a la raíz")
 
 
 class TestCorredorDeMutantes(unittest.TestCase):
