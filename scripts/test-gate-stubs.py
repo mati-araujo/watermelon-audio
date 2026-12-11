@@ -28,11 +28,14 @@
 #   c.date_que_se_cuelga_con_simulador()   # una llamada en primer plano que ningún trap interrumpe, dentro del techo
 #
 # Una acción del plan es "ok", "fail", "rc:N", "hang" (se cuelga hasta que lo maten y anota su
-# pid) o "sh:COMANDO" (corre el comando en el clon y sale 0); la última se repite. Sólo para `xcrun simctl create`:
+# pid), "sh:COMANDO" (corre el comando en el clon y sale 0), "falla:TEXTO" (imprime TEXTO y sale 1: lo que dice el log de
+# un paso que falla) "texto-y-hang:TEXTO" (lo imprime y se cuelga) o "senal:NOMBRE[:TEXTO]" (imprime TEXTO y se mata con esa señal;
+# los tests usan KILL, rc 137, porque SEGV deja crash reports reales en el sistema); la última se repite. Sólo para `xcrun simctl create`:
 # "crea-y-cuelga" (lo crea y se cuelga antes de imprimir el UDID) y "tarde:N" (se cuelga y N segundos después otro
 # proceso, huérfano, lo crea: CoreSimulator terminando cuando el cliente ya murió). La CLAVE es la
 # del stub: "gradlew", "build-ios.sh", "build-harness.sh", "run-cpp-tests.sh", "windows-cross/check.py",
-# "check:<archivo>", "xcrun simctl <subcomando>", "affected-gates:auditar" y "xcodebuild".
+# "check:<archivo>", "xcrun simctl <subcomando>", "affected-gates:auditar", "affected-gates:trazar" (con "rc:4", la traza
+# perdida: el comando salió 0 y no se escribe la traza) y "xcodebuild".
 #
 # Los scripts del clon que NO son caros (gate-digest.py, y build-harness.sh en su propio test) son
 # los reales. `scripts/affected-gates.py` queda envuelto: --auditar y --trazar son del stub (las
@@ -60,6 +63,10 @@ FUENTE = os.environ.get("GATE_STUBS_FUENTE") or REPO
 BAJO_PRUEBA = ("scripts/gate.sh", "scripts/build-harness.sh", "audio/build.gradle.kts", "scripts/gate-attestation.py",
                "scripts/run-cpp-tests.sh", "scripts/test-gate-attestation.py")
 AJENO = "00000000-0000-4000-8000-0000000000AA"
+# Mensajes reales de CoreSimulator.framework (Xcode 26): los que gate.sh toma por «CoreSimulator no responde».
+FIRMAS_DE_CORESIMULATOR = ("CoreSimulatorService connection became invalid", "CoreSimulatorService connection interrupted",
+                           "Unable to connect to CoreSimulatorService", "Failed to load CoreSimulatorService",
+                           "not connected to CoreSimulatorService")
 CELDAS = ("build", "ios", "cpp-tests-macos", "windows-cross")
 CAROS = ("gradlew", "build-ios.sh", "build-harness.sh", "run-cpp-tests.sh", "windows-cross/check.py")
 OCHO = ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "build", "windows-cross", "cpp-tests-macos", "ios")
@@ -74,7 +81,7 @@ if os.path.exists("/bin/bash") and os.path.realpath("/bin/bash") != os.path.real
 # Lo que ejecutan los stubs (se escribe en el estado de cada caso: lib.py)
 # ---------------------------------------------------------------------------
 LIB = r'''
-import contextlib, fcntl, json, os, re, shlex, subprocess, sys, time, uuid
+import contextlib, fcntl, json, os, re, shlex, signal, subprocess, sys, time, uuid
 
 STATE = os.environ["STUB_STATE"]
 
@@ -129,11 +136,23 @@ def ejecutar(acc):
         return 1
     if acc.startswith("rc:"):
         return int(acc[3:])
+    if acc.startswith("falla:"):
+        print(acc[6:], file=sys.stderr)
+        return 1
+    if acc.startswith("texto-y-hang:"):
+        print(acc[13:], file=sys.stderr, flush=True)
+        acc = "hang"
     if acc == "hang":
         with open(os.path.join(STATE, "colgados.pids"), "a") as f:
             f.write("%d\n" % os.getpid())
         while True:
             time.sleep(1)
+    if acc.startswith("senal:"):
+        nombre, _, texto = acc[6:].partition(":")
+        if texto:
+            print(texto, file=sys.stderr, flush=True)
+        os.kill(os.getpid(), getattr(signal, "SIG" + nombre))
+        time.sleep(30)
     if acc.startswith("sh:"):
         subprocess.call(acc[3:], shell=True)
         return 0
@@ -261,6 +280,10 @@ def affected_gates(argv):
     if "--trazar" in argv:
         salida = argv[argv.index("--salida") + 1]
         rc = subprocess.call(argv[argv.index("--") + 1:])
+        if rc == 0:
+            rc = ejecutar(accion("affected-gates:trazar", argv))  # "rc:4": la traza perdida
+            if rc != 0:
+                return rc
         token = uuid.uuid4().hex
         with open(salida, "w") as f:
             f.write("# traza falsa\n%s\n" % token)
@@ -704,7 +727,8 @@ exec %s "$@"
     def env(self, **extra):
         e = {k: v for k, v in os.environ.items()
              if k not in ("CI", "WMA_SIMULATOR_UDID", "GATE_VERBOSE", "GATE_TIMINGS_FILE", "TMPDIR",
-                          "WMA_CROSS_PREFIX", "GATE_TIMINGS_DATE", "GATE_TIMINGS_SHA")}
+                          "WMA_CROSS_PREFIX", "GATE_TIMINGS_DATE", "GATE_TIMINGS_SHA",
+                          "WMA_GENERALUSER_SF3", "CTEST_JOBS", "SANITIZE")}
         e.update(PATH=self.bin + os.pathsep + os.environ["PATH"], STUB_STATE=self.estado,
                  STUB_LIB=os.path.join(self.estado, "lib.py"),
                  STUB_PINS=os.path.join(self.raiz, ".github/toolchain-pins.json"),
@@ -925,7 +949,7 @@ class TestSimuladorPropio(Base):
 
     def test_reintento_con_simulador_nuevo_AC_074_12(self):
         c = self.clon()
-        c.plan("gradlew", "iosSimulatorArm64Test", "fail", "ok")
+        c.plan("gradlew", "iosSimulatorArm64Test", "falla:" + FIRMAS_DE_CORESIMULATOR[0], "ok")
         r = c.correr("--only", "ios")
         self.assertEqual(0, r.rc, r.salida[-3000:])
         self.verificar_aislamiento(c)
@@ -939,6 +963,143 @@ class TestSimuladorPropio(Base):
         self.assertEqual(["-Pwma.simulatorUdid=" + u1, "-Pwma.simulatorUdid=" + u2], [a[-1] for a in tests])
         harness = [l["udid_env"] for l in c.llamadas("build-harness.sh")]
         self.assertEqual([u2], harness, "el harness tiene que usar el simulador del reintento")
+
+    # --- AC-074.12: el reintento sólo tapa la falla del simulador, nunca un test
+    def _una_falla_sin_reintento(self, accion, motivo, **opciones):
+        c = self.clon()
+        if opciones.get("log_viejo"):
+            _escribir(os.path.join(c.tmp, "wma-gate-ios-sim-test.log"), opciones["log_viejo"] + "\n", 0o644)
+        if opciones.get("techo"):
+            c.techos(paso=opciones["techo"])
+        c.plan("gradlew", "iosSimulatorArm64Test", accion, "ok")
+        r = c.correr("--only", "ios", env=c.env(**opciones.get("env", {})))
+        self.assertNotEqual(0, r.rc, "un reintento tapó la falla:\n" + r.salida[-2500:])
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertIn("sin reintento: ", r.salida)
+        self.assertIn(motivo, r.salida, "el mensaje no dice por qué no reintentó")
+        self.assertEqual(1, len(self._corridas_del_test(c)), "gradle corrió el test más de una vez")
+        self.assertEqual(1, len(c.creados()), "se creó un segundo simulador para reintentar")
+        self.verificar_aislamiento(c)
+        for pid in c.colgados():
+            self.assertFalse(vivo(pid))
+
+    @staticmethod
+    def _corridas_del_test(c):
+        return [l for l in c.llamadas("gradlew") if any("iosSimulatorArm64Test" in a for a in l["argv"])]
+
+    def test_un_test_fallado_es_rojo_sin_reintento_en_cada_formato_de_gradle_AC_074_12(self):
+        # AC-074.12. Atrapa: el reintento que convierte un test inestable en verde. Los formatos son los de un log
+        # real de `:audio:iosSimulatorArm64Test` (runner de Kotlin/Native bajo Gradle).
+        formatos = {
+            "kotlin-native": "com.example.audio.EngineTest.pausaCancelada[iosSimulatorArm64] FAILED\n    kotlin.AssertionError at null:-1",
+            "jvm": "EngineTest > pausaCancelada FAILED\n    java.lang.AssertionError",
+            "cuenta": "324 tests completed, 1 failed",
+            "reporte": "> There were failing tests. See the report at: file:///x/index.html",
+            "gtest": "[  FAILED  ] Suite.caso (3 ms)",
+        }
+        for nombre, texto in formatos.items():
+            with self.subTest(formato=nombre):
+                self._una_falla_sin_reintento("falla:" + texto, "corrieron tests y alguno fallo")
+
+    def test_un_test_fallado_con_una_firma_de_coresimulator_en_el_log_sigue_siendo_rojo_AC_074_12(self):
+        # AC-074.12. Atrapa: mirar la firma antes que el test fallado: un test rojo que además dejó un mensaje de
+        # CoreSimulator en el log se reintentaría.
+        self._una_falla_sin_reintento("falla:%s\n324 tests completed, 1 failed" % FIRMAS_DE_CORESIMULATOR[0],
+                                      "corrieron tests y alguno fallo")
+
+    def test_un_timeout_con_un_test_ya_fallado_en_el_log_es_rojo_sin_reintento_AC_074_12(self):
+        self._una_falla_sin_reintento("texto-y-hang:324 tests completed, 1 failed", "corrieron tests y alguno fallo", techo=4)
+
+    def test_una_falla_que_no_se_reconoce_es_rojo_sin_reintento_AC_074_12(self):
+        # AC-074.12. Atrapa: reintentar todo rc != 0 (lo que hacía): cualquier falla se tapaba con un segundo intento.
+        self._una_falla_sin_reintento("fail", "no es un timeout ni una firma conocida")
+        self._una_falla_sin_reintento("falla:error: algo que nadie vio nunca", "rc=1")
+
+    def test_con_gate_verbose_no_hay_log_y_no_se_reintenta_AC_074_12(self):
+        # AC-074.12. Atrapa: reintentar sin poder mirar el log (con GATE_VERBOSE el paso no lo escribe).
+        # Con un log viejo de otra corrida, que es lo que haría creer que hay algo que mirar.
+        self._una_falla_sin_reintento("falla:" + FIRMAS_DE_CORESIMULATOR[0], "no hay log de este intento", env={"GATE_VERBOSE": "1"},
+                                      log_viejo=FIRMAS_DE_CORESIMULATOR[0])
+
+    def test_la_falla_de_la_tarea_de_un_simulador_colgado_se_reintenta_AC_074_12(self):
+        # AC-074.12. Atrapa: tomar el `> Task :audio:iosSimulatorArm64Test FAILED` por un test fallado: lo imprime Gradle
+        # con cualquier falla de la tarea, también la de un simulador que no responde, y ahí el reintento es el correcto.
+        c = self.clon()
+        c.plan("gradlew", "iosSimulatorArm64Test",
+               "falla:> Task :audio:iosSimulatorArm64Test FAILED\n%s\nBUILD FAILED in 47s" % FIRMAS_DE_CORESIMULATOR[0], "ok")
+        r = c.correr("--only", "ios")
+        self.assertEqual(0, r.rc, r.salida[-2500:])
+        self.assertEqual(2, len(self._corridas_del_test(c)))
+
+    def test_cada_firma_de_coresimulator_reintenta_AC_074_12(self):
+        for firma in FIRMAS_DE_CORESIMULATOR:
+            with self.subTest(firma=firma):
+                c = self.clon()
+                c.plan("gradlew", "iosSimulatorArm64Test", "falla:error: %s (%s)" % (firma, "detalle"), "ok")
+                r = c.correr("--only", "ios")
+                self.assertEqual(0, r.rc, r.salida[-2500:])
+                self.assertEqual(2, len(self._corridas_del_test(c)))
+                self.verificar_aislamiento(c)
+
+    def test_el_timeout_del_paso_reintenta_aunque_el_log_este_vacio_AC_074_12(self):
+        # AC-074.12. Atrapa: exigir una firma también al timeout: un paso colgado no escribe nada.
+        c = self.clon()
+        c.techos(paso=4)
+        c.plan("gradlew", "iosSimulatorArm64Test", "hang", "ok")
+        r = c.correr("--only", "ios")
+        self.assertEqual(0, r.rc, r.salida[-2500:])
+        self.assertEqual(2, len(self._corridas_del_test(c)))
+
+    def test_el_log_que_se_mira_es_el_del_intento_y_no_uno_viejo_AC_074_12(self):
+        # AC-074.12. Atrapa: mirar un log de una corrida anterior con el mismo nombre (un test fallado de ayer
+        # impediría el reintento de hoy), o no mirar el del intento.
+        c = self.clon()
+        c.techos(paso=4)
+        viejo = os.path.join(c.tmp, "wma-gate-ios-sim-test.log")
+        _escribir(viejo, "324 tests completed, 1 failed\n", 0o644)
+        c.plan("gradlew", "iosSimulatorArm64Test", "hang", "ok")
+        r = c.correr("--only", "ios")
+        self.assertEqual(0, r.rc, r.salida[-2500:])
+        self.assertEqual(2, len(self._corridas_del_test(c)))
+
+    def test_una_muerte_por_senal_que_el_watcher_no_causo_es_rojo_sin_reintento_AC_074_12(self):
+        # AC-074.12. Atrapa: tomar todo rc >= 128 por timeout (lo que hacía run_with_timeout): un 137 de gradlew a los 0 s
+        # se reintentaba y el gate podía salir 0.
+        self._una_falla_sin_reintento("senal:KILL", "rc=137 (puede ser la señal 9)")
+
+    def test_una_muerte_por_senal_con_una_firma_de_coresimulator_en_el_log_sigue_roja_AC_074_12(self):
+        # AC-074.12. Atrapa: mirar la firma antes que la señal: un 137 con ruido de CoreSimulator en el log se reintentaría.
+        self._una_falla_sin_reintento("senal:KILL:" + FIRMAS_DE_CORESIMULATOR[0], "rc=137 (puede ser la señal 9)")
+
+    def test_el_harness_muerto_por_senal_es_rojo_sin_reintento_AC_074_12(self):
+        # AC-074.12. Atrapa: lo mismo en build-harness.sh, el otro paso de simulador.
+        c = self.clon()
+        c.plan("build-harness.sh", "", "senal:KILL", "ok")
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc, r.salida[-2500:])
+        self.assertIn("rc=137 (puede ser la señal 9)", r.salida)
+        self.assertEqual(1, len(c.llamadas("build-harness.sh")))
+        self.assertNotIn("venció el timeout", r.salida)
+
+    def test_la_marca_del_timeout_no_sobrevive_al_intento_AC_074_12(self):
+        # AC-074.12. Atrapa: una marca que pasa de un intento al otro: el timeout del primero haría de 124 a la señal
+        # (137) del reintento, que es la que el gate tiene que ver tal cual.
+        c = self.clon()
+        c.techos(paso=4)
+        c.plan("gradlew", "iosSimulatorArm64Test", "hang", "senal:KILL")
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc, r.salida[-2500:])
+        self.assertEqual(2, len(self._corridas_del_test(c)))
+        self.assertEqual(1, r.salida.count("venció el timeout de 4s"), r.salida[-2500:])
+        self.assertIn("rc=137", r.salida)
+
+    def test_el_harness_con_una_falla_sin_firma_no_reintenta_AC_074_12(self):
+        c = self.clon()
+        c.plan("build-harness.sh", "", "fail", "ok")
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("sin reintento: ", r.salida)
+        self.assertEqual(1, len(c.llamadas("build-harness.sh")))
 
     def test_el_timeout_de_un_paso_dice_su_propio_techo(self):
         c = self.clon()
@@ -1627,6 +1788,137 @@ class TestCorridaCompleta(BaseAtestacion):
         n = len(c.llamadas("run-cpp-tests.sh"))
         self.assertEqual(0, c.correr().rc)
         self.assertEqual(2 * n, len(c.llamadas("run-cpp-tests.sh")), "una completa no repite sólo lo no vigente")
+
+
+# ---------------------------------------------------------------------------
+# AC-074.2: la suite verde con la traza perdida no es un rojo ni se atesta
+# ---------------------------------------------------------------------------
+class TestTrazaPerdida(BaseAtestacion):
+    PERDIDA = ("affected-gates:trazar", "", "rc:4")
+
+    def _verificar_sin_auditar(self, c, r, antes, desde=0):
+        """`desde`: cuántas llamadas había antes de esta corrida (las de una corrida previa no cuentan)."""
+        nuevas = [l for l in c.llamadas()[desde:]]
+        self.assertNotEqual(0, r.rc, "una traza perdida dio verde:\n" + r.salida[-2500:])
+        self.assertIn("suite verde, sin auditar", r.salida)
+        self.assertIn("GATE SIN AUDITAR", r.salida)
+        self.assertNotIn("GATE ROJO", r.salida, "una traza perdida no es un test rojo")
+        self.assertNotIn("GATE VERDE", r.salida)
+        self.assertTrue(palabras(r.salida)["cpp-tests-macos"].startswith("sin auditar"), r.salida)
+        self.assertNotRegex(palabras(r.salida)["cpp-tests-macos"], r"atestada|pass|roja")
+        self.assertEqual(1, len([l for l in nuevas if l["clave"] == "run-cpp-tests.sh"]), "la suite se repitió")
+        self.assertEqual([], [l for l in nuevas if l["clave"] == "affected-gates:auditoria" and l["celda"] == "cpp-tests-macos"],
+                         "se auditó una traza incompleta")
+        self.assertEqual(antes, c.doc().get("celdas", {}).get("cpp-tests-macos"), "tocó la entrada de la celda")
+
+    def test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2(self):
+        # AC-074.2. Atrapa: tratar la traza perdida como una celda roja (`--only` borraría la entrada vigente y
+        # `gates[celda]`), o como verde (la atestaría).
+        c = self.clon()
+        c.partir_de_master()
+        c.cambiar(CPP_NUEVO)
+        self.assertEqual(0, c.correr("--afectados").rc)
+        antes = c.doc()["celdas"]["cpp-tests-macos"]
+        texto, desde = c.texto_doc(), len(c.llamadas())
+        c.plan(*self.PERDIDA)
+        r = c.correr("--only", "cpp-tests-macos")
+        self._verificar_sin_auditar(c, r, antes, desde)
+        self.assertEqual(texto, c.texto_doc(), "el documento de atestación cambió")
+
+    def test_con_afectados_atesta_lo_demas_y_no_mueve_nada_de_la_celda_AC_074_2(self):
+        c = self.clon()
+        c.partir_de_master()
+        c.cambiar(CPP_NUEVO)
+        viejos = c.texto_doc()
+        c.plan(*self.PERDIDA)
+        r = c.correr("--afectados")
+        self._verificar_sin_auditar(c, r, None)
+        self.assertEqual(["build", "ios", "windows-cross"], self.celdas(c), "lo verde y auditado se atesta, la celda sin auditar no")
+        self.assertEqual(viejos, sin_celdas(c.texto_doc()), "movió los campos viejos")
+        self.assertEqual("atestada", palabras(r.salida)["build"])
+
+    def test_con_la_completa_sale_distinto_de_cero_y_no_mueve_los_campos_viejos_AC_074_2(self):
+        c = self.clon()
+        viejos = c.texto_doc()
+        c.plan(*self.PERDIDA)
+        r = c.correr()
+        self._verificar_sin_auditar(c, r, None)
+        self.assertEqual(["build", "ios", "windows-cross"], self.celdas(c))
+        self.assertEqual(viejos, sin_celdas(c.texto_doc()))
+
+    def test_la_completa_conserva_la_entrada_y_el_gates_viejo_de_la_celda_AC_074_2(self):
+        # AC-074.2. Atrapa: que `registrar` reciba la celda sin auditar como roja: borraría su entrada vigente y su
+        # `gates[celda]` de los campos viejos (D53) por algo que no es un rojo.
+        c = self.clon()
+        self.assertEqual(0, c.correr().rc)
+        entrada, gates = c.doc()["celdas"]["cpp-tests-macos"], c.doc()["gates"]["cpp-tests-macos"]
+        c.plan(*self.PERDIDA)
+        r = c.correr()
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("GATE SIN AUDITAR", r.salida)
+        self.assertEqual(entrada, c.doc()["celdas"]["cpp-tests-macos"], "borró la entrada vigente de la celda")
+        self.assertEqual(gates, c.doc()["gates"]["cpp-tests-macos"], "quitó gates[celda] de los campos viejos")
+        self.assertNotIn("borrada: cpp-tests-macos", r.salida)
+
+    def test_un_rojo_de_los_guardrails_no_se_anota_dos_veces_si_despues_hay_una_celda_sin_auditar_AC_074_2(self):
+        # AC-074.2. Atrapa: que la celda sin auditar llame a `nota_fallo` con el FAILED_STEP de otro paso: el resumen
+        # del rojo nombraría dos veces el mismo fallo (o uno que no es de esta celda).
+        c = self.clon()
+        c.plan("check:check-rt-safety.py", "", "fail")
+        c.plan(*self.PERDIDA)
+        r = c.correr()
+        m = re.search(r"GATE ROJO\S* — fallo ([^.]+)\. ", r.salida)
+        self.assertTrue(m, r.salida[-800:])
+        self.assertNotIn(",", m.group(1), "nombra más de un fallo: " + m.group(1))
+        self.assertIn("Sin auditar (suite verde, traza perdida): cpp-tests-macos", r.salida)
+
+    def test_con_deriva_tambien_sale_distinto_de_cero_AC_074_2(self):
+        # AC-074.2. Atrapa: que la deriva («GATE VERDE, pero SIN atestacion», rc 0) se coma el aviso: sin auditar sale != 0
+        # también cuando no se pudo atestar nada por otra razón.
+        c = self.clon()
+        c.plan("gradlew", "compileKotlinIosArm64", "sh:git update-index --skip-worktree README.md")
+        c.plan(*self.PERDIDA)
+        r = c.correr()
+        self.assertNotEqual(0, r.rc, r.salida[-2500:])
+        self.assertIn("GATE SIN AUDITAR", r.salida)
+        self.assertNotIn("GATE VERDE", r.salida)
+
+    def test_una_traza_que_falla_por_otra_causa_sigue_siendo_roja_AC_074_2(self):
+        # AC-074.2. Atrapa: que cualquier rc != 0 de `--trazar` se tome por «traza perdida»: el rc 1 (sin centinela,
+        # stream muerto, árbol cambiado) es del instrumento y es rojo.
+        for rc in (1, 3):
+            with self.subTest(rc=rc):
+                c = self.clon()
+                c.plan("affected-gates:trazar", "", "rc:%d" % rc)
+                r = c.correr("--only", "cpp-tests-macos")
+                self.assertNotEqual(0, r.rc)
+                self.assertIn("GATE ROJO", r.salida)
+                self.assertNotIn("sin auditar", r.salida)
+                self.assertNotIn("GATE SIN AUDITAR", r.salida)
+
+    def test_una_suite_roja_manda_sobre_la_traza_AC_074_2(self):
+        c = self.clon()
+        c.plan("run-cpp-tests.sh", "", "fail")
+        c.plan(*self.PERDIDA)
+        r = c.correr("--only", "cpp-tests-macos")
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertNotIn("GATE SIN AUDITAR", r.salida)
+
+    def test_la_traza_perdida_junto_a_otro_rojo_dice_las_dos_cosas_AC_074_2(self):
+        c = self.clon()
+        c.plan("windows-cross/check.py", "", "fail")
+        c.plan(*self.PERDIDA)
+        r = c.correr("--afectados", "no-existe")
+        self.assertNotEqual(0, r.rc)
+        self.assertIn("GATE ROJO", r.salida)
+        self.assertIn("Sin auditar (suite verde, traza perdida): cpp-tests-macos", r.salida)
+
+    def test_el_rc_de_la_traza_perdida_de_gate_sh_es_el_de_affected_gates_AC_074_2(self):
+        # AC-074.2. Atrapa: el 4 escrito en dos lugares que se desfasan.
+        gate = _leer(os.path.join(base(), "scripts/gate.sh"))
+        ag = _leer(os.path.join(base(), "scripts/affected-gates-real.py"))
+        self.assertEqual(re.search(r"(?m)^RC_TRAZA_PERDIDA=(\d+)", gate).group(1),
+                         re.search(r"(?m)^RC_TRAZA_PERDIDA = (\d+)", ag).group(1))
 
 
 # ---------------------------------------------------------------------------
@@ -2660,17 +2952,23 @@ class TestCierreDeRevision(BaseAtestacion):
         c.esperar(lambda: bool(c.colgados()))
         os.kill(p.pid, signal.SIGTERM)
         try:
-            p.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            self.fail("el gate no salió con la señal:\n" + c.salida_de(p)[-1500:])
+            try:
+                p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.fail("el gate no salió con la señal:\n" + c.salida_de(p)[-1500:])
+            salida = c.salida_de(p)
+            m = re.search(r"sólo se mata al hijo directo \(pid (\d+)\)", salida)
+            self.assertTrue(m, salida[-1500:])
+            # ANTES de matar al nieto colgado: muerto el nieto, el hijo directo puede terminar solo y la comprobación pasaría
+            # aunque el gate no lo hubiera matado.
+            try:
+                c.esperar(lambda: not ejecutando(int(m.group(1))), timeout=20)
+            except AssertionError:
+                self.fail("el hijo directo sobrevivió a la señal:\n" + salida[-1500:])
         finally:
             for pid in c.colgados():  # es nieto del gate: sin `ps` no se lo puede listar, y acá no tiene que quedar
                 if vivo(pid):
                     os.kill(pid, signal.SIGKILL)
-        salida = c.salida_de(p)
-        m = re.search(r"sólo se mata al hijo directo \(pid (\d+)\)", salida)
-        self.assertTrue(m, salida[-1500:])
-        self.assertFalse(ejecutando(int(m.group(1))), "el hijo directo sobrevivió a la señal")
 
     # ---- punto 9: lo que se dice de la atestación es lo que pasó
     def test_con_deriva_y_rojo_no_dice_que_se_atesto_igual_AC_074_4(self):
@@ -2795,6 +3093,13 @@ class TestPartida(unittest.TestCase):
         git("branch", "--quiet", "-D", "unica", cwd=origen)
         clonar(origen, clon)
         p = subprocess.run(["git", "symbolic-ref", "-q", "--short", "HEAD"], cwd=clon, capture_output=True, text=True)
+        self.assertEqual((0, "de-partida"), (p.returncode, p.stdout.strip()))
+
+
+    def test_la_base_de_los_casos_esta_en_una_rama_y_no_en_un_HEAD_suelto_AC_074_4(self):
+        # AC-074.4. Bug: el test de arriba prueba `clonar` aparte; si `base()` dejara de usarlo, o lo reemplazara por
+        # un `git clone` a secas, los casos que cambian de rama volverían a partir de un HEAD suelto sin que nada rompa.
+        p = subprocess.run(["git", "symbolic-ref", "-q", "--short", "HEAD"], cwd=base(), capture_output=True, text=True)
         self.assertEqual((0, "de-partida"), (p.returncode, p.stdout.strip()))
 
 

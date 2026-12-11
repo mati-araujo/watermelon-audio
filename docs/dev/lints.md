@@ -143,7 +143,9 @@ cae entre el fork y un `wait` bloqueante) para que las señales maten sólo los 
 llamada externa que pueda colgarse, que nunca va dentro de un `$(...)` en primer plano (difiere el trap). Si un `create` quedó a medias por una señal o por su techo, la limpieza busca el
 simulador por su nombre exacto y lo borra por UDID (reintenta unos segundos por si CoreSimulator termina después). El
 reintento borra el propio y
-crea otro. Con CoreSimulator colgado el gate da rojo con el comando manual en el mensaje. Un `kill -9` al gate
+crea otro, pero sólo si el paso venció su techo o su log (el del intento) trae una firma de CoreSimulator que no
+responde (mensajes reales de `CoreSimulator.framework`); un test fallado en el log, una falla que no se reconoce o un
+paso sin log (`GATE_VERBOSE`) es rojo sin reintento y el mensaje dice por qué. Con CoreSimulator colgado el gate da rojo con el comando manual en el mensaje. Un `kill -9` al gate
 deja un simulador huérfano: la corrida siguiente lo nombra con el comando para borrarlo y no lo borra.
 
 El techo global y el heartbeat son subshells del gate. Si el gate muere por un `kill -9`, no pasa por su trap y
@@ -204,7 +206,7 @@ hay `python3` o su salida no cierra, da 2, nunca 1.
 
 `affected-gates.py` es la única tabla ruta → celdas del repo: las 8 celdas, la columna «nativa», la lista cerrada
 de lints y la de lecturas en corrida, ordenada por precedencia, en un solo archivo y sólo con stdlib. Hoy la
-consume `touches-native.sh`; todavía no decide qué corre `gate.sh` ni el CI.
+consume `touches-native.sh` y el paso `celdas` del CI en sombra; todavía no decide qué corre `gate.sh` ni el CI.
 
 | modo | qué mira |
 |---|---|
@@ -227,16 +229,61 @@ entrega los reportes del sandbox con minutos de retraso y perdía casi todos (0 
 cortos, 89 a 225), mientras que el stream los ve a los 2 s. Una lectura centinela (`head` sobre `.git`, bajo el
 mismo perfil, repetida hasta verla) confirma que el stream ve antes de arrancar la suite, y otra después
 confirma que ya entregó todo lo del comando; las centinelas no cuentan como lecturas de la celda, y sólo es
-centinela la lectura que coincide en pid, proceso `head` y ruta `.git` (un pid solo se reutiliza). Sin
-centinela dentro del límite, con el stream muerto antes que el comando o con su aviso de mensajes perdidos, no
-hay traza (rc 1, con el motivo). `log stream` puede perder alguna lectura sin avisar (medido: 392 a 400 de 400),
+centinela la lectura que coincide en pid, proceso `head` y ruta `.git` (un pid solo se reutiliza). El perfil
+no reporta lo que no puede ser una lectura trackeada (`.git/` y las carpetas ignoradas: `build`, `.cxx`, `.gradle`...):
+sobre la suite entera baja los eventos de ~19800 a ~4500 con las mismas 1372 lecturas trackeadas. Sigue siendo
+`file-read*`: con `file-read-data` solo, el stream pierde la lectura de varios archivos que hace el ejecutable de test. Sin
+centinela dentro del límite, con el stream muerto antes que el comando o con el árbol cambiado, no hay traza (rc 1,
+con el motivo). Con el aviso de mensajes perdidos tampoco, pero el comando anduvo: rc 4 (el del comando, si falló), y
+`gate.sh` da la celda por «suite verde, sin auditar»: no atesta, no borra la entrada vigente, no repite la suite y sale != 0. `log stream` puede perder alguna lectura sin avisar (medido: 392 a 400 de 400),
 y el resumen lo declara en NO CUBRE. `log stream` muere siempre, también con TERM, INT o HUP; un KILL directo a
 `affected-gates.py` lo deja huérfano, y por eso `gate.sh` mata a los descendientes del paso.
 
 **Los tests.** `python3 scripts/test-affected-gates.py [Clase.test]` usa un banco de 32 PR reales
 (`affected-gates-banco.json`, sin red); `AFFECTED_GATES=<copia>` lo apunta a otro script. Tarda de 2 a 5 min con
 la máquina cargada. `mutate-affected-gates.py` corre cada mutante sobre una copia y exige rojo con el test que
-lo caza; si el ancla no está, es error del corredor.
+lo caza; si el ancla no está, es error del corredor. Fuera de macOS informa aparte los mutantes «no evaluables acá»
+(todos sus tests se saltearon, con tope contra los marcados `darwin`). `TestPerfilDeTraza` (corre en Linux) exige que
+ningún archivo trackeado del repo caiga bajo una exclusión del perfil de `--trazar`, derivadas del código.
+
+## El CI en sombra (REQ-074)
+
+El esquema por celda todavía no decide nada: `ci.yml` lo calcula al lado del de hoy y lo muestra en el resumen del
+run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún check requerido ni qué se saltea**.
+
+- **`changes` → `celdas`.** Después del paso `filter` (que queda byte a byte), un paso con `continue-on-error` y
+  techo corto corre `affected-gates.py` sobre el rango y publica las 8 celdas, `filtro` y `release`. Los datos del
+  evento entran por `env:`. La guarda de AC-074.1 está en el `run:` y no en Python porque un filtro roto no puede
+  decidir sobre su propio cambio: si el diff toca `affected-gates.py` o `gate-final.py`, o la base no es un sha,
+  o no hay merge-base, salen las 8 celdas y `filtro=guarda` y no se ejecuta ninguno de los dos. `gate-final.py`
+  toma cualquier `filtro` distinto de `decidido` como «todas»; el resumen del paso dice en claro que hubo guarda.
+  Si el filtro corre, su salida va a un archivo, `gate-final.py salidas` la traduce y el paso exige exactamente
+  las 10 líneas esperadas antes de agregarlas a `$GITHUB_OUTPUT` de una vez: nada a medias ni una ruta con salto
+  de línea que inyecte una clave.
+- **`lints`.** Un paso por lint, cada `--self-test` antes. Contiene todo `gate_guardrails`, los 14 de la lista
+  cerrada de `affected-gates.py`, y los tests de `test-touches-native.sh`, `affected-gates`, `gate-final` y
+  `test-attestation.sh` y los mutantes del filtro y de `gate-final`. En Linux los mutantes de `--trazar` de
+  `mutate-affected-gates.py` no se pueden evaluar (sus tests, de macOS por `log stream` y `sandbox-exec`, se saltean):
+  se informan aparte como «no evaluables acá», con su cuenta y su motivo, ni rojos ni sobrevivientes; en macOS un
+  test salteado sigue siendo un sobreviviente, y un tope exige que lo no evaluable sea exactamente lo marcado
+  `skipUnless(... "darwin")` en `test-affected-gates.py`. `check-no-ui-in-library.sh` no está: resuelve el classpath
+  con Gradle (JDK, SDK de Android, NDK) y es un paso de `build`, su celda en la tabla; `test-gate-final.py` nombra la
+  excepción y comprueba que el paso siga ahí. Los lints siguen también en `cpp-tests`.
+- **`windows-cross`.** La imagen sale de `windows-cross/build-image.sh` (base por digest) y `gate.sh --only
+  windows-cross` corre adentro con el uid del runner, `HOME` escribible y `safe.directory` acotado al repo. El
+  resumen cuenta objetos y símbolos globales `T` de la DLL (`nm -g`, el método de la referencia de la Mac: 6077) para
+  compararlos a mano; los exports JNI (`objdump -p`, 676) van aparte, con su nombre.
+- **`gate-final`.** Espera a todos los demás jobs (`always()`) y escribe el veredicto. Un job nuevo va en su `needs`.
+- **Atestación por celda.** Un paso informativo después de `attest` en `build`, `ios` y `cpp-tests-macos`
+  (`gate-attestation.py verificar`), y el output `atestado_viejo` = `steps.attest.outputs.valid`, que es lo que
+  `gate-final.py` lee. `ios` también compila `compileIosMainKotlinMetadata` (AC-074.12).
+- **Cómo se prueba.** `test-gate-final.py` lee `ci.yml` con un parser de indentación y corre el `run:` de `celdas`
+  contra repos descartables: diff de prosa, filtro roto tocado, base inexistente o adelantada, renombre y borrado
+  del filtro, filtro con rc 3 o con salida vacía, ruta con salto de línea y salida de `gate-final` fuera de
+  vocabulario. `mutate-gate-final.py` muta `ci.yml` (guarda por guarda) y exige rojo.
+- **`check-dep-pins.py` y `ci.yml`.** Tres claves: `ci-persist-credentials` (todo checkout, haya o no escritura),
+  `ci-pull-request-target` y `ci-inyeccion` (lista blanca, fail-closed: todo `${{` de `ci.yml` vive bajo un padre `env:`, `with:` u `outputs:` (`with:` no vale para `script:`) o en una clave `if:`, `group:` o `runs-on:`; adentro de un escalar —un `run: |`, aunque imite esas claves— o en cualquier otro sitio cuenta como un `run:` y sólo admite `github.event_name` y `github.sha`; un comentario fuera de todo escalar no se interpola; sólo el paso `filter` de `changes` está exceptuado). Que ningún job suba
+  de `contents: read` ya lo cubre `permissions`.
 
 ## Tiempo real
 
@@ -467,7 +514,8 @@ por contenido, porque `.cxx/` acumula un hash por configuración.
 ## Dependencias y publicación
 
 - **`check-dep-pins.py` (REQ-047 S4):** un lugar por pin: googletest, NDK/CMake del SDK, `java-version`, el
-  Xcode del CI (aplicado por `ci-select-xcode.sh` en todo job de macOS) y el SHA+tag de cada action.
+  Xcode del CI (aplicado por `ci-select-xcode.sh` en todo job de macOS) y el SHA+tag de cada action. Reglas de
+  `ci.yml`: ver «El CI en sombra».
 - **`diff-published-artifact.py --self-test` (REQ-047 S4, 4.10):** el instrumento de AC-047.2 puede fallar, y el
   self-test lo prueba. El diff real contra el registro no es gate (necesita publish y credencial): lo corre la
   etapa que toca lo publicado.

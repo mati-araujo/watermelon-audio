@@ -430,12 +430,16 @@ start_heartbeat() {
 fmt_elapsed() { printf '%dm%02ds' $(( $1 / 60 )) $(( $1 % 60 )); }
 
 # `timeout(1)` no existe en macOS y `gtimeout` requiere coreutils, asi que se
-# implementa a mano. Devuelve 124 al vencer, como GNU timeout.
+# implementa a mano. Devuelve 124 al vencer, como GNU timeout. Un rc >= 128 es 124 SOLO si el watcher dejo la marca
+# antes de matar: una señal que el paso se busco (un 139 de gradlew a los 0 s) conserva su rc y no se toma por timeout.
+# La marca es propia del intento (lleva su pid, se borra antes y despues) y el paso no sabe donde esta.
 run_with_timeout() {
     local secs="$1"; shift
     "$@" &
     local pid=$!
     PASO_PID="$pid"
+    local marca="$WORK_DIR/marca-timeout.$pid"
+    rm -f "$marca"
     (
         local waited=0
         while [ "$waited" -lt "$secs" ]; do
@@ -444,6 +448,7 @@ run_with_timeout() {
             waited=$(( waited + 1 ))
         done
         # El paso puede ser una funcion (corre en una subshell): matar sólo su pid dejaba a su hijo vivo.
+        : > "$marca"
         # shellcheck disable=SC2046
         kill -9 $(descendants "$pid") "$pid" 2>/dev/null
     ) &
@@ -452,7 +457,8 @@ run_with_timeout() {
     local rc=$?
     PASO_PID=""
     kill "$watcher" 2>/dev/null
-    [ "$rc" -ge 128 ] && rc=124
+    [ "$rc" -ge 128 ] && [ -e "$marca" ] && rc=124
+    rm -f "$marca"
     return "$rc"
 }
 
@@ -866,9 +872,18 @@ LASTTEST_LOG="audio/src/main/cpp/tests/build/LastTest.suite.log"
 
 # La suite, bajo --trazar. Su salida se copia aparte (tee) para cruzar los `(Skipped)` de ctest con el log, haya o no
 # log del paso (GATE_VERBOSE no lo escribe).
+# RC_TRAZA_PERDIDA es el rc de `--trazar` para «el comando salio 0 y la traza se perdio» (encabezado de affected-gates.py).
+# Eso NO es una suite roja: la suite anduvo y lo que falta es la prueba de lo que leyo. Se deja un marcador y el paso
+# cierra bien; la celda decide que hacer con el (gate_cpp_tests_macos).
+RC_TRAZA_PERDIDA=4
 suite_cmd() {
     python3 scripts/affected-gates.py --trazar --salida "$TRAZA_DIR/suite.traza" -- bash scripts/run-cpp-tests.sh 2>&1 | tee "$TRAZA_DIR/suite.out"
-    return "${PIPESTATUS[0]}"
+    local rc="${PIPESTATUS[0]}"
+    if [ "$rc" -eq "$RC_TRAZA_PERDIDA" ]; then
+        : > "$TRAZA_DIR/perdida"
+        return 0
+    fi
+    return "$rc"
 }
 salteados_cmd() { python3 scripts/gate-attestation.py salteados "$LASTTEST_LOG" --resumen "$TRAZA_DIR/suite.out" > "$TRAZA_DIR/salteados.json"; }
 sf3_cmd()       { python3 scripts/gate-attestation.py sf3 > "$TRAZA_DIR/sf3.json"; }
@@ -881,6 +896,13 @@ gate_cpp_tests_macos() {
     # El log de una corrida anterior no vale: sin este borrado, una suite que no escribio el suyo atestaria el viejo.
     rm -f "$LASTTEST_LOG"
     step cpp-tests-macos suite    suite_cmd || return 1
+    # Suite verde y traza perdida: la celda no se atesta y tampoco es un rojo (no borra su entrada vigente). La suite no se
+    # repite y una traza incompleta no se acepta: `log stream` perdio lecturas y la auditoria las tomaria por inexistentes.
+    if [ -e "$TRAZA_DIR/perdida" ]; then
+        printf '  suite verde, sin auditar: `log stream` perdio mensajes durante la suite (la traza de lecturas esta incompleta y no se acepta);\n'
+        printf '  la celda NO se atesta y su entrada vigente, si la hay, no se toca. No es un test rojo: volve a correr la celda.\n'
+        return "$CELDA_SIN_AUDITAR"
+    fi
     # D40: lo que la suite salteo por un recurso ausente y el .sf3 que vio. Sin poder obtenerlos, la celda es roja.
     step cpp-tests-macos salteados salteados_cmd || return 1
     step cpp-tests-macos sf3      sf3_cmd || return 1
@@ -957,19 +979,71 @@ gate_ios() {
 sim_test_cmd() { ./gradlew :audio:iosSimulatorArm64Test "-Pwma.simulatorUdid=$SIM_UDID"; }
 harness_cmd()  { WMA_SIMULATOR_UDID="$SIM_UDID" bash scripts/build-harness.sh --ios-only; }
 
-# Un paso que toca el simulador: con techo de tiempo, y con UN reintento sobre un simulador NUEVO. El
-# reintento no es optimismo: con CoreSimulator podrido las operaciones cuelgan indefinidamente y un
-# simulador recien creado sale del mal estado del anterior. Ya no se resetea el servicio (apagaria los
-# simuladores de otras sesiones): se borra el propio y se crea otro. Un solo reintento: si vuelve a
-# colgarse, el gate es rojo y el CI corre entero, que es el default seguro.
+# Un paso que toca el simulador: con techo de tiempo, y con UN reintento sobre un simulador NUEVO, pero sólo si la
+# falla es la del simulador (AC-074.12). Un reintento que se traga un test inestable lo declara verde: por eso un test
+# fallado, o una falla que no se reconoce, es rojo sin reintento. El reintento no es optimismo: con CoreSimulator
+# podrido las operaciones cuelgan indefinidamente y un simulador recien creado sale del mal estado del anterior. Ya no
+# se resetea el servicio (apagaria los simuladores de otras sesiones): se borra el propio y se crea otro. Un solo
+# reintento: si vuelve a colgarse, el gate es rojo y el CI corre entero, que es el default seguro.
+
+# Lo que CoreSimulator dice cuando no responde. Son mensajes reales de CoreSimulator.framework (Xcode 26; `strings` sobre
+# el framework), no formas inventadas. Un mensaje nuevo que no esta aca no reintenta: el costo es un rojo de mas.
+SIM_FIRMAS_NO_RESPONDE=(
+    'CoreSimulatorService connection became invalid'
+    'CoreSimulatorService connection interrupted'
+    'Unable to connect to CoreSimulatorService'
+    'Failed to load CoreSimulatorService'
+    'not connected to CoreSimulatorService'
+)
+
+sim_no_responde() {
+    local f args=()
+    for f in "${SIM_FIRMAS_NO_RESPONDE[@]}"; do args+=(-e "$f"); done
+    grep -qF "${args[@]}" "$1" 2>/dev/null
+}
+
+# ¿Corrieron tests y alguno fallo? Los formatos de `:audio:iosSimulatorArm64Test` (Gradle sobre el runner de Kotlin/Native,
+# medidos en un log real): `<Clase>.<test>[iosSimulatorArm64] FAILED`, `324 tests completed, 1 failed` y `There were failing
+# tests`; el `> Task :x FAILED` NO cuenta (tambien lo da un simulador colgado), y `[  FAILED  ]` es el de gtest.
+sim_test_fallado() {
+    grep -qE -e '^[0-9]+ tests? completed, [0-9]+ failed' -e 'There were failing tests' \
+        -e '^[^>[:space:]].*(\[[A-Za-z0-9_]+\]| > .+) FAILED$' -e '^\[  FAILED  \]' "$1" 2>/dev/null
+}
+
+# 0 si el intento que termino con rc $1 y log $2 puede reintentarse; si no, 1 y SIM_MOTIVO dice por que no.
+sim_reintentable() {
+    local rc="$1" log="$2"
+    SIM_MOTIVO=""
+    if [ -n "${GATE_VERBOSE:-}" ] || [ ! -e "$log" ]; then
+        SIM_MOTIVO="no hay log de este intento para mirar (GATE_VERBOSE no lo escribe): no se sabe si corrieron tests"
+    elif sim_test_fallado "$log"; then
+        SIM_MOTIVO="el log dice que corrieron tests y alguno fallo: un test rojo no se tapa con un reintento"
+    elif [ "$rc" -eq 124 ]; then
+        return 0
+    elif [ "$rc" -ge 128 ]; then
+        SIM_MOTIVO="el paso termino con rc=$rc (puede ser la señal $(( rc - 128 ))) sin que venciera su timeout: no es un simulador que no responde"
+    elif sim_no_responde "$log"; then
+        return 0
+    else
+        SIM_MOTIVO="la falla (rc=$rc) no es un timeout ni una firma conocida de CoreSimulator que no responde"
+    fi
+    return 1
+}
+
 sim_step() {
     local gate="$1" label="$2"; shift 2
+    local log="$LOG_DIR/wma-gate-${gate}-${label}.log"
     STEP_LIMIT="$SIM_STEP_TIMEOUT"
     if step "$gate" "$label" run_with_timeout "$SIM_STEP_TIMEOUT" "$@"; then
         STEP_LIMIT=""
         return 0
     fi
-    printf '     el paso toca el simulador y no cerro — borrando el simulador propio y reintentando UNA vez con otro\n'
+    if ! sim_reintentable "$LAST_RC" "$log"; then
+        printf '     sin reintento: %s\n' "$SIM_MOTIVO"
+        STEP_LIMIT=""
+        return 1
+    fi
+    printf '     el paso toca el simulador y no respondio (rc=%s) — borrando el simulador propio y reintentando UNA vez con otro\n' "$LAST_RC"
     delete_own_sim
     if ! new_simulator; then
         FAILED_STEP="$gate:simulador-propio"
@@ -1038,6 +1112,8 @@ resultado_celda() { awk -F'\t' -v c="$1" '$1 == c { r = $2 } END { print (r == "
 segundos_celda()  { awk -F'\t' -v c="$1" 'index($1, c ":") == 1 { s += $2 } END { print s + 0 }' "$RESULTS"; }
 
 FALLOS=""
+NO_AUDITADAS=""      # celdas cuya suite dio verde pero no se pudieron auditar: ni verdes ni rojas (resultado `sin-auditar`)
+CELDA_SIN_AUDITAR=9  # lo que devuelve la funcion de una celda en ese caso
 nota_fallo() { FALLOS="${FALLOS:+$FALLOS, }$FAILED_STEP"; }
 
 # Corre UNA celda entera. Un rojo se anota y el resto sigue: cada celda es independiente (D42).
@@ -1051,8 +1127,14 @@ run_cell() {
     esac
     # Sólo `ios` usa simulador: es la unica celda que nombra huerfanos y la unica que crea el suyo.
     if [ "$c" = ios ]; then sim_orphans; fi
-    if "$fn"; then
+    "$fn"
+    local rc_celda=$?
+    if [ "$rc_celda" -eq 0 ]; then
         printf '%s\tverde\n' "$c" >> "$CELDAS_FILE"
+    elif [ "$rc_celda" -eq "$CELDA_SIN_AUDITAR" ]; then
+        # No es un rojo: no pone RC ni anota un fallo, y `registrar` la ve como «no-corrida» (no toca su entrada).
+        printf '%s\tsin-auditar\n' "$c" >> "$CELDAS_FILE"
+        NO_AUDITADAS="${NO_AUDITADAS:+$NO_AUDITADAS, }$c"
     else
         printf '%s\trojo\n' "$c" >> "$CELDAS_FILE"
         RC=1
@@ -1340,6 +1422,7 @@ fi
 for c in $CELDAS_LOCALES; do
     case "$(resultado_celda "$c")" in
         rojo) palabra "$c" "roja" ;;
+        sin-auditar) palabra "$c" "sin auditar: la suite dio verde pero la traza de lecturas se perdio; no se atesta" ;;
         verde)
             if [ "$MODE" = only ]; then
                 palabra "$c" "corrida sin atestar: --only no atesta"
@@ -1404,7 +1487,15 @@ que_paso_con_la_atestacion() {
 }
 
 if [ "$RC" -ne 0 ]; then
-    printf '\n\033[1mGATE ROJO\033[0m — fallo %s. %s\n' "${FALLOS:-?}" "$(que_paso_con_la_atestacion)" >&2
+    printf '\n\033[1mGATE ROJO\033[0m — fallo %s. %s%s\n' "${FALLOS:-?}" "$(que_paso_con_la_atestacion)" \
+        "${NO_AUDITADAS:+ Sin auditar (suite verde, traza perdida): $NO_AUDITADAS.}" >&2
+    exit 1
+fi
+
+# AC-074.2: ni rojo ni verde. Sale != 0 antes de cualquier «GATE VERDE» (con `--only`, con deriva o sin ella).
+if [ -n "$NO_AUDITADAS" ]; then
+    printf '\n\033[1mGATE SIN AUDITAR\033[0m — la suite de %s dio verde pero su traza de lecturas se perdio (no es un test rojo). %s\n' \
+        "$NO_AUDITADAS" "$(que_paso_con_la_atestacion)" >&2
     exit 1
 fi
 

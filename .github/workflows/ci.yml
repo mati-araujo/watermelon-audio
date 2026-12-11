@@ -96,10 +96,21 @@ jobs:
     timeout-minutes: 5  # peor medido: 0.1 min
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      lints: ${{ steps.celdas.outputs.lints }}
+      cpp-tests: ${{ steps.celdas.outputs.cpp-tests }}
+      cpp-tests-asan: ${{ steps.celdas.outputs.cpp-tests-asan }}
+      cpp-tests-tsan: ${{ steps.celdas.outputs.cpp-tests-tsan }}
+      build: ${{ steps.celdas.outputs.build }}
+      windows-cross: ${{ steps.celdas.outputs.windows-cross }}
+      cpp-tests-macos: ${{ steps.celdas.outputs.cpp-tests-macos }}
+      ios: ${{ steps.celdas.outputs.ios }}
+      filtro: ${{ steps.celdas.outputs.filtro }}
+      release: ${{ steps.celdas.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - id: filter
         name: ¿Hay archivos que no sean prosa?
@@ -142,6 +153,215 @@ jobs:
             echo "code=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # CI EN SOMBRA (REQ-074): qué celdas habría exigido el esquema nuevo. Informa y NO decide: ningún
+      # `if:` ni check requerido lee estas salidas; sólo `gate-final` (que no es requerido) las lee.
+      # `continue-on-error` y el techo corto: un fallo acá no puede poner rojo a un requerido, y sin
+      # salidas `gate-final` toma todas las celdas como afectadas.
+      #
+      # La guarda es de ESTE paso y no de Python a propósito: si el diff toca el filtro o su traductor,
+      # no se ejecuta ninguno de los dos (un filtro roto no puede decir «no toca» sobre su propio cambio)
+      # y salen las ocho celdas. Mismo resultado ante base inalcanzable, sin merge-base o diff ilegible.
+      # Los datos del evento entran por `env:`, nunca dentro del `run:`. Sin pipes ni sustituciones que
+      # tapen un error: toda salida del filtro va a un archivo, se valida entera (las diez líneas, en
+      # orden, con su vocabulario) y recién ahí se agrega a $GITHUB_OUTPUT de una vez.
+      - id: celdas
+        name: Celdas que habría exigido el esquema nuevo (en sombra)
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          EVENTO: ${{ github.event_name }}
+          BASE_PR: ${{ github.event.pull_request.base.sha }}
+          HEAD_PR: ${{ github.event.pull_request.head.sha }}
+          BASE_PUSH: ${{ github.event.before }}
+          HEAD_PUSH: ${{ github.sha }}
+        run: |
+          CELDAS="lints cpp-tests cpp-tests-asan cpp-tests-tsan build windows-cross cpp-tests-macos ios"
+
+          todas() {
+            { for c in $CELDAS; do echo "$c=true"; done; echo "filtro=$1"; echo "release=true"; } >> "$GITHUB_OUTPUT"
+            printf '### Filtro de celdas (informativo)\n\nEl filtro no se consultó (%s): %s; corren todas las celdas.\n' "$1" "$2" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          if [ "$EVENTO" = "pull_request" ]; then
+            BASE="${BASE_PR:-}"; HEAD="${HEAD_PR:-}"
+          else
+            BASE="${BASE_PUSH:-}"; HEAD="${HEAD_PUSH:-}"
+          fi
+          T="$(mktemp -d "${TMPDIR:-/tmp}/celdas.XXXXXX")" || todas guarda "sin directorio temporal"
+          trap 'rm -rf "$T"' EXIT
+
+          # Sólo shas de 40 (o 64) hexadecimales: nada que git pueda leer como opción o como nombre de rama.
+          HEX='^[0-9a-f]{40}([0-9a-f]{24})?$'
+          [[ "$BASE" =~ $HEX ]] || todas guarda "la base no es un sha"
+          [[ "$HEAD" =~ $HEX ]] || todas guarda "la cabeza no es un sha"
+          # Falla si la base o la cabeza no están en el clon (primer push, historia incompleta) o no comparten ancestro.
+          MB="$(git merge-base "$BASE" "$HEAD" 2>/dev/null)" || todas guarda "base inalcanzable o sin merge-base"
+
+          # Merge-base contra HEAD (nunca dos puntos), con borrados y sin detectar renombres: renombrar
+          # el filtro lista el nombre viejo Y el nuevo. -z: un salto de línea en una ruta no parte nombres.
+          git diff --name-only --no-renames -z "$MB" "$HEAD" > "$T/rutas" 2>/dev/null || todas guarda "diff ilegible"
+          while IFS= read -r -d '' ruta; do
+            case "$ruta" in
+              scripts/affected-gates.py|scripts/gate-final.py) todas guarda "el diff toca el filtro o su traductor" ;;
+            esac
+          done < "$T/rutas"
+
+          RC=0
+          python3 -I scripts/affected-gates.py --base "$BASE" --head "$HEAD" --formato json > "$T/filtro.json" 2> "$T/filtro.err" || RC=$?
+          python3 -I scripts/gate-final.py salidas --json "$T/filtro.json" --rc "$RC" --resumen "$T/resumen.md" > "$T/salidas.txt" 2> "$T/salidas.err" \
+            || todas invalido "gate-final.py no pudo traducir la salida del filtro"
+
+          exec 3< "$T/salidas.txt"
+          FALSAS=0; FILTRO=""
+          for clave in $CELDAS filtro release; do
+            IFS= read -r linea <&3 || todas invalido "la salida del filtro está incompleta"
+            case "$clave" in
+              filtro) [[ "$linea" =~ ^filtro=(decidido|indeterminado|invalido)$ ]] || todas invalido "valor de filtro inválido"
+                      FILTRO="${linea#filtro=}" ;;
+              *)      if [ "$linea" = "$clave=false" ]; then
+                        FALSAS=$((FALSAS + 1))
+                        [ "$clave" != "lints" ] || todas invalido "lints no puede ser false"
+                      elif [ "$linea" != "$clave=true" ]; then
+                        todas invalido "línea inesperada en la salida del filtro"
+                      fi ;;
+            esac
+          done
+          if IFS= read -r linea <&3 || [ -n "$linea" ]; then todas invalido "sobran líneas en la salida del filtro"; fi
+          exec 3<&-
+          if [ "$FILTRO" != "decidido" ] && [ "$FALSAS" -ne 0 ]; then todas invalido "filtro sin decidir con celdas en false"; fi
+
+          cat "$T/salidas.txt" >> "$GITHUB_OUTPUT"
+          if [ -f "$T/resumen.md" ]; then cat "$T/resumen.md" >> "$GITHUB_STEP_SUMMARY"; fi
+
+  # REQ-074 (en sombra): la celda `lints` del esquema nuevo. Corre SIEMPRE: sin `needs` y sin `if`, para que ni
+  # un job `changes` roto ni un PR de prosa la saltee, y sin `continue-on-error`. Lleva todo lo que `gate_guardrails`
+  # de scripts/gate.sh corre, más lo de `cpp-tests` que es lint o test de un script, y los tests y mutantes de los
+  # scripts del gate. Los lints siguen TAMBIÉN en `cpp-tests`, sin cambios, hasta que el esquema nuevo decida.
+  # Lo único de `cpp-tests` que no está acá: la suite (necesita el toolchain), el bloque de 32 bits y
+  # check-time-dependence.sh (necesita la suite compilada y su traza). Tampoco está check-no-ui-in-library.sh:
+  # resuelve el classpath con Gradle (JDK, SDK de Android y NDK) y es un paso del job `build`, su celda en la tabla.
+  # En Linux los mutantes de --trazar de mutate-affected-gates.py son «no evaluables acá», no rojos. Los baratos
+  # primero; cada lint con su --self-test ANTES: un parser roto deja el lint verde para siempre. scripts/CLAUDE.md, «El CI en sombra».
+  lints:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25  # peor medido: 4.7 min (contenedor ubuntu:24.04, --cpus 4, 2026-12-10; los 37 pasos en rc 0; sin el checkout ni la preparación del runner, que no se midieron)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Portabilidad — self-test
+        run: bash scripts/check-cpp-portability.sh --self-test
+
+      - name: Portabilidad
+        run: bash scripts/check-cpp-portability.sh
+
+      - name: Lo que no corre en Windows está declarado — self-test
+        run: python3 scripts/check-windows-not-run.py --self-test
+
+      - name: Lo que no corre en Windows está declarado
+        run: python3 scripts/check-windows-not-run.py
+
+      - name: RT-safety — self-test
+        run: python3 scripts/check-rt-safety.py --self-test
+
+      - name: RT-safety
+        run: python3 scripts/check-rt-safety.py
+
+      - name: Esperas crudas clasificadas — self-test
+        run: python3 scripts/check-test-waits.py --self-test
+
+      - name: Esperas crudas clasificadas
+        run: python3 scripts/check-test-waits.py
+
+      - name: Rate literal — self-test
+        run: python3 scripts/check-literal-rate.py --self-test
+
+      - name: Rate literal
+        run: python3 scripts/check-literal-rate.py
+
+      - name: El contrato de ITuner ejerce toda implementación — self-test
+        run: python3 scripts/check-ituner-implementations.py --self-test
+
+      - name: El contrato de ITuner ejerce toda implementación
+        run: python3 scripts/check-ituner-implementations.py
+
+      - name: Reservas de la carga de un SoundFont — self-test
+        run: python3 scripts/check-tsf-load-alloc.py --self-test
+
+      - name: Reservas de la carga de un SoundFont
+        run: python3 scripts/check-tsf-load-alloc.py
+
+      - name: Mecanismos que sólo llaman los tests — self-test
+        run: python3 scripts/check-mechanism-callers.py --self-test
+
+      - name: Mecanismos que sólo llaman los tests
+        run: python3 scripts/check-mechanism-callers.py
+
+      - name: Conteos de CLAUDE.md — self-test
+        run: python3 scripts/check-doc-counts.py --self-test
+
+      - name: Conteos de CLAUDE.md
+        run: python3 scripts/check-doc-counts.py
+
+      - name: Rutas de los docs vigentes — self-test
+        run: python3 scripts/check-doc-links.py --self-test
+
+      - name: Rutas de los docs vigentes
+        run: python3 scripts/check-doc-links.py
+
+      - name: Firmas del cruce JNI — self-test
+        run: python3 scripts/check-jni-signatures.py --self-test
+
+      - name: Firmas del cruce JNI
+        run: python3 scripts/check-jni-signatures.py
+
+      - name: WmaResult en el cruce JNI — self-test
+        run: python3 scripts/check-jni-results.py --self-test
+
+      - name: WmaResult en el cruce JNI
+        run: python3 scripts/check-jni-results.py
+
+      - name: Configuración pre-init del cruce JNI — self-test
+        run: python3 scripts/check-jni-preinit.py --self-test
+
+      - name: Configuración pre-init del cruce JNI
+        run: python3 scripts/check-jni-preinit.py
+
+      - name: Acceso al backend USB desde la JNI — self-test
+        run: python3 scripts/check-jni-usb-access.py --self-test
+
+      - name: Acceso al backend USB desde la JNI
+        run: python3 scripts/check-jni-usb-access.py
+
+      - name: Un lugar por pin — self-test
+        run: python3 scripts/check-dep-pins.py --self-test
+
+      - name: Un lugar por pin
+        run: python3 scripts/check-dep-pins.py
+
+      - name: Diff del artefacto publicado — self-test
+        run: python3 scripts/diff-published-artifact.py --self-test
+
+      - name: Clasificador de código nativo (touches-native)
+        run: bash scripts/test-touches-native.sh
+
+      - name: Tests del filtro de celdas
+        run: python3 scripts/test-affected-gates.py
+
+      - name: Tests de gate-final y del YAML en sombra
+        run: python3 scripts/test-gate-final.py
+
+      - name: Verificador de atestaciones (tests)
+        run: bash scripts/test-attestation.sh
+
+      - name: Mutantes del filtro de celdas
+        run: python3 scripts/mutate-affected-gates.py
+
+      - name: Mutantes de gate-final y del YAML en sombra
+        run: python3 scripts/mutate-gate-final.py
+
   # Fast host C++ unit tests (dsp + effects + looper + usb) via googletest.
   # No Android SDK / NDK / device needed — pure x86_64. Single configure +
   # build + ctest pass driven by scripts/run-cpp-tests.sh.
@@ -152,6 +372,8 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # WA-0.4 — pure grep, no toolchain. Runs here rather than in the `ios`
       # job on purpose: macOS minutes cost 10x, and a forbidden include is just
@@ -394,6 +616,8 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Instala SOLO lo que falte. La imagen de ubuntu-latest ya trae varias de
       # estas herramientas, y `apt-get update` es la linea mas fragil de todo el
       # CI: si no hace falta, no se corre.
@@ -440,6 +664,8 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Instala SOLO lo que falte. La imagen de ubuntu-latest ya trae varias de
       # estas herramientas, y `apt-get update` es la linea mas fragil de todo el
       # CI: si no hace falta, no se corre.
@@ -510,8 +736,12 @@ jobs:
     timeout-minutes: 20  # peor medido: 9.7 min (base a -O0, run 43023912835; el MINI a -O1 fue 7.7 min, 462 s, pero macOS vuelve a -O0, MINI-057 D23)
     needs: changes
     if: needs.changes.outputs.code == 'true'
+    outputs:
+      atestado_viejo: ${{ steps.attest.outputs.valid }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los
       # pasos de abajo se saltean y este job termina en verde en segundos.
@@ -521,6 +751,21 @@ jobs:
       - id: attest
         name: Verificar la atestación local
         run: bash scripts/verify-attestation.sh cpp-tests-macos
+
+      # REQ-074 (en sombra): lo que el esquema nuevo leería de la atestación POR CELDA. Informa y no decide:
+      # el paso de arriba sigue siendo el único que escribe `valid`, y de él depende qué se saltea. rc 1 («no
+      # vigente») es lo esperado mientras no haya entrada de la celda; rc 2 y 3 dejan el paso rojo pero no el job.
+      - name: Atestación por celda (informa, no decide)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          rc=0
+          python3 -I scripts/gate-attestation.py verificar cpp-tests-macos || rc=$?
+          if [ "$rc" -eq 1 ]; then
+            echo "sin atestación por celda vigente (informativo: no decide nada)"
+            exit 0
+          fi
+          exit "$rc"
 
       # REQ-047 S4 — el Xcode lo fija .github/toolchain-pins.json, no el default de
       # la imagen, y el log dice cual se uso. Falla si la imagen no lo trae o si el
@@ -569,9 +814,13 @@ jobs:
     timeout-minutes: 40  # peor medido: 16.6 min
     needs: changes
     if: needs.changes.outputs.code == 'true'
+    outputs:
+      atestado_viejo: ${{ steps.attest.outputs.valid }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los
       # pasos de abajo se saltean y este job termina en verde en segundos.
@@ -581,6 +830,21 @@ jobs:
       - id: attest
         name: Verificar la atestación local
         run: bash scripts/verify-attestation.sh ios
+
+      # REQ-074 (en sombra): lo que el esquema nuevo leería de la atestación POR CELDA. Informa y no decide:
+      # el paso de arriba sigue siendo el único que escribe `valid`, y de él depende qué se saltea. rc 1 («no
+      # vigente») es lo esperado mientras no haya entrada de la celda; rc 2 y 3 dejan el paso rojo pero no el job.
+      - name: Atestación por celda (informa, no decide)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          rc=0
+          python3 -I scripts/gate-attestation.py verificar ios || rc=$?
+          if [ "$rc" -eq 1 ]; then
+            echo "sin atestación por celda vigente (informativo: no decide nada)"
+            exit 0
+          fi
+          exit "$rc"
 
       # REQ-047 S4 — el Xcode lo fija .github/toolchain-pins.json, no el default de
       # la imagen, y el log dice cual se uso. Falla si la imagen no lo trae o si el
@@ -702,6 +966,12 @@ jobs:
         if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:compileKotlinIosArm64 :audio:compileKotlinIosSimulatorArm64
 
+      # AC-074.12 — el source set COMPARTIDO iosMain: es lo que compila un consumidor KMP con targets iOS.
+      # gate.sh ya lo compila; este job no: lo de arriba compila los dos targets, no el metadata común.
+      - name: Compile the shared iosMain source set — AC-074.12
+        if: steps.attest.outputs.valid != 'true'
+        run: ./gradlew :audio:compileIosMainKotlinMetadata
+
       # The only place the shared Kotlin is executed — not merely compiled — under
       # Kotlin/Native. Since WA-3.1 it also runs CinteropSmokeTest (WA-T.3), which
       # is the only check that the wma_* symbols actually resolve from Kotlin and
@@ -795,9 +1065,13 @@ jobs:
     timeout-minutes: 20  # peor medido: 6.4 min
     needs: changes
     if: needs.changes.outputs.code == 'true'
+    outputs:
+      atestado_viejo: ${{ steps.attest.outputs.valid }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los
       # pasos de abajo se saltean y este job termina en verde en segundos.
@@ -807,6 +1081,21 @@ jobs:
       - id: attest
         name: Verificar la atestación local
         run: bash scripts/verify-attestation.sh build
+
+      # REQ-074 (en sombra): lo que el esquema nuevo leería de la atestación POR CELDA. Informa y no decide:
+      # el paso de arriba sigue siendo el único que escribe `valid`, y de él depende qué se saltea. rc 1 («no
+      # vigente») es lo esperado mientras no haya entrada de la celda; rc 2 y 3 dejan el paso rojo pero no el job.
+      - name: Atestación por celda (informa, no decide)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          rc=0
+          python3 -I scripts/gate-attestation.py verificar build || rc=$?
+          if [ "$rc" -eq 1 ]; then
+            echo "sin atestación por celda vigente (informativo: no decide nada)"
+            exit 0
+          fi
+          exit "$rc"
 
       - name: Set up JDK 17
         if: steps.attest.outputs.valid != 'true'
@@ -950,3 +1239,106 @@ jobs:
       - name: Flags del release nativo — MINI-036
         if: steps.attest.outputs.valid != 'true'
         run: python3 scripts/check-release-flags.py
+
+  # REQ-074 (en sombra, D58): el cruce a Windows en el CI. Corre `gate.sh --only windows-cross` en la imagen
+  # fijada por scripts/windows-cross/build-image.sh (base por digest; ninguna acción nueva), con el uid del runner.
+  # Es un job de código como los demás: `needs: changes`, mismo `if`, sin `continue-on-error`. El resumen del run
+  # dice cuántos objetos compiló y cuántos símbolos globales T tiene la DLL (nm -g), para comparar a mano con la Mac.
+  windows-cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # peor medido: 5.2 min el gate adentro (arm64, --cpus 4, 2026-12-10); la imagen y el runner no se midieron
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Construir la imagen y correr windows-cross adentro
+        run: |
+          bash scripts/windows-cross/build-image.sh > "$RUNNER_TEMP/imagen.log"
+          TAG="$(tail -n 1 "$RUNNER_TEMP/imagen.log")"
+          echo "imagen: $TAG"
+          set +e
+          docker run --init --rm -i \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp/home \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            -v "$PWD":/src -w /src \
+            "$TAG" bash -s <<'DENTRO' 2>&1 | tee "$RUNNER_TEMP/cruce.log"
+          mkdir -p "$HOME"
+          rc=0
+          bash scripts/gate.sh --only windows-cross < /dev/null || rc=$?
+          objetos="$(find build/windows-cross \( -name '*.obj' -o -name '*.o' \) 2>/dev/null | wc -l | tr -d ' ')"
+          if [ "$objetos" -gt 0 ]; then echo "WMA_OBJETOS=$objetos"; fi
+          dll="$(find build/windows-cross -name watermelon_audio.dll 2>/dev/null | head -n 1)"
+          if [ -n "$dll" ]; then
+            n="$("${WMA_CROSS_PREFIX}nm" -g "$dll" | awk '$2 == "T"' | wc -l | tr -d ' ')"
+            echo "WMA_SIMBOLOS_T=$n"
+            e="$("${WMA_CROSS_PREFIX}objdump" -p "$dll" | grep -c '+base\[' || true)"
+            echo "WMA_EXPORTS_JNI=$e"
+          fi
+          echo "WMA_RC=$rc"
+          exit "$rc"
+          DENTRO
+          rc=${PIPESTATUS[0]}
+          # El script entra por stdin: si algo lo corta antes del final (un comando que lo lea, el contenedor
+          # que muere), el rc de docker puede ser 0 sin que el gate haya terminado. Sin la línea final, rojo.
+          if ! grep -qx 'WMA_RC=[0-9][0-9]*' "$RUNNER_TEMP/cruce.log"; then
+            echo "el contenedor terminó sin llegar al final del script: el gate no terminó"
+            [ "$rc" -ne 0 ] || rc=1
+          fi
+          exit "$rc"
+
+      - name: Objetos y exports del cruce (informa)
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/cruce.log"
+          {
+            echo "### windows-cross: tamaño del cruce (para comparar a mano con la Mac)"
+            echo
+            objetos=""
+            if [ -f "$log" ]; then
+              objetos="$(sed -n 's/^WMA_OBJETOS=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
+            fi
+            simbolos=""
+            exports=""
+            if [ -f "$log" ]; then
+              simbolos="$(sed -n 's/^WMA_SIMBOLOS_T=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
+              exports="$(sed -n 's/^WMA_EXPORTS_JNI=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
+            fi
+            if [ -n "$objetos" ]; then
+              echo "- objetos compilados (desktop, tests, tests-posix y DLL): $objetos (la Mac da 809)"
+            else
+              echo "- objetos compilados: no se pudo contar (el log no trae WMA_OBJETOS: el gate no llegó a compilar)"
+            fi
+            if [ -n "$simbolos" ]; then
+              echo "- símbolos globales T de la DLL (nm -g): $simbolos (la Mac da 6077)"
+            else
+              echo "- símbolos globales T de la DLL (nm -g): no se pudo contar (no hay DLL o nm no contestó)"
+            fi
+            if [ -n "$exports" ]; then
+              echo "- exports JNI de la DLL (objdump -p): $exports"
+            else
+              echo "- exports JNI de la DLL (objdump -p): no se pudo contar (no hay DLL o objdump no contestó)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # REQ-074 (en sombra): el veredicto por celda. Espera a TODOS los demás jobs (también si fallaron, `always()`)
+  # y escribe en el resumen del run qué habría bloqueado el esquema nuevo. NO es un check requerido: informa.
+  # Un job nuevo va en `needs` (test-gate-final.py lo exige) y en la tabla de scripts/gate-final.py.
+  gate-final:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10  # peor medido: sin medir en el runner (un paso de python3 sobre un JSON)
+    needs: [changes, lints, cpp-tests, cpp-tests-asan, cpp-tests-tsan, build, windows-cross, cpp-tests-macos, ios]
+    if: ${{ always() }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Veredicto por celda (en sombra, informa y no bloquea)
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENTO: ${{ github.event_name }}
+        run: python3 -I scripts/gate-final.py veredicto --resumen "$GITHUB_STEP_SUMMARY"

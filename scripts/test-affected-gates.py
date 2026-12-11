@@ -27,6 +27,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -1808,9 +1809,10 @@ while True:
         m.LOG_BIN, m.CENTINELA_LIMITE = falso, 3.0
         self.addCleanup(lambda: (setattr(m, "LOG_BIN", viejos[0]), setattr(m, "CENTINELA_LIMITE", viejos[1])))
         salida = os.path.join(self.a.bin, "falso-%s.txt" % modo)
-        with contextlib.redirect_stdout(io.StringIO()):
+        self.rc_trazar, self.err_trazar = None, io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(self.err_trazar):
             try:
-                m.trazar(self.a.d, [c.replace("MARCA", marca) for c in comando], salida)
+                self.rc_trazar = m.trazar(self.a.d, [c.replace("MARCA", marca) for c in comando], salida)
             except m.Indeterminado as e:
                 return str(e), salida
         return None, salida
@@ -1839,12 +1841,129 @@ while True:
         self.assertFalse(os.path.exists(salida))
 
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
-    def test_un_aviso_de_mensajes_perdidos_no_da_traza(self):
-        # AC-074.2. Atrapa: ignorar el aviso de `log stream` (\"Messages dropped during live streaming\"): faltan
-        # lecturas y la auditoría las tomaría por inexistentes.
+    def test_un_aviso_de_mensajes_perdidos_no_da_traza_y_tiene_su_propio_rc(self):
+        # AC-074.2. Atrapa: ignorar el aviso de `log stream` ("Messages dropped during live streaming"): faltan
+        # lecturas y la auditoría las tomaría por inexistentes; o convertirlo en el rc 1 de un test rojo: el gate
+        # no distinguiría «la suite anduvo y la traza se perdió» de una traza rota.
+        m = modulo()
         motivo, salida = self._trazar_con_log_falso("perdidas", ["/usr/bin/true"])
-        self.assertIn("mensajes perdidos", motivo or "")
+        self.assertIsNone(motivo, "la pérdida no es una excepción: es el rc propio")
+        self.assertEqual(self.rc_trazar, m.RC_TRAZA_PERDIDA)
+        self.assertIn("mensajes perdidos", self.err_trazar.getvalue())
         self.assertFalse(os.path.exists(salida))
+
+    def test_el_rc_de_la_traza_perdida_no_es_ninguno_de_los_otros(self):
+        # AC-074.2. Atrapa: elegir un rc que ya significa otra cosa (0 verde, 1 rojo, 2 uso, 3 indeterminado) y el
+        # encabezado que no lo documenta.
+        m = modulo()
+        self.assertNotIn(m.RC_TRAZA_PERDIDA, (0, m.RC_ROJO, m.RC_USO, m.RC_INDETERMINADO))
+        with open(SCRIPT, encoding="utf-8") as f:
+            cabecera = f.read().split("import argparse")[0]
+        self.assertRegex(cabecera, r"(?m)^#\s+%d\s.*mensajes perdidos" % m.RC_TRAZA_PERDIDA)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_con_perdidas_manda_el_rc_del_comando_si_fallo(self):
+        # AC-074.2. Atrapa: tapar con el rc de «traza perdida» un comando que falló (un test rojo parecería sólo
+        # «sin auditar»), y un comando que sale con el mismo número que la traza perdida (se lo confundiría con ella).
+        m = modulo()
+        for nombre, comando, esperado in (("falla", ["/bin/sh", "-c", "exit 5"], 5),
+                                         ("sale-con-el-rc-propio", ["/bin/sh", "-c", "exit %d" % m.RC_TRAZA_PERDIDA], m.RC_ROJO)):
+            with self.subTest(nombre):
+                motivo, salida = self._trazar_con_log_falso("perdidas", comando)
+                self.assertIsNone(motivo)
+                self.assertEqual(self.rc_trazar, esperado)
+                self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_un_comando_que_sale_con_el_rc_de_la_traza_perdida_sin_perdidas_sale_1(self):
+        # AC-074.2. Atrapa: devolver tal cual el rc del comando cuando coincide con el de la traza perdida.
+        m = modulo()
+        archivo = os.path.join(self.a.d, CPP_DIR, "f007.cpp")
+        salida = os.path.join(self.a.bin, "rc4.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "/bin/sh", "-c",
+                                   '/bin/cat "$0" >/dev/null; exit %d' % m.RC_TRAZA_PERDIDA, archivo], self.a.d)
+        self.assertEqual(rc, m.RC_ROJO, out + err)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_el_cli_devuelve_el_rc_de_la_traza_perdida(self):
+        # AC-074.2. Atrapa: que `_main_auditoria` convierta la pérdida en rojo (1), que es lo que hacía con todo lo que
+        # lanzaba Indeterminado.
+        m = modulo()
+        falso = os.path.join(self.a.bin, "log-perdidas-cli")
+        with open(falso, "w") as f:
+            f.write(self.LOG_FALSO % ("perdidas", os.path.join(self.a.bin, "marca-cli")))
+        os.chmod(falso, 0o755)
+        viejos = (m.LOG_BIN, m.CENTINELA_LIMITE)
+        m.LOG_BIN, m.CENTINELA_LIMITE = falso, 3.0
+        self.addCleanup(lambda: (setattr(m, "LOG_BIN", viejos[0]), setattr(m, "CENTINELA_LIMITE", viejos[1])))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = m.main(["--trazar", "--raiz", self.a.d, "--salida", os.path.join(self.a.bin, "cli.txt"), "--", "/usr/bin/true"])
+        self.assertEqual(rc, m.RC_TRAZA_PERDIDA)
+
+    def test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_sigue_en_file_read_estrella(self):
+        # AC-074.2 (D60). Atrapa: un perfil que reporta todo el build dir y los objetos de git (`log stream` perdía
+        # mensajes con ese volumen), o que se angosta a `file-read-data`: medido sobre la suite entera, el stream deja de
+        # ver la lectura que hace el ejecutable de test de varios archivos que `git` ya había leído.
+        m = modulo()
+        perfil = m.perfil_de_traza("/r/repo")
+        self.assertIn("(allow file-read* (with report)", perfil)
+        for carpeta in m.CARPETAS_IGNORADAS:
+            self.assertIn(carpeta, perfil.replace("\\", ""))
+        self.assertIn(".git/", perfil.replace("\\", ""))
+
+    def _lecturas_de(self, repo, comando, nombre):
+        """Lo que `--trazar` anota para `comando` en `repo` (un Repo)."""
+        salida = os.path.join(self.a.bin, nombre)
+        rc, out, err = correr_cli(["--trazar", "--raiz", repo.d, "--salida", salida, "--", *comando], repo.d)
+        self.assertEqual(rc, 0, out + err)
+        return modulo().leer_traza(salida)[1]
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado(self):
+        # AC-074.2 (D60). Atrapa: seguir registrando las lecturas del build dir y de `.git/` (volumen que hace
+        # perder mensajes), o pasarse y perder una lectura trackeada: una carpeta cuyo nombre EMPIEZA como una
+        # ignorada (`build-logic/`, `buildSrc/`) o un archivo que se llama como ella.
+        r = self.a.r
+        for rel in ("build-logic/s.kts", "buildSrc/b.kt", "docs/build", "x/builder/y.txt", "x/.gradlew"):
+            r.escribir(rel)
+        r.commit("nombres que parecen ignorados")
+        d = r.d
+        ignorados = [os.path.join(d, "audio/src/main/cpp/tests/build/ninja.log"), os.path.join(d, "audio/.cxx/x/y.o"),
+                     os.path.join(d, "x/build/z.txt"), os.path.join(d, "build/w.txt"), os.path.join(d, ".gradle/g.bin")]
+        for i in ignorados:
+            os.makedirs(os.path.dirname(i), exist_ok=True)
+            with open(i, "w") as f:
+                f.write("x\n")
+        trackeados = [os.path.join(d, x) for x in ("build-logic/s.kts", "buildSrc/b.kt", "docs/build", "x/builder/y.txt", "x/.gradlew", CPP_DIR + "/f007.cpp")]
+        git_head = os.path.join(d, ".git", "HEAD")
+        lecturas = self._lecturas_de(r, ["/bin/sh", "-c", 'for f in "$@"; do /bin/cat "$f" >/dev/null; done', "sh", *ignorados, git_head, *trackeados], "angosta.txt")
+        self.assertEqual(sorted(a for a in ignorados + [git_head] if a in lecturas), [], "lecturas que no pueden ser trackeadas")
+        self.assertEqual(sorted(t for t in trackeados if "cat" not in lecturas.get(t, set())), [], "lecturas trackeadas perdidas")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_una_raiz_con_metacaracteres_de_regex_sigue_angostando(self):
+        # AC-074.2 (D60). Atrapa: la raíz pegada tal cual en la regex del perfil: con `(`, `+` o `.` la regex no es
+        # la ruta, y el build dir vuelve a reportarse (o el perfil no compila y no hay traza).
+        class RepoRaro(Repo):
+            def __init__(self, test):
+                tmp = tempfile.mkdtemp(prefix="wma-ag.")
+                test.addCleanup(shutil.rmtree, tmp, True)
+                self.d = os.path.join(os.path.realpath(tmp), "a.b(c)+d[e]")
+                os.makedirs(self.d)
+                self.git("init", "-q", "-b", "master")
+                for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false"), ("core.hooksPath", os.devnull)):
+                    self.git("config", k, v)
+        r = RepoRaro(self)
+        r.escribir("src/a.txt")
+        r.commit("c")
+        os.makedirs(os.path.join(r.d, "build"))
+        build = os.path.join(r.d, "build", "z.txt")
+        with open(build, "w") as f:
+            f.write("x\n")
+        a = os.path.join(r.d, "src", "a.txt")
+        lecturas = self._lecturas_de(r, ["/bin/sh", "-c", '/bin/cat "$0" "$1" >/dev/null', build, a], "rara.txt")
+        self.assertIn("cat", lecturas.get(a, set()))
+        self.assertNotIn(build, lecturas)
 
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
     def test_ningun_log_stream_queda_vivo_despues_de_un_term(self):
@@ -1893,6 +2012,15 @@ while True:
         self.assertNotEqual(rc, 0, out + err)
         self.assertIn("el árbol cambió durante la corrida", err)
         self.assertFalse(os.path.exists(salida), "no se escribe la traza")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_el_arbol_cambiado_con_mensajes_perdidos_sigue_siendo_una_falla_de_la_traza(self):
+        # AC-074.2. Atrapa: que la pérdida de mensajes mande sobre las demás fallas: sólo ella da el rc propio (sin
+        # auditar); un árbol cambiado es del instrumento y da rojo (Indeterminado, rc 1 por el CLI).
+        archivo = os.path.join(self.a.d, CPP_DIR, "f007.cpp")
+        motivo, salida = self._trazar_con_log_falso("perdidas", ["sh", "-c", 'echo x >> "$0"', archivo])
+        self.assertIn("el árbol cambió durante la corrida", motivo or "")
+        self.assertFalse(os.path.exists(salida))
 
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
     def test_lo_que_escribe_trazar_lo_acepta_auditar(self):
@@ -1977,6 +2105,127 @@ while True:
         r.escribir("forzado.dat", "uno\n")
         r.escribir("ignorado.dat", "x\n")
         self.assertEqual(m.huella_arbol(r.d), h0, "lo ignorado y no trackeado no cuenta")
+
+
+class TestPerfilDeTraza(unittest.TestCase):
+    """AC-074.2 (D60): lo que el perfil de `--trazar` deja de registrar. Corre también fuera de macOS: sólo lee el texto
+    del perfil y la lista de archivos trackeados."""
+
+    @staticmethod
+    def _exclusiones(raiz):
+        perfil = modulo().perfil_de_traza(raiz)
+        return [re.compile(r.replace('\\"', '"')) for r in re.findall(r'regex #"((?:[^"\\]|\\.)*)"', perfil)]
+
+    def test_ningun_archivo_trackeado_cae_bajo_una_exclusion_del_perfil(self):
+        # AC-074.2. Atrapa: una exclusión que tapa una carpeta trackeada (`scripts`, o `.git` sin la barra, que se lleva
+        # `.github/`): la traza no vería sus lecturas y la auditoría daría verde sin haberlas contrastado.
+        raiz = os.path.realpath(REPO_REAL)
+        regex = self._exclusiones(raiz)
+        self.assertGreaterEqual(len(regex), 2, "el perfil ya no excluye por regex: este test quedaría vacío")
+        p = subprocess.run(["git", "-C", raiz, "ls-files", "-z"], env=_env(), capture_output=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        trackeados = [x.decode("utf-8", "surrogateescape") for x in p.stdout.split(b"\0") if x]
+        self.assertGreater(len(trackeados), 100)
+        tapados = sorted(t for t in trackeados if any(r.search(raiz + "/" + t) for r in regex))
+        self.assertEqual(tapados[:5], [], "trackeados bajo una exclusión del perfil (%d)" % len(tapados))
+
+    def test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_deja_lo_trackeable(self):
+        # AC-074.2 (D60). Atrapa: un perfil que vuelve a reportar el build dir o los objetos de `.git` (`log stream`
+        # pierde mensajes), o que se pasa y tapa un nombre parecido: `build-logic/`, un archivo `docs/build`. Es el
+        # mismo caso que el de macOS con `sandbox-exec`, sobre las regex del perfil, y corre también en Linux; las
+        # raíces con metacaracteres de regex tienen que seguir angostando.
+        for raiz in ("/r/repo", "/r/a.b(c)+d[e]"):
+            regex = self._exclusiones(raiz)
+            tapa = lambda ruta: any(r.search(ruta) for r in regex)
+            for rel in ("audio/src/main/cpp/tests/build/ninja.log", "audio/.cxx/x/y.o", "x/build/z.txt", "build/w.txt",
+                        ".gradle/g.bin", ".deps/d", ".bench-build/b", "build-san/s", ".kotlin/k", ".git/objects/ab/cd"):
+                self.assertTrue(tapa(raiz + "/" + rel), "se reporta: %s (raíz %s)" % (rel, raiz))
+            for rel in ("build-logic/s.kts", "buildSrc/b.kt", "docs/build", "x/builder/y.txt", "x/.gradlew", ".github/ci.yml",
+                        ".gitignore", "audio/src/main/cpp/f007.cpp"):
+                self.assertFalse(tapa(raiz + "/" + rel), "se pierde: %s (raíz %s)" % (rel, raiz))
+            self.assertFalse(tapa("/otra" + raiz + "/build/z.txt"), "la regex está anclada a la raíz")
+
+
+class TestCorredorDeMutantes(unittest.TestCase):
+    """AC-074.13: la lógica de «no evaluable acá» de mutate-affected-gates.py. Corre en Linux y en macOS: los tests
+    salteados salen de un módulo falso corrido con el unittest real, y la plataforma se pasa."""
+
+    FALSO = (
+        "import shutil, sys, unittest\n"
+        "class T(unittest.TestCase):\n"
+        "    @unittest.skip('sólo macOS')\n"
+        "    def test_salta(self): pass\n"
+        "    def test_corre(self): pass\n"
+        "    def test_cae(self): self.fail('x')\n"
+        "    @unittest.skipUnless(sys.platform == 'darwin', 'sólo macOS')\n"
+        "    def test_darwin(self): pass\n"
+        "    @unittest.skipUnless(shutil.which('no-existe'), 'sin la herramienta')\n"
+        "    def test_otro_skip(self): pass\n"
+        "    def test_sin_decorar(self): pass\n")
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("mutate_ag", os.path.join(AQUI, "mutate-affected-gates.py"))
+        cls.mut = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mut)
+        cls.tmp = tempfile.mkdtemp(prefix="wma-mut-falso.")
+        cls.archivo = os.path.join(cls.tmp, "t_falso.py")
+        with open(cls.archivo, "w", encoding="utf-8") as f:
+            f.write(cls.FALSO)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def corrida(self, nombre):
+        p = subprocess.run([sys.executable, "-m", "unittest", "-v", "t_falso.T." + nombre], cwd=self.tmp, env=_env(),
+                           capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout + p.stderr
+
+    def mutante(self, nombre, *tests):
+        return ("g", nombre, "f.py", [], ["T." + t for t in tests])
+
+    def test_un_test_saltado_se_reconoce_y_ninguno_mas_AC_074_13(self):
+        # Atrapa: tomar por «saltado» un test que corrió y pasó o que cayó (un mutante que SÍ corre quedaría fuera).
+        self.assertTrue(self.mut.salteado(*self.corrida("test_salta")))
+        self.assertFalse(self.mut.salteado(*self.corrida("test_corre")))
+        self.assertFalse(self.mut.salteado(*self.corrida("test_cae")))
+        self.assertFalse(self.mut.salteado(*self.corrida("test_noexiste")))
+        self.assertFalse(self.mut.salteado(0, ""))
+        self.assertFalse(self.mut.salteado(1, "Ran 1 test in 0.0s\n\nOK (skipped=1)\n"))
+        self.assertEqual(self.mut.motivo_del_skip(self.corrida("test_salta")[1]), "sólo macOS")
+
+    def previos(self, *nombres):
+        return {"T." + n: self.corrida(n) for n in nombres}
+
+    def test_no_evaluable_es_todo_saltado_y_fuera_de_macos_AC_074_13(self):
+        # Atrapa: dar por no evaluable un mutante con algún test que corrió (esconde un sobreviviente), o hacerlo en
+        # macOS (donde un test salteado es un sobreviviente de verdad).
+        previos = self.previos("test_salta", "test_corre", "test_cae")
+        todos = [self.mutante("A", "test_salta"), self.mutante("B", "test_salta", "test_corre"),
+                 self.mutante("C", "test_corre"), self.mutante("D", "test_cae"),
+                 self.mutante("E", "test_noexiste"), ("g", "F", "f.py", [], [])]
+        self.assertEqual(self.mut.no_evaluables(todos, previos, "linux"), {"A": "sólo macOS"})
+        self.assertEqual(self.mut.no_evaluables(todos, previos, "darwin"), {})
+        self.assertEqual(self.mut.no_evaluables(todos, previos, "win32"), {"A": "sólo macOS"})
+
+    def test_los_marcados_salen_de_los_decoradores_con_darwin_AC_074_13(self):
+        # Atrapa: marcar un skip que no es de plataforma (un `skipUnless` por falta de herramienta) o perder uno.
+        self.assertEqual(self.mut.tests_solo_macos(self.archivo), {"T.test_darwin"})
+        real = self.mut.tests_solo_macos(os.path.join(AQUI, "test-affected-gates.py"))
+        self.assertGreater(len(real), 10)
+        self.assertTrue(all(x.startswith("TestAuditoria.") for x in real), sorted(real))
+
+    def test_el_tope_exige_que_lo_no_evaluable_sea_exactamente_lo_marcado_AC_074_13(self):
+        # Atrapa: un skip nuevo (o un decorador sin `darwin`) que esconde mutantes sin que nadie lo vea, o un marcado
+        # que en realidad corre.
+        mut = [self.mutante("A", "test_salta"), self.mutante("B", "test_corre"), self.mutante("C", "test_darwin")]
+        marcados = {"T.test_salta", "T.test_darwin"}
+        self.assertIsNone(self.mut.tope(mut, {"A": "m", "C": "m"}, marcados))
+        self.assertIn("de más: ['A']", self.mut.tope(mut, {"A": "m", "C": "m"}, {"T.test_darwin"}))
+        self.assertIn("de menos: ['C']", self.mut.tope(mut, {"A": "m"}, marcados))
+        self.assertIn("2 != 1", self.mut.tope([mut[0]], {"A": "m", "B": "m"}, marcados))
+        self.assertIsNone(self.mut.tope(mut, {}, set()))
 
 
 if __name__ == "__main__":

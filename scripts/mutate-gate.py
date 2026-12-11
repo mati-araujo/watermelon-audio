@@ -3,7 +3,8 @@
 # Los mutantes de gate.sh, build-harness.sh, del `device` de Gradle y de lo que gate-attestation.py hace
 # visible en gate.sh (REQ-074 S2: AC-074.2, .4, .5, .8 y .12).
 #
-#   python3 scripts/mutate-gate.py [--lista]
+#   python3 scripts/mutate-gate.py [--solo TEXTO]... [--lista]
+#     --solo: sólo los mutantes cuya guarda o nombre contiene TEXTO (para iterar; la corrida entera no lo usa)
 #
 # Copia los archivos bajo prueba a un tmpdir por mutante, aplica UNA sustitución textual y corre sólo
 # los tests de scripts/test-gate-stubs.py que deben cazarla (GATE_STUBS_FUENTE apunta a la copia):
@@ -52,6 +53,7 @@ CHK = "TestChequeoReal."
 ESP = "TestEspera."
 REV = "TestCierreDeRevision."
 WAT = "TestWatchers."
+PER = "TestTrazaPerdida."
 
 
 class ErrorDelCorredor(Exception):
@@ -477,7 +479,7 @@ MUTANTES = [
      [('    elif ! git commit --amend --no-edit --quiet --only -- "$ATTESTATION"; then', '    elif git commit --amend --no-edit --quiet --only -- "$ATTESTATION" && false; then')],
      [REV + "test_si_el_amend_falla_es_rojo_con_su_mensaje_y_no_dice_commiteada_AC_074_4"]),
     ("el mensaje final dice lo que pasó con la atestación (punto 9)", "«se atesto igual» siempre", GATE,
-     [('fallo %s. %s\\n\' "${FALLOS:-?}" "$(que_paso_con_la_atestacion)"', 'fallo %s. Lo que dio verde se atesto igual; lo rojo, no.%s\\n\' "${FALLOS:-?}" ""')],
+     [('"${FALLOS:-?}" "$(que_paso_con_la_atestacion)" \\\n', '"${FALLOS:-?}" "Lo que dio verde se atesto igual; lo rojo, no." \\\n')],
      [REV + "test_con_deriva_y_rojo_no_dice_que_se_atesto_igual_AC_074_4",
       REV + "test_con_registrar_fallido_y_rojo_no_dice_que_se_atesto_igual_AC_074_4",
       REV + "test_con_only_rojo_dice_que_only_no_atesta_AC_074_4",
@@ -510,6 +512,155 @@ MUTANTES = [
       ('    HEAD_T="$(git rev-parse HEAD 2>/dev/null)"\n    REF_T="$(rama_de_head)"\n    DRIFT="$(deriva_de_head)"',
        '    sed \'s/^/  /\' "$WORK_DIR/registrar.err"\n    HEAD_T="$(git rev-parse HEAD 2>/dev/null)"\n    REF_T="$(rama_de_head)"\n    DRIFT="$(deriva_de_head)"')],
      [REV + "test_un_commit_o_un_cambio_de_rama_mientras_registrar_trabaja_no_escribe_ni_con_no_amend_AC_074_4"]),
+    # --- AC-074.2: la suite verde con la traza perdida no es un rojo ni se atesta
+    ("la traza perdida no es un test rojo (AC-074.2)", "el rc 4 de --trazar es un rojo de la suite", GATE,
+     [('    if [ "$rc" -eq "$RC_TRAZA_PERDIDA" ]; then\n', '    if false; then\n')],
+     [PER + "test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2"]),
+    ("la traza perdida no es un test rojo (AC-074.2)", "cualquier rc de --trazar es «traza perdida»", GATE,
+     [('    if [ "$rc" -eq "$RC_TRAZA_PERDIDA" ]; then\n', '    if [ "$rc" -ne 0 ]; then\n')],
+     [PER + "test_una_traza_que_falla_por_otra_causa_sigue_siendo_roja_AC_074_2", PER + "test_una_suite_roja_manda_sobre_la_traza_AC_074_2"]),
+    ("el rc de la traza perdida es el mismo en gate.sh y en affected-gates.py (AC-074.2)", "el 4 de gate.sh se desfasa", GATE,
+     [("RC_TRAZA_PERDIDA=4\n", "RC_TRAZA_PERDIDA=5\n")],
+     [PER + "test_el_rc_de_la_traza_perdida_de_gate_sh_es_el_de_affected_gates_AC_074_2"]),
+    ("sin traza no hay auditoría ni repetición de la suite (AC-074.2)", "la celda sigue a salteados, sf3 y audit", GATE,
+     [('        return "$CELDA_SIN_AUDITAR"\n', '        :\n')],
+     [PER + "test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2"]),
+    ("la traza perdida no es verde (AC-074.2)", "la celda devuelve 0 y se atesta", GATE,
+     [('        return "$CELDA_SIN_AUDITAR"\n', '        return 0\n')],
+     [PER + "test_con_afectados_atesta_lo_demas_y_no_mueve_nada_de_la_celda_AC_074_2"]),
+    ("la traza perdida no es un rojo de la celda (AC-074.2)", "la celda devuelve 1 y borra su entrada", GATE,
+     [('        return "$CELDA_SIN_AUDITAR"\n', '        return 1\n')],
+     [PER + "test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2"]),
+    ("la traza perdida no es un rojo de la celda (AC-074.2)", "run_cell no distingue el estado", GATE,
+     [('    elif [ "$rc_celda" -eq "$CELDA_SIN_AUDITAR" ]; then\n', '    elif false; then\n')],
+     [PER + "test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2"]),
+    ("la traza perdida no borra la entrada vigente (AC-074.2)", "la celda sin auditar se registra como roja", GATE,
+     [("        printf '%s\\tsin-auditar\\n' \"$c\" >> \"$CELDAS_FILE\"\n", "        printf '%s\\trojo\\n' \"$c\" >> \"$CELDAS_FILE\"\n")],
+     [PER + "test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2"]),
+    ("la traza perdida no se anota como atestada (AC-074.2)", "el resumen dice atestada", GATE,
+     [('        sin-auditar) palabra "$c" "sin auditar: la suite dio verde pero la traza de lecturas se perdio; no se atesta" ;;\n',
+       '        sin-auditar) palabra "$c" "atestada" ;;\n')],
+     [PER + "test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2"]),
+    ("el aviso de la celda dice «suite verde, sin auditar» (AC-074.2)", "el aviso de la celda sin su texto", GATE,
+     [("suite verde, sin auditar: `log stream` perdio", "`log stream` perdio")],
+     [PER + "test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2"]),
+    ("el final sale distinto de cero con un mensaje propio (AC-074.2)", "sin auditar sale 0", GATE,
+     [('"$NO_AUDITADAS" "$(que_paso_con_la_atestacion)" >&2\n    exit 1\n', '"$NO_AUDITADAS" "$(que_paso_con_la_atestacion)" >&2\n    exit 0\n')],
+     [PER + "test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2"]),
+    ("el final sale distinto de cero con un mensaje propio (AC-074.2)", "sin auditar se dice «GATE ROJO»", GATE,
+     [("GATE SIN AUDITAR", "GATE ROJO")],
+     [PER + "test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2"]),
+    ("sin auditar no se pierde tras una deriva (AC-074.2)", "el aviso va después de la deriva", GATE,
+     [("if [ -n \"$NO_AUDITADAS\" ]; then\n    printf '\\n\\033[1mGATE SIN AUDITAR", "if [ -n \"$NO_AUDITADAS\" ] && [ -z \"$DRIFT\" ]; then\n    printf '\\n\\033[1mGATE SIN AUDITAR")],
+     [PER + "test_con_deriva_tambien_sale_distinto_de_cero_AC_074_2"]),
+    ("sin auditar no se pierde tras un rojo (AC-074.2)", "el rojo no nombra la celda sin auditar", GATE,
+     [('        "${NO_AUDITADAS:+ Sin auditar (suite verde, traza perdida): $NO_AUDITADAS.}" >&2\n', '        "" >&2\n')],
+     [PER + "test_la_traza_perdida_junto_a_otro_rojo_dice_las_dos_cosas_AC_074_2"]),
+    ("sin auditar no pone RC ni nota un fallo (AC-074.2)", "sin auditar anota un fallo", GATE,
+     [('        NO_AUDITADAS="${NO_AUDITADAS:+$NO_AUDITADAS, }$c"\n', '        NO_AUDITADAS="${NO_AUDITADAS:+$NO_AUDITADAS, }$c"\n        nota_fallo\n')],
+     [PER + "test_un_rojo_de_los_guardrails_no_se_anota_dos_veces_si_despues_hay_una_celda_sin_auditar_AC_074_2"]),
+    ("sin auditar no mueve los campos viejos (AC-074.2)", "la celda sin auditar cuenta como verde al armar la corrida", GATE,
+     [('            *)     printf \'"%s":{"resultado":"no-corrida"}\' "$c" ;;', '            sin-auditar) printf \'"%s":{"resultado":"rojo"}\' "$c" ;;\n            *)     printf \'"%s":{"resultado":"no-corrida"}\' "$c" ;;')],
+     [PER + "test_la_completa_conserva_la_entrada_y_el_gates_viejo_de_la_celda_AC_074_2"]),
+
+    # --- AC-074.12: el reintento sólo tapa la falla del simulador
+    ("el reintento exige un timeout o una firma (AC-074.12)", "se reintenta toda falla", GATE,
+     [('        SIM_MOTIVO="la falla (rc=$rc) no es un timeout ni una firma conocida de CoreSimulator que no responde"\n    fi\n    return 1',
+       '        return 0\n    fi\n    return 1')],
+     [SIM + "test_una_falla_que_no_se_reconoce_es_rojo_sin_reintento_AC_074_12"]),
+    ("el reintento exige un timeout o una firma (AC-074.12)", "el mensaje no dice por qué no reintentó (falla desconocida)", GATE,
+     [('SIM_MOTIVO="la falla (rc=$rc) no es un timeout ni una firma conocida de CoreSimulator que no responde"', 'SIM_MOTIVO="no"')],
+     [SIM + "test_una_falla_que_no_se_reconoce_es_rojo_sin_reintento_AC_074_12"]),
+    ("un test fallado no se reintenta (AC-074.12)", "el reintento ignora un test fallado", GATE,
+     [('    elif sim_test_fallado "$log"; then\n', '    elif false; then\n')],
+     [SIM + "test_un_test_fallado_es_rojo_sin_reintento_en_cada_formato_de_gradle_AC_074_12"]),
+    ("un test fallado no se reintenta (AC-074.12)", "el mensaje no dice por qué no reintentó (test fallado)", GATE,
+     [('SIM_MOTIVO="el log dice que corrieron tests y alguno fallo: un test rojo no se tapa con un reintento"', 'SIM_MOTIVO="no"')],
+     [SIM + "test_un_test_fallado_es_rojo_sin_reintento_en_cada_formato_de_gradle_AC_074_12"]),
+    ("un test fallado no se reintenta ni con timeout (AC-074.12)", "el timeout manda sobre el test fallado", GATE,
+     [('    elif sim_test_fallado "$log"; then\n', '    elif [ "$rc" -ne 124 ] && sim_test_fallado "$log"; then\n')],
+     [SIM + "test_un_timeout_con_un_test_ya_fallado_en_el_log_es_rojo_sin_reintento_AC_074_12"]),
+    ("un test fallado no se reintenta ni con firma (AC-074.12)", "la firma manda sobre el test fallado", GATE,
+     [('    elif sim_test_fallado "$log"; then\n', '    elif sim_test_fallado "$log" && ! sim_no_responde "$log"; then\n')],
+     [SIM + "test_un_test_fallado_con_una_firma_de_coresimulator_en_el_log_sigue_siendo_rojo_AC_074_12"]),
+    ("un timeout se reintenta (AC-074.12)", "el timeout no reintenta", GATE,
+     [('    elif [ "$rc" -eq 124 ]; then\n        return 0\n', '    elif false; then\n        return 0\n')],
+     [SIM + "test_el_timeout_del_paso_reintenta_aunque_el_log_este_vacio_AC_074_12"]),
+    ("un timeout se reintenta con el log vacío (AC-074.12)", "el timeout exige una firma", GATE,
+     [('    elif [ "$rc" -eq 124 ]; then\n        return 0\n', '    elif [ "$rc" -eq 124 ] && sim_no_responde "$log"; then\n        return 0\n')],
+     [SIM + "test_el_timeout_del_paso_reintenta_aunque_el_log_este_vacio_AC_074_12"]),
+    ("una señal que el watcher no causó no es timeout (AC-074.12)", "todo rc >= 128 es timeout", GATE,
+     [('    [ "$rc" -ge 128 ] && [ -e "$marca" ] && rc=124\n', '    [ "$rc" -ge 128 ] && rc=124\n')],
+     [SIM + "test_una_muerte_por_senal_que_el_watcher_no_causo_es_rojo_sin_reintento_AC_074_12",
+      SIM + "test_el_harness_muerto_por_senal_es_rojo_sin_reintento_AC_074_12"]),
+    ("un timeout real sigue siendo 124 (AC-074.12)", "el watcher mata sin dejar la marca", GATE,
+     [('        : > "$marca"\n', '')],
+     [SIM + "test_el_timeout_del_paso_reintenta_aunque_el_log_este_vacio_AC_074_12"]),
+    ("la marca del timeout es de cada intento (AC-074.12)", "la marca no se borra y es común a los intentos", GATE,
+     [('    local marca="$WORK_DIR/marca-timeout.$pid"\n    rm -f "$marca"\n', '    local marca="$WORK_DIR/marca-timeout"\n'),
+      ('    rm -f "$marca"\n    return "$rc"', '    return "$rc"')],
+     [SIM + "test_la_marca_del_timeout_no_sobrevive_al_intento_AC_074_12"]),
+    ("una muerte por señal es roja sin reintento (AC-074.12)", "la señal reintenta", GATE,
+     [('    elif [ "$rc" -ge 128 ]; then\n        SIM_MOTIVO=', '    elif [ "$rc" -ge 128 ]; then\n        return 0\n        SIM_MOTIVO=')],
+     [SIM + "test_una_muerte_por_senal_que_el_watcher_no_causo_es_rojo_sin_reintento_AC_074_12"]),
+    ("una muerte por señal es roja sin reintento (AC-074.12)", "la firma de CoreSimulator manda sobre la señal", GATE,
+     [('    elif [ "$rc" -ge 128 ]; then\n', '    elif [ "$rc" -ge 128 ] && ! sim_no_responde "$log"; then\n')],
+     [SIM + "test_una_muerte_por_senal_con_una_firma_de_coresimulator_en_el_log_sigue_roja_AC_074_12"]),
+    ("una muerte por señal es roja sin reintento (AC-074.12)", "el mensaje no dice el rc ni la señal posible", GATE,
+     [('SIM_MOTIVO="el paso termino con rc=$rc (puede ser la señal $(( rc - 128 ))) sin que venciera su timeout: no es un simulador que no responde"', 'SIM_MOTIVO="no"')],
+     [SIM + "test_una_muerte_por_senal_que_el_watcher_no_causo_es_rojo_sin_reintento_AC_074_12"]),
+    ("una firma de CoreSimulator se reintenta (AC-074.12)", "las firmas no reintentan", GATE,
+     [('    elif sim_no_responde "$log"; then\n        return 0\n', '    elif false; then\n        return 0\n')],
+     [SIM + "test_reintento_con_simulador_nuevo_AC_074_12"]),
+    ("sin log del intento no se reintenta (AC-074.12)", "GATE_VERBOSE no impide el reintento", GATE,
+     [('    if [ -n "${GATE_VERBOSE:-}" ] || [ ! -e "$log" ]; then', '    if [ ! -e "$log" ]; then')],
+     [SIM + "test_con_gate_verbose_no_hay_log_y_no_se_reintenta_AC_074_12"]),
+    ("sin log del intento no se reintenta (AC-074.12)", "sin log se reintenta", GATE,
+     [('    if [ -n "${GATE_VERBOSE:-}" ] || [ ! -e "$log" ]; then', '    if false; then')],
+     [SIM + "test_con_gate_verbose_no_hay_log_y_no_se_reintenta_AC_074_12"]),
+    ("el log que se mira es el del intento (AC-074.12)", "se mira el log de otro paso", GATE,
+     [('    local log="$LOG_DIR/wma-gate-${gate}-${label}.log"\n    STEP_LIMIT="$SIM_STEP_TIMEOUT"', '    local log="$LOG_DIR/wma-gate-${gate}-audit.log"\n    STEP_LIMIT="$SIM_STEP_TIMEOUT"')],
+     [SIM + "test_el_timeout_del_paso_reintenta_aunque_el_log_este_vacio_AC_074_12",
+      SIM + "test_un_test_fallado_es_rojo_sin_reintento_en_cada_formato_de_gradle_AC_074_12"]),
+    ("la falla sin reintento se dice y es roja (AC-074.12)", "sin reintento no dice nada", GATE,
+     [("        printf '     sin reintento: %s\\n' \"$SIM_MOTIVO\"\n", "")],
+     [SIM + "test_una_falla_que_no_se_reconoce_es_rojo_sin_reintento_AC_074_12"]),
+    ("la falla sin reintento se dice y es roja (AC-074.12)", "sin reintento devuelve verde", GATE,
+     [('        STEP_LIMIT=""\n        return 1\n    fi\n    printf \'     el paso toca el simulador y no respondio', '        STEP_LIMIT=""\n        return 0\n    fi\n    printf \'     el paso toca el simulador y no respondio')],
+     [SIM + "test_una_falla_que_no_se_reconoce_es_rojo_sin_reintento_AC_074_12"]),
+    ("el harness también reintenta sólo lo reconocible (AC-074.12)", "el harness reintenta toda falla", GATE,
+     [('    if ! sim_reintentable "$LAST_RC" "$log"; then\n', '    if false; then\n')],
+     [SIM + "test_el_harness_con_una_falla_sin_firma_no_reintenta_AC_074_12"]),
+    ("un test fallado en formato Kotlin/Native o JVM (AC-074.12)", "el formato `Clase.test[target] FAILED` no se reconoce", GATE,
+     [("-e '^[^>[:space:]].*(\\[[A-Za-z0-9_]+\\]| > .+) FAILED$'", "-e 'ZZZ-nunca'")],
+     [SIM + "test_un_test_fallado_es_rojo_sin_reintento_en_cada_formato_de_gradle_AC_074_12"]),
+    ("un test fallado en formato Gradle (AC-074.12)", "«N tests completed, M failed» no se reconoce", GATE,
+     [("-e '^[0-9]+ tests? completed, [0-9]+ failed'", "-e 'ZZZ-nunca'")],
+     [SIM + "test_un_test_fallado_es_rojo_sin_reintento_en_cada_formato_de_gradle_AC_074_12"]),
+    ("un test fallado en formato Gradle (AC-074.12)", "«There were failing tests» no se reconoce", GATE,
+     [("-e 'There were failing tests'", "-e 'ZZZ-nunca'")],
+     [SIM + "test_un_test_fallado_es_rojo_sin_reintento_en_cada_formato_de_gradle_AC_074_12"]),
+    ("un test fallado en formato gtest (AC-074.12)", "«[  FAILED  ]» no se reconoce", GATE,
+     [("-e '^\\[  FAILED  \\]'", "-e 'ZZZ-nunca'")],
+     [SIM + "test_un_test_fallado_es_rojo_sin_reintento_en_cada_formato_de_gradle_AC_074_12"]),
+    ("el `> Task :x FAILED` no es un test fallado (AC-074.12)", "la tarea fallada cuenta como test fallado", GATE,
+     [("-e '^[^>[:space:]].*(\\[[A-Za-z0-9_]+\\]| > .+) FAILED$'", "-e ' FAILED$'")],
+     [SIM + "test_la_falla_de_la_tarea_de_un_simulador_colgado_se_reintenta_AC_074_12"]),
+    ("la firma «CoreSimulatorService connection became invalid» de CoreSimulator reintenta (AC-074.12)", "la firma ya no se reconoce", GATE,
+     [("    'CoreSimulatorService connection became invalid'\n", "    'ZZZ-nunca'\n")],
+     [SIM + "test_cada_firma_de_coresimulator_reintenta_AC_074_12"]),
+    ("la firma «CoreSimulatorService connection interrupted» de CoreSimulator reintenta (AC-074.12)", "la firma ya no se reconoce", GATE,
+     [("    'CoreSimulatorService connection interrupted'\n", "    'ZZZ-nunca'\n")],
+     [SIM + "test_cada_firma_de_coresimulator_reintenta_AC_074_12"]),
+    ("la firma «Unable to connect to CoreSimulatorService» de CoreSimulator reintenta (AC-074.12)", "la firma ya no se reconoce", GATE,
+     [("    'Unable to connect to CoreSimulatorService'\n", "    'ZZZ-nunca'\n")],
+     [SIM + "test_cada_firma_de_coresimulator_reintenta_AC_074_12"]),
+    ("la firma «Failed to load CoreSimulatorService» de CoreSimulator reintenta (AC-074.12)", "la firma ya no se reconoce", GATE,
+     [("    'Failed to load CoreSimulatorService'\n", "    'ZZZ-nunca'\n")],
+     [SIM + "test_cada_firma_de_coresimulator_reintenta_AC_074_12"]),
+    ("la firma «not connected to CoreSimulatorService» de CoreSimulator reintenta (AC-074.12)", "la firma ya no se reconoce", GATE,
+     [("    'not connected to CoreSimulatorService'\n", "    'ZZZ-nunca'\n")],
+     [SIM + "test_cada_firma_de_coresimulator_reintenta_AC_074_12"]),
 ]
 
 
@@ -579,18 +730,26 @@ def anclas_rotas():
 
 
 def main(argv):
+    solo = []
+    while argv[:1] == ["--solo"] and len(argv) >= 2:
+        solo.append(argv[1])
+        argv = argv[2:]
     if argv not in ([], ["--lista"]):
-        print("uso: mutate-gate.py [--lista]", file=sys.stderr)
+        print("uso: mutate-gate.py [--solo TEXTO]... [--lista]", file=sys.stderr)
         return 2
     rotas = anclas_rotas()
     if rotas:
         print("ERROR del corredor: anclas rotas:\n  %s" % "\n  ".join(rotas), file=sys.stderr)
         return 2
+    mutantes = [m for m in MUTANTES if not solo or any(t in m[0] or t in m[1] for t in solo)]
+    if not mutantes:
+        print("ningún mutante coincide con --solo", file=sys.stderr)
+        return 2
     if argv:
-        for m in MUTANTES:
+        for m in mutantes:
             print("%s | %s | %s" % (m[0], m[1], ", ".join(m[4])))
         return 0
-    especificos = sorted({t for m in MUTANTES for t in m[4]})
+    especificos = sorted({t for m in mutantes for t in m[4]})
     malos = nombres_validos(especificos)
     if malos:
         print("ERROR del corredor: tests que no existen: %s" % ", ".join(malos), file=sys.stderr)
@@ -606,7 +765,7 @@ def main(argv):
         print("sin mutar: %d tests nombrados, verdes" % len(especificos), flush=True)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=TRABAJADORES) as ex:
-            futuros = [ex.submit(mutar, tmp, i, m) for i, m in enumerate(MUTANTES)]
+            futuros = [ex.submit(mutar, tmp, i, m) for i, m in enumerate(mutantes)]
             resultados = []
             for fut in futuros:
                 try:
@@ -619,12 +778,12 @@ def main(argv):
 
         print("\n| guarda | mutante | test que cae |\n|---|---|---|")
         sobrevivientes = []
-        for (guarda, nombre, _, _, _), caen in zip(MUTANTES, resultados):
+        for (guarda, nombre, _, _, _), caen in zip(mutantes, resultados):
             print("| %s | %s | %s |" % (guarda, nombre, ", ".join(caen) if caen else "NINGUNO (sobrevivió)"))
             if not caen:
                 sobrevivientes.append(nombre)
         print("\n%d mutantes, %d rojos, %d sobrevivieron" % (
-            len(MUTANTES), len(MUTANTES) - len(sobrevivientes), len(sobrevivientes)))
+            len(mutantes), len(mutantes) - len(sobrevivientes), len(sobrevivientes)))
         for nombre in sobrevivientes:
             print("SOBREVIVIÓ: %s" % nombre, file=sys.stderr)
         return 1 if sobrevivientes else 0

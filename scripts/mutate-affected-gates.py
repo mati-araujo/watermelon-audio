@@ -2,7 +2,8 @@
 # ============================================================================
 # Los mutantes de affected-gates.py y touches-native.sh (REQ-074 S1, AC-074.13).
 #
-#   python3 scripts/mutate-affected-gates.py [--con-gradle]
+#   python3 scripts/mutate-affected-gates.py [--solo TEXTO]... [--con-gradle]
+#     --solo: sólo los mutantes cuya guarda o nombre contiene TEXTO (para iterar; la corrida entera la hace el CI)
 #
 # Copia el filtro, la vista, sus tests y el banco a un tmpdir por mutante,
 # aplica UNA sustitución textual y corre sólo el test que debe cazarla: tiene
@@ -12,6 +13,12 @@
 #   - si un mutante sobrevive: lo nombra y sale rc 1
 # Sólo stdlib; no toca el repo. Lo corre el job `lints` (AC-074.14).
 #
+# «No evaluable acá»: fuera de macOS los tests de `--trazar` (`log stream`, `sandbox-exec`) se saltean. Un mutante
+# cuyos tests nombrados se saltearon TODOS en la corrida sin mutar (unittest los reportó skipped) no es ni rojo ni
+# sobreviviente: se informa aparte, con su cuenta y su motivo. En macOS un test salteado sigue contando como
+# sobreviviente. Tope: ese conjunto tiene que ser EXACTAMENTE el de los mutantes cuyos tests están marcados en
+# test-affected-gates.py con `skipUnless(... sys.platform == "darwin" ...)`; un skip nuevo no esconde mutantes (rc 2).
+#
 # `--con-gradle` agrega el mutante de D19, que SÍ toca el repo (un archivo, restaurado
 # en un `finally` y verificado con `git diff --quiet`) y necesita Gradle y los build
 # dirs de iOS: saca `**/*.md` del `exclude` de buildIosNativeLib y exige que
@@ -19,7 +26,9 @@
 # ============================================================================
 import concurrent.futures
 import json
+import ast
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,7 +36,7 @@ import tempfile
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 ARCHIVOS = ("affected-gates.py", "touches-native.sh", "test-affected-gates.py",
-            "test-touches-native.sh", "affected-gates-banco.json")
+            "test-touches-native.sh", "affected-gates-banco.json", "mutate-affected-gates.py")
 FILTRO, VISTA = "affected-gates.py", "touches-native.sh"
 SH = "test-touches-native.sh"
 TIMEOUT = 900
@@ -46,17 +55,19 @@ def nunca(nombre):
 
 
 AUDITA = "TestAuditoria."
+PERFIL = "TestPerfilDeTraza.test_ningun_archivo_trackeado_cae_bajo_una_exclusion_del_perfil"
+PERFIL_REGEX = "TestPerfilDeTraza.test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_deja_lo_trackeable"
 LECTURAS = "TestTablaRutaCeldas.test_lo_que_se_lee_en_corrida_lo_da_la_tabla_para_cada_celda_que_declara"
 
 
 def audit(mutante, ancla, reemplazo, tests):
     return ("auditoría contra inputs reales (AC-074.2)", mutante, FILTRO, [(ancla, reemplazo)],
-            [AUDITA + t for t in tests])
+            [t if t.startswith("Test") else AUDITA + t for t in tests])
 
 
 def stream(mutante, ancla, reemplazo, tests):
     return ("--trazar ve las lecturas con `log stream` (D49)", mutante, FILTRO, [(ancla, reemplazo)],
-            [AUDITA + t for t in tests])
+            [t if t.startswith("Test") else AUDITA + t for t in tests])
 
 
 # (guarda, mutante, archivo, [(ancla, reemplazo)], [tests que lo cazan])
@@ -113,7 +124,7 @@ MUTANTES = [
        '("**/*.md", "docs/**", "LICENSE", ".gitignore"), (), False')],
      [CADA_RUTA, BANCO]),
     ("prosa", "accuracy_contract.md como prosa", FILTRO,
-     [('"docs/tuner/accuracy_contract.md"', '"docs/tuner/accuracy_contract.mdx"')],
+     [('("contrato del afinador", ("docs/tuner/accuracy_contract.md",)', '("contrato del afinador", ("docs/tuner/accuracy_contract.mdx",)')],
      [CADA_RUTA, "TestCliRutas.test_nativa_por_rutas"]),
     ("prosa", "NOTICE como prosa", FILTRO,
      [('"LICENSE", ".gitignore"', '"LICENSE", "NOTICE", ".gitignore"')],
@@ -322,8 +333,54 @@ MUTANTES = [
            'if False:\n            raise Indeterminado("`log stream` terminó con %d antes que el comando',
            ["test_un_stream_muerto_a_mitad_de_la_corrida_no_da_traza"]),
     stream("el aviso de mensajes perdidos se ignora",
-           "if AVISO_DE_PERDIDAS in texto:", "if False:",
-           ["test_un_aviso_de_mensajes_perdidos_no_da_traza"]),
+           "perdidas = AVISO_DE_PERDIDAS in texto", "perdidas = False",
+           ["test_un_aviso_de_mensajes_perdidos_no_da_traza_y_tiene_su_propio_rc"]),
+    stream("la traza perdida se escribe igual",
+           "        return _rc_del_comando(rc) if rc != 0 else RC_TRAZA_PERDIDA\n", "        pass\n",
+           ["test_un_aviso_de_mensajes_perdidos_no_da_traza_y_tiene_su_propio_rc"]),
+    stream("la traza perdida sale con el rojo de siempre (rc 1)",
+           "return _rc_del_comando(rc) if rc != 0 else RC_TRAZA_PERDIDA", "return RC_ROJO",
+           ["test_un_aviso_de_mensajes_perdidos_no_da_traza_y_tiene_su_propio_rc", "test_el_cli_devuelve_el_rc_de_la_traza_perdida"]),
+    stream("la traza perdida tapa el rc de un comando que falló",
+           "return _rc_del_comando(rc) if rc != 0 else RC_TRAZA_PERDIDA", "return RC_TRAZA_PERDIDA",
+           ["test_con_perdidas_manda_el_rc_del_comando_si_fallo"]),
+    stream("un comando que sale con el rc de la traza perdida se confunde con ella",
+           "return RC_ROJO if rc == RC_TRAZA_PERDIDA else rc", "return rc",
+           ["test_un_comando_que_sale_con_el_rc_de_la_traza_perdida_sin_perdidas_sale_1",
+            "test_con_perdidas_manda_el_rc_del_comando_si_fallo"]),
+    stream("el rc de la traza perdida es uno que ya significa otra cosa",
+           "RC_TRAZA_PERDIDA = 4", "RC_TRAZA_PERDIDA = 3",
+           ["test_el_rc_de_la_traza_perdida_no_es_ninguno_de_los_otros"]),
+    stream("la pérdida se mira antes que un árbol cambiado (la otra falla deja de ser rojo)",
+           "    despues = huella_arbol(raiz)\n    if despues != antes:",
+           "    despues = huella_arbol(raiz)\n    if perdidas:\n        return RC_TRAZA_PERDIDA\n    if despues != antes:",
+           ["test_el_arbol_cambiado_con_mensajes_perdidos_sigue_siendo_una_falla_de_la_traza"]),
+    stream("el perfil se angosta a file-read-data (el stream pierde lecturas de los tests)",
+           '(allow file-read* (with report)', '(allow file-read-data (with report)',
+           ["test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_sigue_en_file_read_estrella"]),
+    stream("el perfil reporta el build dir",
+           '(require-not (regex #"^%s/(.*/)?(%s)/")) ', '',
+           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
+    stream("el perfil reporta los objetos de .git",
+           ' (require-not (regex #"^%s/\\\\.git/"))', '',
+           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
+    stream("el perfil excluye también lo que EMPIEZA como una carpeta ignorada (build-logic)",
+           '(.*/)?(%s)/"))', '(.*/)?(%s)"))',
+           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
+    stream("el perfil excluye también un archivo que se llama como una carpeta ignorada",
+           '(require-not (regex #"^%s/(.*/)?(%s)/"))', '(require-not (regex #"^%s/(.*/)?(%s)(/|$)"))',
+           ["test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
+    ("--trazar ve las lecturas con `log stream` (D49)", "el perfil excluye una carpeta trackeada (scripts)", FILTRO,
+     [('CARPETAS_IGNORADAS = ("build", ', 'CARPETAS_IGNORADAS = ("build", "scripts", ')], [PERFIL]),
+    ("--trazar ve las lecturas con `log stream` (D49)", "el perfil excluye `.git` sin la barra (se lleva .github/)", FILTRO,
+     [('(require-not (regex #"^%s/\\\\.git/"))))', '(require-not (regex #"^%s/\\\\.git"))))')], [PERFIL]),
+    stream("la carpeta build ya no es ignorada",
+           'CARPETAS_IGNORADAS = ("build", ', 'CARPETAS_IGNORADAS = (',
+           ["test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_sigue_en_file_read_estrella",
+            "test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado", PERFIL_REGEX]),
+    stream("la raíz va tal cual a la regex del perfil",
+           "    r = _regex_sbpl(raiz)\n", "    r = raiz\n",
+           ["test_una_raiz_con_metacaracteres_de_regex_sigue_angostando", PERFIL_REGEX]),
     stream("el `log stream` sobrevive a un TERM (el finally no lo mata)",
            "        _matar(proc)\n        _matar(stream)\n        if proc is not None", "        _matar(proc)\n        if proc is not None",
            ["test_ningun_log_stream_queda_vivo_despues_de_un_term"]),
@@ -419,6 +476,68 @@ def correr(destino, test):
     return p.returncode, p.stdout + p.stderr
 
 
+def anclas_rotas():
+    """Los mutantes cuya ancla no aparece exactamente una vez (se mira antes de correr nada)."""
+    rotas = []
+    for _guarda, nombre, archivo, cambios, _tests in MUTANTES:
+        with open(os.path.join(AQUI, archivo), encoding="utf-8") as f:
+            texto = f.read()
+        for ancla, reemplazo in cambios:
+            if texto.count(ancla) != 1:
+                rotas.append("%s: el ancla %r aparece %d veces en %s" % (nombre, ancla[:70], texto.count(ancla), archivo))
+                break
+            texto = texto.replace(ancla, reemplazo)
+    return rotas
+
+
+def salteado(rc, salida):
+    """True si unittest reportó que el único test de la corrida se saltó (fail-closed: cualquier otra cosa es no)."""
+    return (rc == 0 and re.search(r"^Ran 1 test in ", salida, re.M) is not None
+            and re.search(r"^OK \(skipped=1\)\s*$", salida, re.M) is not None)
+
+
+def motivo_del_skip(salida):
+    m = re.search(r"skipped '([^']*)'", salida)
+    return m.group(1) if m else "sin motivo"
+
+
+def tests_solo_macos(archivo):
+    """Los `Clase.test` de `archivo` cuyo decorador condiciona a `sys.platform == "darwin"`."""
+    with open(archivo, encoding="utf-8") as f:
+        arbol = ast.parse(f.read())
+    marcados = set()
+    for c in arbol.body:
+        if not isinstance(c, ast.ClassDef):
+            continue
+        for f in c.body:
+            if isinstance(f, ast.FunctionDef) and any(
+                    "skip" in ast.unparse(d) and "darwin" in ast.unparse(d) for d in f.decorator_list):
+                marcados.add("%s.%s" % (c.name, f.name))
+    return marcados
+
+
+def no_evaluables(mutantes, previos, plataforma):
+    """{nombre: motivo} de los mutantes que esta plataforma no puede evaluar: fuera de macOS y con TODOS sus tests
+    nombrados saltados en la corrida sin mutar. `previos`: {test: (rc, salida)}."""
+    if plataforma == "darwin":
+        return {}
+    res = {}
+    for _g, nombre, _a, _c, tests in mutantes:
+        runs = [previos.get(t) for t in tests]
+        if tests and all(r is not None and salteado(*r) for r in runs):
+            res[nombre] = ", ".join(sorted({motivo_del_skip(r[1]) for r in runs}))
+    return res
+
+
+def tope(mutantes, no_eval, marcados):
+    """Mensaje de error si lo no evaluable no es exactamente lo marcado como sólo-macOS; None si coincide."""
+    esperados = {n for _g, n, _a, _c, tests in mutantes if tests and all(t in marcados for t in tests)}
+    if set(no_eval) == esperados:
+        return None
+    return "no evaluables %d != %d mutantes marcados sólo-macOS; de más: %s; de menos: %s" % (
+        len(no_eval), len(esperados), sorted(set(no_eval) - esperados), sorted(esperados - set(no_eval)))
+
+
 def mutar(tmp, i, mutante):
     guarda, nombre, archivo, sustituciones, tests = mutante
     destino = os.path.join(tmp, "m%02d" % i, "scripts")
@@ -427,8 +546,8 @@ def mutar(tmp, i, mutante):
     with open(ruta, encoding="utf-8") as f:
         texto = f.read()
     for ancla, reemplazo in sustituciones:
-        if ancla not in texto:
-            raise ErrorDelCorredor("mutante «%s»: el ancla %r no está en %s" % (nombre, ancla, archivo))
+        if texto.count(ancla) != 1:
+            raise ErrorDelCorredor("mutante «%s»: el ancla %r aparece %d veces en %s" % (nombre, ancla, texto.count(ancla), archivo))
         texto = texto.replace(ancla, reemplazo)
     with open(ruta, "w", encoding="utf-8") as f:
         f.write(texto)
@@ -441,8 +560,20 @@ def mutar(tmp, i, mutante):
 
 
 def main(argv):
+    solo = []
+    while argv[:1] == ["--solo"] and len(argv) >= 2:
+        solo.append(argv[1])
+        argv = argv[2:]
     if argv not in ([], ["--con-gradle"]):
-        print("uso: mutate-affected-gates.py [--con-gradle]", file=sys.stderr)
+        print("uso: mutate-affected-gates.py [--solo TEXTO]... [--con-gradle]", file=sys.stderr)
+        return 2
+    rotas = anclas_rotas()
+    if rotas:
+        print("ERROR del corredor: anclas rotas:\n  %s" % "\n  ".join(rotas), file=sys.stderr)
+        return 2
+    mutantes = [m for m in MUTANTES if not solo or any(t in m[0] or t in m[1] for t in solo)]
+    if not mutantes:
+        print("ningún mutante coincide con --solo", file=sys.stderr)
         return 2
     tmp = tempfile.mkdtemp(prefix="wma-mutate-ag.")
     try:
@@ -459,10 +590,18 @@ def main(argv):
             return 2
         print("sin mutar: test-affected-gates.py, %s y %d tests nombrados, verdes" % (SH, len(especificos)))
 
+        no_eval = no_evaluables(mutantes, {t: r for t, r in previos if t}, sys.platform)
+        if sys.platform != "darwin":
+            error = tope(mutantes, no_eval, tests_solo_macos(os.path.join(AQUI, "test-affected-gates.py")))
+            if error:
+                print("ERROR del corredor: %s" % error, file=sys.stderr)
+                return 2
+        mutantes = [m for m in mutantes if m[1] not in no_eval]
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            futuros = [ex.submit(mutar, tmp, i, m) for i, m in enumerate(MUTANTES)]
+            futuros = [ex.submit(mutar, tmp, i, m) for i, m in enumerate(mutantes)]
             resultados = []
-            for m, fut in zip(MUTANTES, futuros):
+            for m, fut in zip(mutantes, futuros):
                 try:
                     resultados.append(fut.result())
                 except ErrorDelCorredor as e:
@@ -471,11 +610,11 @@ def main(argv):
 
         print("\n| guarda | mutante | test que cae |\n|---|---|---|")
         sobrevivientes = []
-        for (guarda, nombre, _, _, _), caen in zip(MUTANTES, resultados):
+        for (guarda, nombre, _, _, _), caen in zip(mutantes, resultados):
             print("| %s | %s | %s |" % (guarda, nombre, ", ".join(caen) if caen else "NINGUNO (sobrevivió)"))
             if not caen:
                 sobrevivientes.append(nombre)
-        total = len(MUTANTES)
+        total = len(mutantes)
         if argv:
             try:
                 cae = mutante_d19()
@@ -487,8 +626,12 @@ def main(argv):
                   "| %s | %s | NINGUNO (sobrevivió) |" % (GUARDA_D19, NOMBRE_D19))
             if not cae:
                 sobrevivientes.append(NOMBRE_D19)
-        print("\n%d mutantes, %d rojos, %d sobrevivieron" % (
-            total, total - len(sobrevivientes), len(sobrevivientes)))
+        if no_eval:
+            print("\nno evaluables acá (%s): %d, sus tests se saltearon todos" % (sys.platform, len(no_eval)))
+            for nombre, motivo in sorted(no_eval.items()):
+                print("  - %s [%s]" % (nombre, motivo))
+        print("\n%d mutantes, %d rojos, %d no evaluables acá, %d sobrevivieron" % (
+            total, total - len(sobrevivientes), len(no_eval), len(sobrevivientes)))
         for nombre in sobrevivientes:
             print("SOBREVIVIÓ: %s" % nombre, file=sys.stderr)
         return 1 if sobrevivientes else 0

@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+# ============================================================================
+# El veredicto por celda del CI «en sombra» (REQ-074: AC-074.1, .6, .7 y .8).
+#
+#   gate-final.py salidas --json ARCHIVO --rc N [--resumen ARCHIVO]
+#   NEEDS_JSON=... EVENTO=... gate-final.py veredicto [--resumen ARCHIVO]
+#
+# `salidas` traduce la respuesta de affected-gates.py (--formato json) a líneas clave=valor para
+# $GITHUB_OUTPUT: una por celda, `filtro` y `release`. Cualquier duda da las ocho celdas en true.
+# `veredicto` junta el resultado de cada job con la atestación por celda y dice si el CI habría
+# bloqueado; en sombra sale 0 aunque habría bloqueado.
+#
+# Códigos de salida: 0 hecho · 1 contradicción (una celda que el filtro dio por no afectada
+# falló) · 2 uso · 3 error propio. Un error propio nunca es verde.
+# Todo texto ajeno (rutas, motivos, resultados, claves) pasa por sanear(); el stdout de `salidas`
+# sólo lleva un vocabulario cerrado. Sólo stdlib.
+# ============================================================================
+import argparse
+import json
+import os
+import subprocess
+import sys
+import traceback
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+VECINO = os.path.join(AQUI, "gate-attestation.py")
+
+CELDAS = ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan",
+          "build", "windows-cross", "cpp-tests-macos", "ios")
+LOCALES = ("build", "ios", "cpp-tests-macos", "windows-cross")
+PENDIBLES = frozenset({"ios", "cpp-tests-macos"})
+CON_VIEJO = frozenset({"build", "ios", "cpp-tests-macos"})
+TECHO_ATESTACION = 60
+LARGO_TEXTO = 120
+TOPE_FILAS = 100
+TOPE_ENTRADA = 8 * 1024 * 1024
+CONOCIDOS = ("success", "failure", "cancelled", "skipped")
+BLOQUEAN = ("fallo", "cancelada", "falta", "no se sabe")
+NO_CORRIDA = "otro run: no se sabe"
+PERMITIDOS = " -_./,+="
+
+
+class ErrorPropio(Exception):
+    pass
+
+
+def sanear(valor, largo=LARGO_TEXTO):
+    """Una línea sin nada activo (tabla, HTML, markdown, enlaces, menciones, comandos de workflow).
+    Lista blanca: letras, dígitos y unos signos; el resto es «?», también los controles y surrogates."""
+    if isinstance(valor, bytes):
+        valor = valor.decode("utf-8", "replace")
+    elif not isinstance(valor, str):
+        valor = repr(valor)
+    s = "".join(c if (c.isalnum() or c in PERMITIDOS) else "?" for c in valor)
+    s = " ".join(s.split())
+    return s if len(s) <= largo else s[:largo - 3] + "..."
+
+
+# --- salidas ---------------------------------------------------------------------------------
+
+def _no_decide(filtro, motivo, motivo_filtro=""):
+    return {"celdas": {c: True for c in CELDAS}, "filtro": filtro, "release": True, "rutas": [],
+            "motivo": motivo, "motivo_filtro": motivo_filtro}
+
+
+def traducir_filtro(texto, rc):
+    if rc == 3:
+        return _no_decide("indeterminado", "el filtro no pudo decidir (rc 3)")
+    if rc != 0:
+        return _no_decide("invalido", "el filtro salió con rc %s" % sanear(rc))
+    if texto is None or not texto.strip():
+        return _no_decide("invalido", "la salida del filtro falta o está vacía")
+    try:
+        doc = json.loads(texto)
+    except (ValueError, RecursionError):
+        return _no_decide("invalido", "la salida del filtro no es JSON")
+    if not isinstance(doc, dict):
+        return _no_decide("invalido", "la salida del filtro no es un objeto")
+    estado = doc.get("estado")
+    if estado == "indeterminado":
+        return _no_decide("indeterminado", "el filtro no pudo decidir", sanear(doc.get("motivo")))
+    if estado != "decidido":
+        return _no_decide("invalido", "el estado del filtro no es decidido")
+    celdas = doc.get("celdas")
+    if not isinstance(celdas, list) or not all(isinstance(c, str) and c in CELDAS for c in celdas):
+        return _no_decide("invalido", "`celdas` falta o trae una celda desconocida")
+    if len(set(celdas)) != len(celdas) or "lints" not in celdas:
+        return _no_decide("invalido", "`celdas` repite una celda o no trae lints")
+    release = doc.get("release")
+    if not isinstance(release, bool):
+        return _no_decide("invalido", "`release` no es booleano")
+    rutas = doc.get("rutas", [])
+    if not isinstance(rutas, list):
+        return _no_decide("invalido", "`rutas` no es una lista")
+    filas = []
+    for r in rutas:
+        cs = r.get("celdas") if isinstance(r, dict) else None
+        if not isinstance(cs, list) or not all(isinstance(c, str) and c in celdas for c in cs):
+            return _no_decide("invalido", "una ruta trae celdas que no están en la unión")
+        filas.append((r.get("ruta"), cs))
+    return {"celdas": {c: c in celdas for c in CELDAS}, "filtro": "decidido", "release": release,
+            "rutas": filas, "motivo": "", "motivo_filtro": ""}
+
+
+def lineas_salidas(t):
+    ls = ["%s=%s" % (c, "true" if t["celdas"][c] else "false") for c in CELDAS]
+    ls.append("filtro=%s" % t["filtro"])
+    ls.append("release=%s" % ("true" if t["release"] else "false"))
+    return ls
+
+
+def resumen_salidas(t):
+    out = ["### Filtro de celdas (informativo)", ""]
+    if t["filtro"] != "decidido":
+        extra = (" Motivo del filtro: %s." % t["motivo_filtro"]) if t["motivo_filtro"] else ""
+        out.append("El filtro no decidió (%s): %s; corren todas las celdas.%s" % (t["filtro"], t["motivo"], extra))
+        return "\n".join(out) + "\n"
+    afectadas = [c for c in CELDAS if t["celdas"][c]]
+    out.append("Celdas afectadas: %s. Release: %s." % (", ".join(afectadas), "sí" if t["release"] else "no"))
+    out.append("")
+    if not t["rutas"]:
+        out.append("Sin rutas con reglas propias: sólo prosa.")
+        return "\n".join(out) + "\n"
+    out += ["| ruta | celdas |", "|---|---|"]
+    for ruta, cs in t["rutas"][:TOPE_FILAS]:
+        out.append("| %s | %s |" % (sanear(ruta), ", ".join(cs)))
+    if len(t["rutas"]) > TOPE_FILAS:
+        out += ["", "y %d más" % (len(t["rutas"]) - TOPE_FILAS)]
+    return "\n".join(out) + "\n"
+
+
+def agregar(ruta, texto):
+    try:
+        with open(ruta, "a", encoding="utf-8", errors="replace") as f:
+            f.write(texto)
+    except OSError as e:
+        raise ErrorPropio("no pude escribir el resumen: %s" % sanear(e.strerror or e))
+
+
+def emitir(texto):
+    sys.stdout.flush()
+    sys.stdout.buffer.write(texto.encode("utf-8", "replace"))
+    sys.stdout.buffer.flush()
+
+
+def cmd_salidas(a):
+    texto = None
+    try:
+        with open(a.json, "rb") as f:
+            datos = f.read(TOPE_ENTRADA + 1)
+        texto = None if len(datos) > TOPE_ENTRADA else datos.decode("utf-8", "replace")
+    except OSError:
+        pass
+    t = traducir_filtro(texto, a.rc)
+    if a.resumen:
+        agregar(a.resumen, resumen_salidas(t))
+    emitir("\n".join(lineas_salidas(t)) + "\n")
+    return 0
+
+
+# --- veredicto -------------------------------------------------------------------------------
+
+def _nota_atestacion(c, evento, att):
+    if c not in LOCALES:
+        return "una celda Linux no se atesta"
+    if evento != "pull_request":
+        return "la atestación no cuenta en push"
+    if att == "no-se-sabe":
+        return "la atestación no se pudo leer: no prueba (no se sabe)"
+    return "sin atestación vigente"
+
+
+def evaluar(changes, salidas, resultados, viejos, atestacion, evento, ajenas=()):
+    """Núcleo puro. changes: resultado del job changes; salidas: sus outputs; resultados: celda ->
+    resultado (ausente = el job no figura en needs); viejos: celda -> True si salteó sus pasos por
+    la atestación del esquema viejo; atestacion: celda -> vigente|no-vigente|no-se-sabe|no-aplica."""
+    ch_ok = changes == "success"
+    decidido = ch_ok and salidas.get("filtro") == "decidido"
+    pendible_hoy = salidas.get("release") == "false"
+    code_false = salidas.get("code") == "false"
+    en_pr = evento == "pull_request"
+    filas, bloqueos, pendientes, contradicciones = [], [], [], []
+    for c in CELDAS:
+        r = resultados.get(c)
+        afectada = c == "lints" or not (decidido and salidas.get(c) == "false")
+        att = atestacion.get(c, "no-aplica") if c in LOCALES else "no-aplica"
+        vigente = en_pr and att == "vigente"
+        pendible = c in PENDIBLES and pendible_hoy
+        viejo = c in CON_VIEJO and viejos.get(c) is True
+
+        def sin_prueba(prefijo):
+            estado = "pendiente" if pendible else "falta"
+            partes = [prefijo, _nota_atestacion(c, evento, att)]
+            if c in PENDIBLES and not pendible_hoy:
+                partes.append("con release o sin filtro decidido no hay pendientes")
+            partes.append(NO_CORRIDA)
+            return estado, "; ".join(partes)
+
+        if r == "failure":
+            estado, motivo = "fallo", "falló en este run"
+            if not afectada:
+                contradicciones.append(c)
+                motivo = "CONTRADICCIÓN: el filtro la dio por no afectada y falló"
+                if c == "cpp-tests" and resultados.get("lints") == "failure":
+                    motivo += "; lints también falló: puede ser el lint duplicado"
+        elif r == "cancelled":
+            estado, motivo = "cancelada", "se canceló en este run"
+        elif r == "success" and not afectada:
+            estado = "no-afectada"
+            if viejo:
+                motivo = "el filtro no la afecta; no corrió: el job salteó sus pasos con la atestación vieja"
+            else:
+                motivo = "el filtro no la afecta; igual corrió por el esquema de hoy"
+        elif r == "success" and not viejo:
+            estado, motivo = "corrida", "corrió y dio success"
+        elif r == "success" or r == "skipped":
+            if r == "skipped" and not afectada:
+                estado, motivo = "no-afectada", "el filtro no la afecta; no corrió"
+            else:
+                if r == "success":
+                    prefijo = "el job salteó sus pasos con la atestación vieja"
+                else:
+                    prefijo = "el job se salteó"
+                    if code_false:
+                        prefijo += " (la salteó el esquema de hoy)"
+                if vigente:
+                    estado, motivo = "atestada", prefijo + "; la atestación por celda está vigente"
+                else:
+                    estado, motivo = sin_prueba(prefijo)
+        elif isinstance(r, str) and r != "":
+            estado, motivo = "no se sabe", "resultado desconocido: %s" % sanear(r)
+        else:
+            estado, motivo = "no se sabe", "el job no figura en needs"
+        if estado == "pendiente":
+            pendientes.append(c)
+        bloquea = estado in BLOQUEAN
+        if bloquea:
+            bloqueos.append((c, motivo))
+        filas.append({"celda": c, "afectada": afectada, "estado": estado, "motivo": motivo, "bloquea": bloquea})
+    if not ch_ok:
+        bloqueos.append(("changes", "terminó en %s: no se sabe qué celdas corrían" % sanear(changes)))
+    for k in ajenas:
+        bloqueos.append((sanear(k), "job que este veredicto no conoce"))
+    return {"celdas": filas, "bloqueos": bloqueos, "pendientes": pendientes,
+            "contradicciones": contradicciones, "bloquea": bool(bloqueos)}
+
+
+def resumen(ev, evento):
+    out = ["## CI en sombra: veredicto por celda (informativo, no decide)", "",
+           "Este veredicto es informativo: el CI en sombra no bloquea nada. Evento: %s." % sanear(evento)]
+    if evento != "pull_request":
+        out.append("La atestación no cuenta en push: sólo prueba lo que corrió este run.")
+    out += ["", "| celda | afectada | estado | motivo |", "|---|---|---|---|"]
+    for f in ev["celdas"]:
+        out.append("| %s | %s | %s | %s |" % (f["celda"], "sí" if f["afectada"] else "no", f["estado"], f["motivo"]))
+    out.append("")
+    if ev["bloquea"]:
+        out.append("**Veredicto: habría bloqueado.**")
+        out.append("")
+        out += ["- %s: %s" % (n, m) for n, m in ev["bloqueos"]]
+    else:
+        out.append("**Veredicto: habría pasado.**")
+        if ev["pendientes"]:
+            out += ["", "Con pendientes (no probadas en este run): %s." % ", ".join(ev["pendientes"])]
+    if ev["contradicciones"]:
+        out += ["", "**Contradicción con el filtro:** %s." % ", ".join(ev["contradicciones"])]
+    return "\n".join(out) + "\n"
+
+
+def consultar_atestacion(celda, script=VECINO, techo=TECHO_ATESTACION):
+    try:
+        p = subprocess.run([sys.executable, "-I", script, "verificar", celda], capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=techo)
+    except (OSError, subprocess.SubprocessError):
+        return "no-se-sabe"
+    texto = (p.stdout.decode("utf-8", "replace").strip() or p.stderr.decode("utf-8", "replace").strip())
+    if p.returncode == 0 and texto.startswith("vigente"):
+        return "vigente"
+    if p.returncode == 1 and texto.startswith("no vigente"):
+        return "no-vigente"
+    return "no-se-sabe"
+
+
+def leer_needs(texto):
+    try:
+        doc = json.loads(texto)
+    except (ValueError, RecursionError):
+        raise ErrorPropio("NEEDS_JSON no es JSON")
+    if not isinstance(doc, dict) or not isinstance(doc.get("changes"), dict):
+        raise ErrorPropio("NEEDS_JSON no trae el job changes")
+    ch = doc["changes"]
+    outputs = ch.get("outputs")
+    salidas = {k: v for k, v in (outputs if isinstance(outputs, dict) else {}).items() if isinstance(v, str)}
+    resultados, viejos = {}, {}
+    for c in CELDAS:
+        j = doc.get(c)
+        if not isinstance(j, dict) or "result" not in j:
+            continue
+        resultados[c] = j["result"] if isinstance(j["result"], str) else "tipo inesperado"
+        o = j.get("outputs")
+        viejos[c] = isinstance(o, dict) and o.get("atestado_viejo") == "true"
+    ajenas = sorted(k for k in doc if k not in CELDAS and k != "changes")
+    cr = ch.get("result")
+    return (cr if isinstance(cr, str) else None), salidas, resultados, viejos, ajenas
+
+
+def cmd_veredicto(a):
+    texto = os.environ.get("NEEDS_JSON")
+    if not texto or not texto.strip():
+        raise ErrorPropio("falta NEEDS_JSON")
+    evento = os.environ.get("EVENTO", "")
+    changes, salidas, resultados, viejos, ajenas = leer_needs(texto)
+    atestacion = {}
+    if evento == "pull_request":
+        atestacion = {c: consultar_atestacion(c) for c in LOCALES}
+    ev = evaluar(changes, salidas, resultados, viejos, atestacion, evento, ajenas)
+    md = resumen(ev, evento)
+    if a.resumen:
+        agregar(a.resumen, md)
+    emitir(md)
+    return 1 if ev["contradicciones"] else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="El veredicto por celda del CI en sombra.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("salidas", help="traduce la respuesta del filtro a líneas clave=valor")
+    s.add_argument("--json", required=True, metavar="ARCHIVO")
+    s.add_argument("--rc", required=True, type=int, metavar="N")
+    s.add_argument("--resumen", metavar="ARCHIVO")
+    v = sub.add_parser("veredicto", help="lee NEEDS_JSON y EVENTO del entorno")
+    v.add_argument("--resumen", metavar="ARCHIVO")
+    a = ap.parse_args(argv)
+    try:
+        return cmd_salidas(a) if a.cmd == "salidas" else cmd_veredicto(a)
+    except ErrorPropio as e:
+        print("gate-final: %s" % sanear(e), file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 - un error propio nunca es verde
+        print("gate-final: error interno: %s (%s)" % (sanear(e), sanear(traceback.format_exc().splitlines()[-3:])),
+              file=sys.stderr)
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -10,6 +10,40 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - `.github/local-gate.json` lo escribe `gate.sh` y nadie más. Verificador: `bash scripts/test-attestation.sh`.
   Cómo se atesta por celda: «La atestación por celda» más abajo.
 
+## El CI en sombra (REQ-074)
+
+- `ci.yml` calcula, **sin decidir nada**, qué habría exigido el esquema por celda: el paso `celdas` de `changes`,
+  el job `lints`, el job `windows-cross`, los pasos «Atestación por celda» de `build`/`ios`/`cpp-tests-macos` y
+  el job `gate-final` (`gate-final.py veredicto`, no requerido). Ningún `if:` ni check requerido los lee: los
+  siete jobs de hoy conservan sus `needs` e `if`, y un job nuevo no puede ser dependencia de ellos.
+- La guarda de `celdas` vive **en el YAML**, no en Python: base o cabeza que no son sha, sin merge-base, o un diff
+  (merge-base contra HEAD, `--no-renames -z`) que toca `affected-gates.py` o `gate-final.py` → las 8 celdas en
+  `true`, `filtro=guarda`, sin ejecutar ninguno de los dos. Todo lo demás pasa por un archivo temporal y se valida
+  entero (las 10 líneas, en orden) antes de tocar `$GITHUB_OUTPUT`; cualquier duda es `filtro=invalido`.
+- `lints` corre siempre (sin `needs`, `if` ni `continue-on-error`): lo de `gate_guardrails`, lo de `cpp-tests` que es
+  lint o test de un script, y los tests y mutantes de los scripts del gate. Las únicas excepciones de `cpp-tests`
+  son la suite, el bloque de 32 bits y `check-time-dependence.sh`; la de `gate_guardrails` es
+  `check-no-ui-in-library.sh` (Gradle, JDK, SDK y NDK: vive en `build`). Lo exige `test-gate-final.py` (AC-074.14).
+- Lo que decide o informa (`affected-gates.py`, `gate-final.py`, `gate-attestation.py verificar`) corre con `python3 -I`:
+  un `glob.py` o `json.py` agregado en scripts/ por el PR tapa la stdlib y la guarda no lo ve. `gate-final.py` también
+  lanza el verificador con `-I`. El sha de `actions/checkout` vive sólo en `ci.yml`; tests y mutantes lo leen de ahí.
+- `windows-cross` pasa el script por stdin (`bash -s`): `gate.sh` va con `< /dev/null` y, sin la línea final
+  `WMA_RC=n` en el log, el paso es rojo aunque docker salga 0.
+- El paso `celdas` se prueba corriendo SU `run:` (extraído del YAML) en repos git descartables:
+  `python3 scripts/test-gate-final.py`, y `python3 scripts/mutate-gate-final.py` muta el propio `ci.yml`.
+- `check-dep-pins.py` vigila `ci.yml`: todo checkout con `persist-credentials: false`, ningún `pull_request_target`,
+  y todo `${{` en una clave segura (`env:`, `with:`, `outputs:` como padre; `if:`, `group:`, `runs-on:` como clave propia; `with:`
+  no vale para `script:`). Recorre el archivo con una pila de claves abiertas: lo que cae dentro de un escalar con valor (`run: |`,
+  texto, continuaciones), comentarios incluidos, es texto del `run:` y sólo admite `github.event_name` y `github.sha`; un comentario
+  fuera de todo escalar no se interpola. Lo que no clasifica como clave es rojo (fail-closed). Es un recorrido por indentación, no un
+  parser de YAML: no entiende anclas ni mapas de flujo (esos van a rojo).
+
+## Timeouts de pasos
+
+- `run_with_timeout` devuelve 124 sólo si su watcher dejó la marca (`$WORK_DIR/marca-timeout.<pid>`, propia del
+  intento: se borra antes y después, el paso no sabe dónde está) antes de matar. Una muerte por señal que el paso se
+  buscó (un 137 o 139 de gradlew a los 0 s) conserva su rc: en un paso de simulador es rojo sin reintento, con su motivo.
+
 ## Sanitizers y nativo
 
 - `run-cpp-tests.sh` con `SANITIZE` reusa `build-san/<config>` (borra sólo con `CLEAN=1` o si cambia la config).
@@ -23,11 +57,14 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   consulta el filtro. Ruta sin regla → las 8 celdas. rc 0 decidido, 3 indeterminado (= todas), 2 uso; con
   `--nativa`, 0 toca, 1 no, 3 indeterminado.
 - `--auditar CELDA|todas` contrasta la tabla con los inputs reales; sin `--traza` es rojo salvo `--sin-traza`.
+  `--trazar` sale 4 si el comando salió 0 y `log stream` perdió mensajes (no escribe la traza): `gate.sh` lo trata
+  como «suite verde, sin auditar», que ni atesta ni borra la entrada de la celda ni es un rojo, pero sale != 0.
   🔴 Una discrepancia no se acalla ensanchando la tabla: se decide. Lo que un test lee al correr y ninja no ve
   va en `LECTURAS_EN_CORRIDA`.
 - Si tocás la tabla: `python3 scripts/test-affected-gates.py` y `python3 scripts/mutate-affected-gates.py`
   (`--con-gradle` si tocás los inputs de Gradle). Su diff contra el banco es la revisión: no se ajusta una
-  expectativa a lo que da.
+  expectativa a lo que da. En Linux el mutador informa aparte los «no evaluables acá» (mutantes cuyos tests de
+  macOS se saltearon todos; tope contra los marcados `darwin`): no son rojos ni sobrevivientes, en macOS sí.
 
 ## La atestación por celda (REQ-074)
 
@@ -64,7 +101,9 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   trae el bloque `celdas` sin ella; sin bloque en HEAD, no avisa. No guarda una marca de rojo.
 - El simulador es propio: `gate.sh` crea el suyo sólo si corre `ios`, lo usa por UDID y lo borra al salir por
   cualquier camino; si lo cortó una señal o el techo en pleno `create`, lo busca por su nombre (único) y lo borra por
-  UDID. Nunca `shutdown all`, `killall` ni `pkill` sobre simuladores.
+  UDID. Nunca `shutdown all`, `killall` ni `pkill` sobre simuladores. `sim_step` reintenta UNA vez (con otro
+  simulador) sólo ante un timeout o una firma de CoreSimulator que no responde, y nunca si el log del intento
+  dice que un test falló: un test rojo no se tapa con un reintento (sin log, o sea con `GATE_VERBOSE`, tampoco).
 - Toda llamada externa que puede colgarse (`simctl`, las herramientas observadas) se espera con `esperar_pid` (sondea
   con `kill -0` y `sleep`: bash 3.2 pierde la señal que cae entre el fork y un `wait` bloqueante) y nunca dentro de un `$(...)` en
   primer plano, que difiere el trap: la salida va a un archivo, o la observación entera a una subshell en segundo plano. Si el TERM del techo global no saca al gate, el watcher lo mata a los 10 s. El watcher y el heartbeat se
@@ -80,8 +119,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - Si tocás `gate.sh`, `gate-attestation.py` o `build-harness.sh`: `bash scripts/test-attestation.sh` (corre
   también `test-gate-attestation.py` y `test-gate-stubs.py`, en un clon con los pasos caros en stubs) y los
   mutantes `python3 scripts/mutate-gate.py` y `python3 scripts/mutate-gate-attestation.py`: 0 sobrevivientes.
-  Tardan: `test-attestation.sh` ~5,5 min, `mutate-gate-attestation.py` ~1 min, `mutate-gate.py` ~32 min (con la
-  máquina cargada, el doble); el detalle, en `docs/dev/lints.md`.
+  Tardan: `test-attestation.sh` ~5,5 min, `mutate-gate-attestation.py` ~1 min, `mutate-gate.py` ~47 min (con la
+  máquina cargada, el doble; `--solo TEXTO` corre sólo los mutantes de una guarda); el detalle, en `docs/dev/lints.md`.
 
 ## Tiempo real y esperas
 
@@ -132,7 +171,7 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 
 - `check-release-flags.py` (después de `assembleRelease`): flags efectivas del `.so` en las 4 ABIs, leídas
   del `build.ninja` que lo produjo, nunca del CMakeLists. Sin `-ffinite-math-only` ni lo que lo implique.
-- `check-dep-pins.py`: un lugar por pin. Todo job macOS fija Xcode con `ci-select-xcode.sh`.
+- `check-dep-pins.py`: un lugar por pin. Todo job macOS fija Xcode con `ci-select-xcode.sh`. Reglas de `ci.yml`: arriba.
 - `diff-published-artifact.py`: el gate corre sólo `--self-test`; el diff real lo corre la etapa que toca lo publicado.
 - `build-ios.sh`: `gate.sh` lo corre suelto y antes de Gradle; no es redundante.
 
