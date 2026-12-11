@@ -206,7 +206,11 @@ def evaluar(changes, salidas, resultados, viejos, atestacion, evento, ajenas=())
         elif r == "cancelled":
             estado, motivo = "cancelada", "se canceló en este run"
         elif r == "success" and not afectada:
-            estado, motivo = "no-afectada", "el filtro no la afecta; igual corrió por el esquema de hoy"
+            estado = "no-afectada"
+            if viejo:
+                motivo = "el filtro no la afecta; no corrió: el job salteó sus pasos con la atestación vieja"
+            else:
+                motivo = "el filtro no la afecta; igual corrió por el esquema de hoy"
         elif r == "success" and not viejo:
             estado, motivo = "corrida", "corrió y dio success"
         elif r == "success" or r == "skipped":

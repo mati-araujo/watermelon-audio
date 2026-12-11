@@ -587,6 +587,11 @@ class TestNucleo(unittest.TestCase):
         # AC-074.6: si el filtro no la afecta, no se exige prueba aunque haya saltado por la atestación vieja.
         ev = caso(viejos=["build"], afectadas=["ios"])
         self.assertEqual(celda(ev, "build")["estado"], "no-afectada")
+        # Atrapa el motivo que afirma una corrida que el job nunca hizo.
+        motivo = celda(ev, "build")["motivo"]
+        self.assertNotIn("igual corrió", motivo)
+        self.assertIn("no corrió", motivo)
+        self.assertIn("salteó sus pasos con la atestación vieja", motivo)
 
     def test_nunca_aparece_la_palabra_pass_AC_074_6(self):
         # AC-074.6: el resumen no habla de «pass»; ni skipped ni nada no corrido figura como pasado.
@@ -656,6 +661,11 @@ class TestTabla(unittest.TestCase):
                 self.assertEqual(f["estado"], "no-afectada", msg)
             if f["estado"] in ("pendiente", "falta"):
                 self.assertIn("otro run: no se sabe", f["motivo"], msg)
+            # Ningún motivo afirma una corrida que el job no hizo (lo negado, «no corrió», no cuenta).
+            afirma_corrida = re.search(r"(?<!no )corrió", f["motivo"]) is not None
+            if afirma_corrida:
+                self.assertEqual(res, "success", msg)
+                self.assertFalse(viejo and c in CON_VIEJO, msg)
             self.assertEqual(c in ev["contradicciones"], (not afectada and res == "failure"), msg)
         self.assertEqual(n, 6 * 2 * 4 * 2 * 2 * 8 * 2)
 

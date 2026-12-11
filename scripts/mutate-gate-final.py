@@ -46,6 +46,7 @@ class ErrorDelCorredor(Exception):
 def S_(*n): return [S + x for x in n]
 def N_(*n): return [N + x for x in n]
 def U_(*n): return [U + x for x in n]
+def T_(*n): return [T + x for x in n]
 def V_(*n): return [V + x for x in n]
 
 
@@ -256,9 +257,12 @@ MUTANTES = [
      [('viejos[c] = isinstance(o, dict) and o.get("atestado_viejo") == "true"', "viejos[c] = False")],
      V_("test_atestado_viejo_de_punta_a_punta")),
     ("atestación vieja", "el viejo exime a una no afectada de ser no-afectada",
-     [('        elif r == "success" and not afectada:\n            estado, motivo = "no-afectada", "el filtro no la afecta; igual',
-       '        elif r == "success" and not afectada and not viejo:\n            estado, motivo = "no-afectada", "el filtro no la afecta; igual')],
+     [('        elif r == "success" and not afectada:\n            estado = "no-afectada"',
+       '        elif r == "success" and not afectada and not viejo:\n            estado = "no-afectada"')],
      U_("test_success_y_no_afectada_con_viejo_es_no_afectada")),
+    ("atestación vieja", "la no afectada que salteó por la atestación vieja dice que igual corrió",
+     [('            if viejo:\n                motivo = "el filtro no la afecta; no corrió', '            if False:\n                motivo = "el filtro no la afecta; no corrió')],
+     U_("test_success_y_no_afectada_con_viejo_es_no_afectada") + T_("test_tabla_exhaustiva_invariantes")),
     ("atestación", "la vigente no cubre a la pendible",
      [("                if vigente:", "                if vigente and c not in PENDIBLES:")],
      U_("test_pendible_con_atestacion_vigente_esta_atestada")),
