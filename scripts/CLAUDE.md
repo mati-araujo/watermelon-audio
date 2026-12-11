@@ -58,7 +58,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   `failure` bloquea. `cpp-tests-macos` sin `.sf3` válido no vale. La vieja regla de «0 salteados» salió: los
   salteados por recurso ausente se nombran en el motivo y no bloquean.
 - `jobs-del-run --sha S --salida F`: lee por `gh` (sólo GET, paginado completo) el run `push` de `ci.yml` sobre S en
-  master y deja `{sha, run_id, run_number, jobs: {celda: conclusión}}`. rc 0 terminó, **10** todavía no o la API no
+  master y deja `{sha, run_id, run_number, jobs: {celda: conclusión}, hay_fallido}` (`hay_fallido`: algún job del run, celda o
+  no, terminó en failure/cancelled/timed_out; `probada` lo valida y con él un Linux `skipped` propone `--failed`). rc 0 terminó, **10** todavía no o la API no
   se pudo leer (reintentar), **11** negativa definitiva (una de Linux sin `success`, una celda local en `failure`).
 - `pr-de-release`: líneas `clave=valor` aptas para `$GITHUB_OUTPUT`: `corte=false`, o `corte=true`, `sha=` y `pr=`.
   rc 1 si hay más de un PR mergeado con `autorelease: pending`, si no sale de la rama de release-please de este repo

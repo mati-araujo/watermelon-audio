@@ -307,7 +307,7 @@ atestación le llegan ya leídas. La definición normativa está en la spec; el 
 |---|---|---|
 | `probada --sha S --jobs F [--tag T] [--resumen F]` | las ocho celdas de S; stdout TSV `celda\tok\|no\tclase\tfuente\tmotivo`, stderr la negativa con los comandos | 0 las ocho; 1 alguna no; 2 uso; 3 interno |
 | `probada-pr --jobs F` | lo mismo con una sola fuente, el árbol del checkout (el PR de release, para `gate-final`) | ídem |
-| `jobs-del-run --sha S --salida F` | el run `push` de `ci.yml` sobre S por `gh` (sólo GET, paginado completo, `total_count` comprobado); deja `{sha, run_id, run_number, jobs}` | 0 terminó; 10 todavía no o API ilegible; 11 negativa definitiva |
+| `jobs-del-run --sha S --salida F` | el run `push` de `ci.yml` sobre S por `gh` (sólo GET, paginado completo, `total_count` comprobado); deja `{sha, run_id, run_number, jobs, hay_fallido}` | 0 terminó; 10 todavía no o API ilegible; 11 negativa definitiva |
 | `pr-de-release` | `corte=false`, o `corte=true`, `sha=` y `pr=` (apto para `$GITHUB_OUTPUT`) | 0; 1 si son más de uno, no sale de la rama de release-please de este repo o la API no se leyó |
 | `tag-apunta --tag T --sha S` | el tag, dereferenciado, apunta a S y es `v` + la `version=` de `gradle.properties` de S | 0; 1 con los comandos para borrar el release y el tag |
 

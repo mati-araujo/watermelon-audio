@@ -15,7 +15,7 @@
 #   exit 0  el run termino, el archivo quedo escrito.
 #   exit 1  TODO lo demas: negativa definitiva (una de Linux sin success, una celda
 #           en failure), techo vencido, un rc que no conozco. Ante la duda NO se
-#           publica: se arregla el job (cancelar o relanzar) y se vuelve a disparar.
+#           publica: se arregla la causa (lo que dice la negativa) y se vuelve a disparar.
 # rc de `jobs-del-run`: 0 listo · 10 todavia no o API ilegible (reintentar) · 11 negativa.
 # ============================================================================
 set -uo pipefail
@@ -53,7 +53,7 @@ while :; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
         echo "venció el techo de ${CEILING}s esperando al CI de $SHA — NO se publica" >&2
         echo "último estado: $ultimo" >&2
-        echo "sale así: cancelá o relanzá el job que no terminó (los comandos están en la línea anterior) y volvé a disparar" >&2
+        echo "sale así: esperá a que el run termine, o cancelalo (gh run cancel <run>) y relanzá lo fallido después; volvé a disparar" >&2
         exit 1
     fi
     echo "  ... $ultimo"

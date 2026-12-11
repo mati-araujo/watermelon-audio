@@ -118,12 +118,17 @@ inválida y la negativa da el comando para borrarla (`git push origin --delete a
 Si el `.github/local-gate.json` del árbol de S no se puede leer (marcas de conflicto, JSON roto), S no
 cambia: los comandos de la negativa lo sacan primero en un commit propio (`git rm` + commit `ci:`) para que
 `gate.sh` escriba uno nuevo, y la rama sigue difiriendo de S sólo en ese archivo. Si la ilegible es la de
-`origin/master`, se arregla ahí; si es la de la rama `atestacion/<S>`, se borra y se rehace.
+`origin/master`, se arregla en master, aparte (no impide atestar S: la negativa trae los comandos igual); si es la de
+la rama `atestacion/<S>`, se borra y se rehace con esos comandos.
 
 Para una celda de Linux que falló o se canceló la salida es relanzar el job en el run de S:
-`gh run rerun <run> --failed`; después, volver a disparar. Una celda `skipped` o ausente no la corrió el CI
-de ese commit, y relanzar el run no la hace correr (el skip viene del filtro `changes`): la salida es un
-commit nuevo, otra versión. Si la espera vence (techo de 45 min, `WAIT_CEILING_SECONDS`), se cancela o relanza el job colgado.
+`gh run rerun <run> --failed`; después, volver a disparar. Lo mismo vale para una celda de Linux `skipped` si
+algún job del run (por ejemplo `changes`, del que dependen) terminó en failure, cancelled o timed_out: quedó
+sin correr por la dependencia y `--failed` relanza el fallido con sus dependientes. Si ningún job falló, una
+celda `skipped` o ausente no la corrió el CI de ese commit y relanzar el run no la hace correr (el skip viene
+del filtro `changes`): la salida es un commit nuevo, otra versión. `--failed` sólo lo acepta GitHub con el run
+terminado: con el run en curso se espera, o se cancela (`gh run cancel <run>`) y se relanza después. Si la
+espera vence (techo de 45 min, `WAIT_CEILING_SECONDS`), lo mismo.
 
 Un commit sin el gate por celda (anterior a REQ-074) no tiene salida: hay que cortar otra versión.
 
