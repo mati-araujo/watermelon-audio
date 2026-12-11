@@ -35,6 +35,9 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   y todo `${{` en una clave segura (`env:`, `with:`, `outputs:`, `if:`, `group:`, `runs-on:`); en cualquier otro sitio, comentarios
   incluidos, cuenta como `run:` y sólo admite `github.event_name` y `github.sha` (lista blanca, fail-closed; GitHub interpola
   hasta los comentarios del `run:`).
+
+## Timeouts de pasos
+
 - `run_with_timeout` devuelve 124 sólo si su watcher dejó la marca (`$WORK_DIR/marca-timeout.<pid>`, propia del
   intento: se borra antes y después, el paso no sabe dónde está) antes de matar. Una muerte por señal que el paso se
   buscó (un 139 de gradlew a los 0 s) conserva su rc: en un paso de simulador es rojo sin reintento, con su motivo.
