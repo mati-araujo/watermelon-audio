@@ -172,7 +172,9 @@ LAST_RC=0
 RC=0
 STEP_LIMIT=""
 CLEANING=0
-LOG_DIR="${TMPDIR:-/tmp}"
+# Los logs de los pasos van en una carpeta propia de la corrida: con nombre fijo en TMPDIR, otra sesion los pisa y
+# sim_step decide el reintento leyendo el log de ella. En verde cleanup la borra; en rojo queda (la ruta se imprime).
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wma-gate-logs.XXXXXX")"
 # Todo lo que la corrida arma (versiones observadas, plan, corrida, traza de la suite) vive aca, FUERA del repo.
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wma-gate-work.XXXXXX")"
 TRAZA_DIR="$WORK_DIR/traza"
@@ -372,6 +374,7 @@ cleanup() {
     delete_own_sim
     rm -f "$STEP_FILE" "$RESULTS"
     rm -rf "$WORK_DIR"
+    if [ "$rc" -eq 0 ]; then rm -rf "$LOG_DIR"; else rmdir "$LOG_DIR" 2>/dev/null; fi
     exit "$rc"
 }
 trap cleanup EXIT

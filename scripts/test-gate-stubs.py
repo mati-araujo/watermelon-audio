@@ -922,7 +922,7 @@ class TestCorridaVerde(Base):
             self.assertEqual(0, p.returncode, p.stdout + p.stderr)
 
     def test_no_deja_archivos_temporales(self):
-        self.assertEqual([], [f for f in os.listdir(self.c.tmp) if f.startswith("wma-gate") and not f.endswith(".log")])
+        self.assertEqual([], [f for f in os.listdir(self.c.tmp) if f.startswith("wma-gate")])
 
 
 class TestCorridaVerdeConBash32(Base):
@@ -1049,6 +1049,51 @@ class TestSimuladorPropio(Base):
         r = c.correr("--only", "ios")
         self.assertEqual(0, r.rc, r.salida[-2500:])
         self.assertEqual(2, len(self._corridas_del_test(c)))
+
+    @staticmethod
+    def _log_del_rojo(r):
+        m = re.search(r"^     log: (\S+)$", r.salida, re.M)
+        return m.group(1) if m else None
+
+    def test_el_log_de_un_paso_rojo_queda_en_una_carpeta_propia_de_la_corrida(self):
+        # Atrapa: el log de nombre fijo en TMPDIR (otra sesión lo pisa y sim_step decide el reintento con el ajeno) y
+        # la carpeta que se borra aun en rojo (la ruta impresa no llevaría a nada).
+        c = self.clon()
+        c.plan("gradlew", "iosSimulatorArm64Test", "falla:error: algo que nadie vio nunca")
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc)
+        log = self._log_del_rojo(r)
+        self.assertIsNotNone(log, r.salida[-2000:])
+        self.assertTrue(os.path.isfile(log), "la ruta impresa no existe: " + log)
+        self.assertIn("algo que nadie vio nunca", _leer(log))
+        carpeta = os.path.dirname(log)
+        self.assertEqual(c.tmp, os.path.dirname(carpeta), "la carpeta de logs no cuelga de TMPDIR")
+        self.assertTrue(os.path.basename(carpeta).startswith("wma-gate-logs."), carpeta)
+        self.assertEqual([], [f for f in os.listdir(c.tmp) if f.startswith("wma-gate") and f != os.path.basename(carpeta)],
+                         "el rojo dejó algo más que su carpeta de logs")
+
+    def test_dos_corridas_no_comparten_carpeta_de_logs(self):
+        # Atrapa: un nombre de carpeta fijo: la segunda corrida leería (y pisaría) el log de la primera.
+        c = self.clon()
+        c.plan("gradlew", "iosSimulatorArm64Test", "falla:error: uno", "falla:error: dos")
+        logs = []
+        for _ in range(2):
+            r = c.correr("--only", "ios")
+            self.assertNotEqual(0, r.rc)
+            logs.append(self._log_del_rojo(r))
+        self.assertNotEqual(logs[0], logs[1])
+        self.assertTrue(all(os.path.isfile(l) for l in logs), logs)
+
+    def test_un_log_ajeno_con_el_nombre_viejo_ni_se_lee_ni_se_pisa(self):
+        # Atrapa: seguir usando TMPDIR/wma-gate-<gate>-<paso>.log: se pisaba el de la otra sesión y se leía su firma.
+        c = self.clon()
+        ajeno = os.path.join(c.tmp, "wma-gate-ios-sim-test.log")
+        _escribir(ajeno, FIRMAS_DE_CORESIMULATOR[0] + "\n", 0o644)
+        c.plan("gradlew", "iosSimulatorArm64Test", "falla:324 tests completed, 1 failed")
+        r = c.correr("--only", "ios")
+        self.assertNotEqual(0, r.rc)
+        self.assertEqual(FIRMAS_DE_CORESIMULATOR[0] + "\n", _leer(ajeno))
+        self.assertEqual(1, len(self._corridas_del_test(c)))
 
     def test_el_log_que_se_mira_es_el_del_intento_y_no_uno_viejo_AC_074_12(self):
         # AC-074.12. Atrapa: mirar un log de una corrida anterior con el mismo nombre (un test fallado de ayer
@@ -1259,6 +1304,8 @@ class TestArbolLimpio(Base):
                 self.assertIn("README.md", r.salida)
                 self.assertEqual([], c.llamadas("gradlew"), "corrió pasos sobre un árbol sucio")
                 self.assertEqual(head, c.head())
+                self.assertEqual([], [f for f in os.listdir(c.tmp) if f.startswith("wma-gate")],
+                                 "un rojo sin ningún log dejó una carpeta vacía")
 
     def test_skip_worktree_a_mitad_de_la_corrida_no_atesta_AC_074_12(self):
         c = self.clon()
