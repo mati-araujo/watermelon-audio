@@ -47,6 +47,9 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - `gate-attestation.py probada --sha S --jobs ARCHIVO [--tag T] [--resumen F]`: «probada para un release» sobre
   un checkout de S (HEAD tiene que ser S). stdout: una fila TSV por celda, `celda<TAB>ok|no<TAB>clase<TAB>fuente<TAB>motivo`;
   stderr: la negativa con los comandos de salida. rc 0 sólo si las ocho están probadas, 1 si no, 2 uso, 3 error interno.
+  Una fuente ilegible nunca prueba, pero si es el `local-gate.json` del árbol de S la clase es `atestar+ilegible` (S es
+  inmutable) y los comandos lo sacan con `git rm` + commit antes del gate (`registrar` se niega a leer uno roto). Para un
+  job de Linux `skipped` o ausente no se promete `rerun`: ese commit no corrió la celda y la salida es otra versión.
   `probada-pr --jobs ARCHIVO` es lo mismo para el PR de release (una sola fuente, el árbol del checkout; lo usa
   `gate-final`). Las dos usan `probada_para_release`, la única función de esa definición.
 - Las ocho celdas: las de Linux, `success` en su job del run `push` de S. Las locales, una entrada vigente en el
