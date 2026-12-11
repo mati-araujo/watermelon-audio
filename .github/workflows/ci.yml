@@ -239,7 +239,8 @@ jobs:
   # de scripts/gate.sh corre, más lo de `cpp-tests` que es lint o test de un script, y los tests y mutantes de los
   # scripts del gate. Los lints siguen TAMBIÉN en `cpp-tests`, sin cambios, hasta que el esquema nuevo decida.
   # Lo único de `cpp-tests` que no está acá: la suite (necesita el toolchain), el bloque de 32 bits y
-  # check-time-dependence.sh (necesita la suite compilada y su traza). Los baratos primero; cada lint con su
+  # check-time-dependence.sh (necesita la suite compilada y su traza). Tampoco corre mutate-affected-gates.py:
+  # sus mutantes de --trazar sólo los caza un test de macOS (log stream, sandbox-exec) y en Linux sobreviven 23. Los baratos primero; cada lint con su
   # --self-test ANTES: un parser roto deja el lint verde para siempre. scripts/CLAUDE.md, «El CI en sombra».
   lints:
     runs-on: ubuntu-latest
@@ -385,9 +386,6 @@ jobs:
 
       - name: Verificador de atestaciones (tests)
         run: bash scripts/test-attestation.sh
-
-      - name: Mutantes del filtro de celdas
-        run: python3 scripts/mutate-affected-gates.py
 
       - name: Mutantes de gate-final y del YAML en sombra
         run: python3 scripts/mutate-gate-final.py

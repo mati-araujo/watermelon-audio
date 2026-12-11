@@ -259,8 +259,9 @@ run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún ch
   las 10 líneas esperadas antes de agregarlas a `$GITHUB_OUTPUT` de una vez: nada a medias ni una ruta con salto
   de línea que inyecte una clave.
 - **`lints`.** Un paso por lint, cada `--self-test` antes. Contiene todo `gate_guardrails`, los 14 de la lista
-  cerrada de `affected-gates.py`, y los tests y mutantes de `test-touches-native.sh`, `affected-gates`,
-  `gate-final` y `test-attestation.sh`. `check-no-ui-in-library.sh` resuelve el classpath con Gradle, así que el
+  cerrada de `affected-gates.py`, y los tests de `test-touches-native.sh`, `affected-gates`, `gate-final` y
+  `test-attestation.sh` y los mutantes de `gate-final`. No corre `mutate-affected-gates.py`: sus mutantes de
+  `--trazar` sólo los caza un test de macOS (`log stream`, `sandbox-exec`) y en Linux sobreviven 23. `check-no-ui-in-library.sh` resuelve el classpath con Gradle, así que el
   job trae el mismo JDK, SDK de Android, NDK y Gradle que `build`. Los lints siguen también en `cpp-tests`.
 - **`windows-cross`.** La imagen sale de `windows-cross/build-image.sh` (base por digest) y `gate.sh --only
   windows-cross` corre adentro con el uid del runner, `HOME` escribible y `safe.directory` acotado al repo. El

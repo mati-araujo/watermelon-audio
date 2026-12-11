@@ -1515,7 +1515,12 @@ class TestCiLints(unittest.TestCase):
     }
     TESTS_DE_SCRIPTS = ["bash scripts/test-touches-native.sh", "python3 scripts/test-affected-gates.py",
                         "python3 scripts/test-gate-final.py", "bash scripts/test-attestation.sh",
-                        "python3 scripts/mutate-affected-gates.py", "python3 scripts/mutate-gate-final.py"]
+                        "python3 scripts/mutate-gate-final.py"]
+    # Un script de prueba que `lints` NO corre, con su razón (una excepción nueva es una decisión, no un olvido).
+    EXCEPCION_MUTANTES_DEL_FILTRO = (
+        "python3 scripts/mutate-affected-gates.py",
+        "sus 23 mutantes de --trazar sólo los caza un test de macOS (log stream, sandbox-exec): en Linux sobreviven y "
+        "un lints rojo por eso marcaría «habría bloqueado» sin motivo")
 
     def setUp(self):
         self.texto, self.jobs, self.pasos = ci_cargar()
@@ -1564,6 +1569,14 @@ class TestCiLints(unittest.TestCase):
                 continue
             if re.match(r"^(python3|bash) scripts/", r):
                 self.assertIn(r, self.runs, "falta en lints: %s" % r)
+
+    def test_la_excepcion_de_los_mutantes_del_filtro_esta_justificada_AC_074_14(self):
+        # AC-074.14: lo que la lista pedida no trae queda dicho en un solo lugar, con su porqué.
+        cmd, razon = self.EXCEPCION_MUTANTES_DEL_FILTRO
+        self.assertGreater(len(razon), 60)
+        self.assertNotIn(cmd, self.runs)
+        self.assertIn("mutate-affected-gates.py", self.texto)
+        self.assertTrue(os.path.exists(os.path.join(AQUI, "mutate-affected-gates.py")))
 
     def test_las_excepciones_son_nombradas_y_justificadas_AC_074_14(self):
         for k, razon in list(self.EXCEPCIONES_SIMPLES.items()) + list(self.EXCEPCIONES_PASOS.items()):
