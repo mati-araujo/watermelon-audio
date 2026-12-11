@@ -1808,9 +1808,10 @@ while True:
         m.LOG_BIN, m.CENTINELA_LIMITE = falso, 3.0
         self.addCleanup(lambda: (setattr(m, "LOG_BIN", viejos[0]), setattr(m, "CENTINELA_LIMITE", viejos[1])))
         salida = os.path.join(self.a.bin, "falso-%s.txt" % modo)
-        with contextlib.redirect_stdout(io.StringIO()):
+        self.rc_trazar, self.err_trazar = None, io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(self.err_trazar):
             try:
-                m.trazar(self.a.d, [c.replace("MARCA", marca) for c in comando], salida)
+                self.rc_trazar = m.trazar(self.a.d, [c.replace("MARCA", marca) for c in comando], salida)
             except m.Indeterminado as e:
                 return str(e), salida
         return None, salida
@@ -1839,12 +1840,129 @@ while True:
         self.assertFalse(os.path.exists(salida))
 
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
-    def test_un_aviso_de_mensajes_perdidos_no_da_traza(self):
-        # AC-074.2. Atrapa: ignorar el aviso de `log stream` (\"Messages dropped during live streaming\"): faltan
-        # lecturas y la auditoría las tomaría por inexistentes.
+    def test_un_aviso_de_mensajes_perdidos_no_da_traza_y_tiene_su_propio_rc(self):
+        # AC-074.2. Atrapa: ignorar el aviso de `log stream` ("Messages dropped during live streaming"): faltan
+        # lecturas y la auditoría las tomaría por inexistentes; o convertirlo en el rc 1 de un test rojo: el gate
+        # no distinguiría «la suite anduvo y la traza se perdió» de una traza rota.
+        m = modulo()
         motivo, salida = self._trazar_con_log_falso("perdidas", ["/usr/bin/true"])
-        self.assertIn("mensajes perdidos", motivo or "")
+        self.assertIsNone(motivo, "la pérdida no es una excepción: es el rc propio")
+        self.assertEqual(self.rc_trazar, m.RC_TRAZA_PERDIDA)
+        self.assertIn("mensajes perdidos", self.err_trazar.getvalue())
         self.assertFalse(os.path.exists(salida))
+
+    def test_el_rc_de_la_traza_perdida_no_es_ninguno_de_los_otros(self):
+        # AC-074.2. Atrapa: elegir un rc que ya significa otra cosa (0 verde, 1 rojo, 2 uso, 3 indeterminado) y el
+        # encabezado que no lo documenta.
+        m = modulo()
+        self.assertNotIn(m.RC_TRAZA_PERDIDA, (0, m.RC_ROJO, m.RC_USO, m.RC_INDETERMINADO))
+        with open(SCRIPT, encoding="utf-8") as f:
+            cabecera = f.read().split("import argparse")[0]
+        self.assertRegex(cabecera, r"(?m)^#\s+%d\s.*mensajes perdidos" % m.RC_TRAZA_PERDIDA)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_con_perdidas_manda_el_rc_del_comando_si_fallo(self):
+        # AC-074.2. Atrapa: tapar con el rc de «traza perdida» un comando que falló (un test rojo parecería sólo
+        # «sin auditar»), y un comando que sale con el mismo número que la traza perdida (se lo confundiría con ella).
+        m = modulo()
+        for nombre, comando, esperado in (("falla", ["/bin/sh", "-c", "exit 5"], 5),
+                                         ("sale-con-el-rc-propio", ["/bin/sh", "-c", "exit %d" % m.RC_TRAZA_PERDIDA], m.RC_ROJO)):
+            with self.subTest(nombre):
+                motivo, salida = self._trazar_con_log_falso("perdidas", comando)
+                self.assertIsNone(motivo)
+                self.assertEqual(self.rc_trazar, esperado)
+                self.assertFalse(os.path.exists(salida))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_un_comando_que_sale_con_el_rc_de_la_traza_perdida_sin_perdidas_sale_1(self):
+        # AC-074.2. Atrapa: devolver tal cual el rc del comando cuando coincide con el de la traza perdida.
+        m = modulo()
+        archivo = os.path.join(self.a.d, CPP_DIR, "f007.cpp")
+        salida = os.path.join(self.a.bin, "rc4.txt")
+        rc, out, err = correr_cli(["--trazar", "--raiz", self.a.d, "--salida", salida, "--", "/bin/sh", "-c",
+                                   '/bin/cat "$0" >/dev/null; exit %d' % m.RC_TRAZA_PERDIDA, archivo], self.a.d)
+        self.assertEqual(rc, m.RC_ROJO, out + err)
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_el_cli_devuelve_el_rc_de_la_traza_perdida(self):
+        # AC-074.2. Atrapa: que `_main_auditoria` convierta la pérdida en rojo (1), que es lo que hacía con todo lo que
+        # lanzaba Indeterminado.
+        m = modulo()
+        falso = os.path.join(self.a.bin, "log-perdidas-cli")
+        with open(falso, "w") as f:
+            f.write(self.LOG_FALSO % ("perdidas", os.path.join(self.a.bin, "marca-cli")))
+        os.chmod(falso, 0o755)
+        viejos = (m.LOG_BIN, m.CENTINELA_LIMITE)
+        m.LOG_BIN, m.CENTINELA_LIMITE = falso, 3.0
+        self.addCleanup(lambda: (setattr(m, "LOG_BIN", viejos[0]), setattr(m, "CENTINELA_LIMITE", viejos[1])))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = m.main(["--trazar", "--raiz", self.a.d, "--salida", os.path.join(self.a.bin, "cli.txt"), "--", "/usr/bin/true"])
+        self.assertEqual(rc, m.RC_TRAZA_PERDIDA)
+
+    def test_el_perfil_excluye_lo_que_no_puede_ser_trackeado_y_sigue_en_file_read_estrella(self):
+        # AC-074.2 (D60). Atrapa: un perfil que reporta todo el build dir y los objetos de git (`log stream` perdía
+        # mensajes con ese volumen), o que se angosta a `file-read-data`: medido sobre la suite entera, el stream deja de
+        # ver la lectura que hace el ejecutable de test de varios archivos que `git` ya había leído.
+        m = modulo()
+        perfil = m.perfil_de_traza("/r/repo")
+        self.assertIn("(allow file-read* (with report)", perfil)
+        for carpeta in m.CARPETAS_IGNORADAS:
+            self.assertIn(carpeta, perfil.replace("\\", ""))
+        self.assertIn(".git/", perfil.replace("\\", ""))
+
+    def _lecturas_de(self, repo, comando, nombre):
+        """Lo que `--trazar` anota para `comando` en `repo` (un Repo)."""
+        salida = os.path.join(self.a.bin, nombre)
+        rc, out, err = correr_cli(["--trazar", "--raiz", repo.d, "--salida", salida, "--", *comando], repo.d)
+        self.assertEqual(rc, 0, out + err)
+        return modulo().leer_traza(salida)[1]
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_la_traza_no_trae_el_build_dir_ni_git_y_conserva_lo_trackeado(self):
+        # AC-074.2 (D60). Atrapa: seguir registrando las lecturas del build dir y de `.git/` (volumen que hace
+        # perder mensajes), o pasarse y perder una lectura trackeada: una carpeta cuyo nombre EMPIEZA como una
+        # ignorada (`build-logic/`, `buildSrc/`) o un archivo que se llama como ella.
+        r = self.a.r
+        for rel in ("build-logic/s.kts", "buildSrc/b.kt", "docs/build", "x/builder/y.txt", "x/.gradlew"):
+            r.escribir(rel)
+        r.commit("nombres que parecen ignorados")
+        d = r.d
+        ignorados = [os.path.join(d, "audio/src/main/cpp/tests/build/ninja.log"), os.path.join(d, "audio/.cxx/x/y.o"),
+                     os.path.join(d, "x/build/z.txt"), os.path.join(d, "build/w.txt"), os.path.join(d, ".gradle/g.bin")]
+        for i in ignorados:
+            os.makedirs(os.path.dirname(i), exist_ok=True)
+            with open(i, "w") as f:
+                f.write("x\n")
+        trackeados = [os.path.join(d, x) for x in ("build-logic/s.kts", "buildSrc/b.kt", "docs/build", "x/builder/y.txt", "x/.gradlew", CPP_DIR + "/f007.cpp")]
+        git_head = os.path.join(d, ".git", "HEAD")
+        lecturas = self._lecturas_de(r, ["/bin/sh", "-c", 'for f in "$@"; do /bin/cat "$f" >/dev/null; done', "sh", *ignorados, git_head, *trackeados], "angosta.txt")
+        self.assertEqual(sorted(a for a in ignorados + [git_head] if a in lecturas), [], "lecturas que no pueden ser trackeadas")
+        self.assertEqual(sorted(t for t in trackeados if "cat" not in lecturas.get(t, set())), [], "lecturas trackeadas perdidas")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_una_raiz_con_metacaracteres_de_regex_sigue_angostando(self):
+        # AC-074.2 (D60). Atrapa: la raíz pegada tal cual en la regex del perfil: con `(`, `+` o `.` la regex no es
+        # la ruta, y el build dir vuelve a reportarse (o el perfil no compila y no hay traza).
+        class RepoRaro(Repo):
+            def __init__(self, test):
+                tmp = tempfile.mkdtemp(prefix="wma-ag.")
+                test.addCleanup(shutil.rmtree, tmp, True)
+                self.d = os.path.join(os.path.realpath(tmp), "a.b(c)+d[e]")
+                os.makedirs(self.d)
+                self.git("init", "-q", "-b", "master")
+                for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false"), ("core.hooksPath", os.devnull)):
+                    self.git("config", k, v)
+        r = RepoRaro(self)
+        r.escribir("src/a.txt")
+        r.commit("c")
+        os.makedirs(os.path.join(r.d, "build"))
+        build = os.path.join(r.d, "build", "z.txt")
+        with open(build, "w") as f:
+            f.write("x\n")
+        a = os.path.join(r.d, "src", "a.txt")
+        lecturas = self._lecturas_de(r, ["/bin/sh", "-c", '/bin/cat "$0" "$1" >/dev/null', build, a], "rara.txt")
+        self.assertIn("cat", lecturas.get(a, set()))
+        self.assertNotIn(build, lecturas)
 
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
     def test_ningun_log_stream_queda_vivo_despues_de_un_term(self):
@@ -1893,6 +2011,15 @@ while True:
         self.assertNotEqual(rc, 0, out + err)
         self.assertIn("el árbol cambió durante la corrida", err)
         self.assertFalse(os.path.exists(salida), "no se escribe la traza")
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
+    def test_el_arbol_cambiado_con_mensajes_perdidos_sigue_siendo_una_falla_de_la_traza(self):
+        # AC-074.2. Atrapa: que la pérdida de mensajes mande sobre las demás fallas: sólo ella da el rc propio (sin
+        # auditar); un árbol cambiado es del instrumento y da rojo (Indeterminado, rc 1 por el CLI).
+        archivo = os.path.join(self.a.d, CPP_DIR, "f007.cpp")
+        motivo, salida = self._trazar_con_log_falso("perdidas", ["sh", "-c", 'echo x >> "$0"', archivo])
+        self.assertIn("el árbol cambió durante la corrida", motivo or "")
+        self.assertFalse(os.path.exists(salida))
 
     @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec") and sys.platform == "darwin", "sólo macOS")
     def test_lo_que_escribe_trazar_lo_acepta_auditar(self):

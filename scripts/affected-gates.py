@@ -24,6 +24,10 @@
 #   2  uso (argparse)
 # Con --nativa: 0 toca código nativo, 1 no toca, 3 indeterminado, 2 uso.
 # Con --auditar (AC-074.2): 0 verde, 1 rojo (con la lista), 2 uso.
+# Con --trazar (AC-074.2): 0 traza escrita; si el comando falló, su rc (nunca 0 ni 4: un 4 del comando sale 1);
+#   4 el comando salió 0 y `log stream` avisó de mensajes perdidos: la suite anduvo y la traza quedó incompleta,
+#   no se escribe (ni «rojo» ni «verde»: sin auditar); 1 cualquier otra falla de la traza (sin centinela,
+#   stream muerto, árbol cambiado, traza vacía); 2 uso.
 # En todos los modos, una salida que no se pudo escribir (stdout cerrado, una codificación que no
 # tiene la ruta) es 3: nunca 0 ni 1, que dirían «no toca» o «verde» sin haber dicho nada.
 # ============================================================================
@@ -45,6 +49,8 @@ import traceback
 CELDAS = ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan",
           "build", "windows-cross", "cpp-tests-macos", "ios")
 RC_INDETERMINADO = 3
+# `--trazar`: el comando salió 0 y la traza se perdió (no es 0, 1, 2 ni 3; ver el encabezado).
+RC_TRAZA_PERDIDA = 4
 
 # Lo que se hace con una ruta que ninguna regla nombra: todas, nunca ninguna.
 DEFAULT = CELDAS
@@ -838,13 +844,41 @@ def _esperar_centinela(raiz, ruta_perfil, archivo, stream, que):
                         % (que, CENTINELA_LIMITE))
 
 
+# Lo que NO puede ser una lectura trackeada y la auditoría descarta o no usa: lo de `.git/` (la centinela lee
+# `.git` mismo, sin barra) y las carpetas que el .gitignore del repo deja fuera. Sin esto el perfil reportaba cada
+# lectura del build dir y de los objetos de git, y `log stream` perdía mensajes.
+CARPETAS_IGNORADAS = ("build", ".cxx", ".gradle", ".deps", ".bench-build", "build-san", ".kotlin")
+
+
+def _regex_sbpl(texto):
+    """`texto` como literal #"..." de SBPL que lo matchea tal cual (la ruta de la raíz puede traer metacaracteres)."""
+    return "".join("\\" + c if c in '\\.^$*+?()[]{}|"' else c for c in texto)
+
+
+def perfil_de_traza(raiz):
+    """El perfil de sandbox-exec: las lecturas bajo la raíz, menos `.git/` y las carpetas ignoradas. Es `file-read*` y no
+    sólo `file-read-data` a propósito: medido sobre la suite entera, con `file-read-data` solo el stream pierde la
+    lectura que hace el ejecutable de test de varios archivos que `git` ya había leído (60 de 65 contra 64 de 65)."""
+    q = raiz.replace("\\", "\\\\").replace('"', '\\"')
+    r = _regex_sbpl(raiz)
+    ignoradas = "|".join(re.escape(c) for c in CARPETAS_IGNORADAS)
+    return ('(version 1)\n(allow default)\n'
+            '(allow file-read* (with report) (require-all (subpath "%s") '
+            '(require-not (regex #"^%s/(.*/)?(%s)/")) (require-not (regex #"^%s/\\.git/"))))\n' % (q, r, ignoradas, r))
+
+
+def _rc_del_comando(rc):
+    """El rc del comando como rc de `--trazar`: el de la traza perdida es del script, no se confunde con uno suyo."""
+    return RC_ROJO if rc == RC_TRAZA_PERDIDA else rc
+
+
 def trazar(raiz, comando, salida):
     """Corre `comando` bajo sandbox-exec con las lecturas de `raiz` reportadas y escribe la traza.
     Las lecturas salen de un `log stream` abierto ANTES del comando: `log show` las entrega con minutos de
     retraso. Una centinela antes (el stream ya ve) y otra después (ya vio todo lo del comando) lo acotan."""
     antes = huella_arbol(raiz)
+    perfil = perfil_de_traza(raiz)
     q = raiz.replace("\\", "\\\\").replace('"', '\\"')
-    perfil = '(version 1)\n(allow default)\n(allow file-read* (with report) (subpath "%s"))\n' % q
     fd, ruta_perfil = tempfile.mkstemp(suffix=".sb", prefix="wma-traza-")
     fd_log, ruta_log = tempfile.mkstemp(suffix=".log", prefix="wma-traza-")
     stream = proc = None
@@ -876,8 +910,7 @@ def trazar(raiz, comando, salida):
         centinelas |= _esperar_centinela(raiz, ruta_perfil, ruta_log, stream, "cierre")
         _matar(stream)
         vistas, texto = _lecturas_del_stream(ruta_log)
-        if AVISO_DE_PERDIDAS in texto:
-            raise Indeterminado("`log stream` avisó de mensajes perdidos: la traza estaría incompleta")
+        perdidas = AVISO_DE_PERDIDAS in texto
     finally:
         _matar(proc)
         _matar(stream)
@@ -893,6 +926,11 @@ def trazar(raiz, comando, salida):
     despues = huella_arbol(raiz)
     if despues != antes:
         raise Indeterminado("el árbol cambió durante la corrida trazada (%s -> %s): la traza no sería de un árbol" % (antes, despues))
+    if perdidas:
+        # Sólo acá: las demás fallas son del instrumento y dan rojo. Un comando rojo manda su rc.
+        _a_stderr("affected-gates: `log stream` avisó de mensajes perdidos: la traza estaría incompleta y no se escribe "
+                  "(el comando salió con rc %d)" % rc)
+        return _rc_del_comando(rc) if rc != 0 else RC_TRAZA_PERDIDA
     m = RX_TESTS.findall("".join(salida_del_comando))
     corridos = m[-1] if m else "?"
     lecturas = {}
@@ -906,7 +944,7 @@ def trazar(raiz, comando, salida):
             f.write("%s\t%s\n" % (r, ",".join(sorted(lecturas[r]))))
     print("traza: %d rutas leídas bajo %s, comando rc %d, tests corridos %s -> %s"
           % (len(lecturas), raiz, rc, corridos, salida))
-    return rc if rc != 0 else (0 if lecturas else RC_ROJO)
+    return _rc_del_comando(rc) if rc != 0 else (0 if lecturas else RC_ROJO)
 
 
 # ---------------------------------------------------------------------------
