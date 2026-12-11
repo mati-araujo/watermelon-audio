@@ -143,7 +143,9 @@ cae entre el fork y un `wait` bloqueante) para que las señales maten sólo los 
 llamada externa que pueda colgarse, que nunca va dentro de un `$(...)` en primer plano (difiere el trap). Si un `create` quedó a medias por una señal o por su techo, la limpieza busca el
 simulador por su nombre exacto y lo borra por UDID (reintenta unos segundos por si CoreSimulator termina después). El
 reintento borra el propio y
-crea otro. Con CoreSimulator colgado el gate da rojo con el comando manual en el mensaje. Un `kill -9` al gate
+crea otro, pero sólo si el paso venció su techo o su log (el del intento) trae una firma de CoreSimulator que no
+responde (mensajes reales de `CoreSimulator.framework`); un test fallado en el log, una falla que no se reconoce o un
+paso sin log (`GATE_VERBOSE`) es rojo sin reintento y el mensaje dice por qué. Con CoreSimulator colgado el gate da rojo con el comando manual en el mensaje. Un `kill -9` al gate
 deja un simulador huérfano: la corrida siguiente lo nombra con el comando para borrarlo y no lo borra.
 
 El techo global y el heartbeat son subshells del gate. Si el gate muere por un `kill -9`, no pasa por su trap y
@@ -227,9 +229,13 @@ entrega los reportes del sandbox con minutos de retraso y perdía casi todos (0 
 cortos, 89 a 225), mientras que el stream los ve a los 2 s. Una lectura centinela (`head` sobre `.git`, bajo el
 mismo perfil, repetida hasta verla) confirma que el stream ve antes de arrancar la suite, y otra después
 confirma que ya entregó todo lo del comando; las centinelas no cuentan como lecturas de la celda, y sólo es
-centinela la lectura que coincide en pid, proceso `head` y ruta `.git` (un pid solo se reutiliza). Sin
-centinela dentro del límite, con el stream muerto antes que el comando o con su aviso de mensajes perdidos, no
-hay traza (rc 1, con el motivo). `log stream` puede perder alguna lectura sin avisar (medido: 392 a 400 de 400),
+centinela la lectura que coincide en pid, proceso `head` y ruta `.git` (un pid solo se reutiliza). El perfil
+no reporta lo que no puede ser una lectura trackeada (`.git/` y las carpetas ignoradas: `build`, `.cxx`, `.gradle`...):
+sobre la suite entera baja los eventos de ~19800 a ~4500 con las mismas 1372 lecturas trackeadas. Sigue siendo
+`file-read*`: con `file-read-data` solo, el stream pierde la lectura de varios archivos que hace el ejecutable de test. Sin
+centinela dentro del límite, con el stream muerto antes que el comando o con el árbol cambiado, no hay traza (rc 1,
+con el motivo). Con el aviso de mensajes perdidos tampoco, pero el comando anduvo: rc 4 (el del comando, si falló), y
+`gate.sh` da la celda por «suite verde, sin auditar»: no atesta, no borra la entrada vigente, no repite la suite y sale != 0. `log stream` puede perder alguna lectura sin avisar (medido: 392 a 400 de 400),
 y el resumen lo declara en NO CUBRE. `log stream` muere siempre, también con TERM, INT o HUP; un KILL directo a
 `affected-gates.py` lo deja huérfano, y por eso `gate.sh` mata a los descendientes del paso.
 
