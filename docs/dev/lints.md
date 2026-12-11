@@ -206,7 +206,7 @@ hay `python3` o su salida no cierra, da 2, nunca 1.
 
 `affected-gates.py` es la única tabla ruta → celdas del repo: las 8 celdas, la columna «nativa», la lista cerrada
 de lints y la de lecturas en corrida, ordenada por precedencia, en un solo archivo y sólo con stdlib. Hoy la
-consume `touches-native.sh`; todavía no decide qué corre `gate.sh` ni el CI.
+consume `touches-native.sh` y el paso `celdas` del CI en sombra; todavía no decide qué corre `gate.sh` ni el CI.
 
 | modo | qué mira |
 |---|---|
@@ -243,6 +243,40 @@ y el resumen lo declara en NO CUBRE. `log stream` muere siempre, también con TE
 (`affected-gates-banco.json`, sin red); `AFFECTED_GATES=<copia>` lo apunta a otro script. Tarda de 2 a 5 min con
 la máquina cargada. `mutate-affected-gates.py` corre cada mutante sobre una copia y exige rojo con el test que
 lo caza; si el ancla no está, es error del corredor.
+
+## El CI en sombra (REQ-074)
+
+El esquema por celda todavía no decide nada: `ci.yml` lo calcula al lado del de hoy y lo muestra en el resumen del
+run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún check requerido ni qué se saltea**.
+
+- **`changes` → `celdas`.** Después del paso `filter` (que queda byte a byte), un paso con `continue-on-error` y
+  techo corto corre `affected-gates.py` sobre el rango y publica las 8 celdas, `filtro` y `release`. Los datos del
+  evento entran por `env:`. La guarda de AC-074.1 está en el `run:` y no en Python porque un filtro roto no puede
+  decidir sobre su propio cambio: si el diff toca `affected-gates.py` o `gate-final.py`, o la base no es un sha,
+  o no hay merge-base, salen las 8 celdas y `filtro=guarda` y no se ejecuta ninguno de los dos. `gate-final.py`
+  toma cualquier `filtro` distinto de `decidido` como «todas»; el resumen del paso dice en claro que hubo guarda.
+  Si el filtro corre, su salida va a un archivo, `gate-final.py salidas` la traduce y el paso exige exactamente
+  las 10 líneas esperadas antes de agregarlas a `$GITHUB_OUTPUT` de una vez: nada a medias ni una ruta con salto
+  de línea que inyecte una clave.
+- **`lints`.** Un paso por lint, cada `--self-test` antes. Contiene todo `gate_guardrails`, los 14 de la lista
+  cerrada de `affected-gates.py`, y los tests y mutantes de `test-touches-native.sh`, `affected-gates`,
+  `gate-final` y `test-attestation.sh`. `check-no-ui-in-library.sh` resuelve el classpath con Gradle, así que el
+  job trae el mismo JDK, SDK de Android, NDK y Gradle que `build`. Los lints siguen también en `cpp-tests`.
+- **`windows-cross`.** La imagen sale de `windows-cross/build-image.sh` (base por digest) y `gate.sh --only
+  windows-cross` corre adentro con el uid del runner, `HOME` escribible y `safe.directory` acotado al repo. El
+  resumen cuenta objetos y exports de la DLL para compararlos a mano con la Mac.
+- **`gate-final`.** Espera a todos los demás jobs (`always()`) y escribe el veredicto. Un job nuevo va en su `needs`.
+- **Atestación por celda.** Un paso informativo después de `attest` en `build`, `ios` y `cpp-tests-macos`
+  (`gate-attestation.py verificar`), y el output `atestado_viejo` = `steps.attest.outputs.valid`, que es lo que
+  `gate-final.py` lee. `ios` también compila `compileIosMainKotlinMetadata` (AC-074.12).
+- **Cómo se prueba.** `test-gate-final.py` lee `ci.yml` con un parser de indentación y corre el `run:` de `celdas`
+  contra repos descartables: diff de prosa, filtro roto tocado, base inexistente o adelantada, renombre y borrado
+  del filtro, filtro con rc 3 o con salida vacía, ruta con salto de línea y salida de `gate-final` fuera de
+  vocabulario. `mutate-gate-final.py` muta `ci.yml` (guarda por guarda) y exige rojo.
+- **`check-dep-pins.py` y `ci.yml`.** Tres claves: `ci-persist-credentials` (todo checkout, haya o no escritura),
+  `ci-pull-request-target` y `ci-inyeccion` (`github.event.*`, `github.head_ref`, `needs.*.outputs` o
+  `steps.*.outputs` dentro de un `run:`; sólo el paso `filter` de `changes` está exceptuado). Que ningún job suba
+  de `contents: read` ya lo cubre `permissions`.
 
 ## Tiempo real
 
@@ -473,7 +507,8 @@ por contenido, porque `.cxx/` acumula un hash por configuración.
 ## Dependencias y publicación
 
 - **`check-dep-pins.py` (REQ-047 S4):** un lugar por pin: googletest, NDK/CMake del SDK, `java-version`, el
-  Xcode del CI (aplicado por `ci-select-xcode.sh` en todo job de macOS) y el SHA+tag de cada action.
+  Xcode del CI (aplicado por `ci-select-xcode.sh` en todo job de macOS) y el SHA+tag de cada action. Reglas de
+  `ci.yml`: ver «El CI en sombra».
 - **`diff-published-artifact.py --self-test` (REQ-047 S4, 4.10):** el instrumento de AC-047.2 puede fallar, y el
   self-test lo prueba. El diff real contra el registro no es gate (necesita publish y credencial): lo corre la
   etapa que toca lo publicado.

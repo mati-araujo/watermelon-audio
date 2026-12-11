@@ -10,6 +10,24 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - `.github/local-gate.json` lo escribe `gate.sh` y nadie más. Verificador: `bash scripts/test-attestation.sh`.
   Cómo se atesta por celda: «La atestación por celda» más abajo.
 
+## El CI en sombra (REQ-074)
+
+- `ci.yml` calcula, **sin decidir nada**, qué habría exigido el esquema por celda: el paso `celdas` de `changes`,
+  el job `lints`, el job `windows-cross`, los pasos «Atestación por celda» de `build`/`ios`/`cpp-tests-macos` y
+  el job `gate-final` (`gate-final.py veredicto`, no requerido). Ningún `if:` ni check requerido los lee: los
+  siete jobs de hoy conservan sus `needs` e `if`, y un job nuevo no puede ser dependencia de ellos.
+- La guarda de `celdas` vive **en el YAML**, no en Python: base o cabeza que no son sha, sin merge-base, o un diff
+  (merge-base contra HEAD, `--no-renames -z`) que toca `affected-gates.py` o `gate-final.py` → las 8 celdas en
+  `true`, `filtro=guarda`, sin ejecutar ninguno de los dos. Todo lo demás pasa por un archivo temporal y se valida
+  entero (las 10 líneas, en orden) antes de tocar `$GITHUB_OUTPUT`; cualquier duda es `filtro=invalido`.
+- `lints` corre siempre (sin `needs`, `if` ni `continue-on-error`): lo de `gate_guardrails`, lo de `cpp-tests` que es
+  lint o test de un script, y los tests y mutantes de los scripts del gate. Las únicas excepciones de `cpp-tests`
+  son la suite, el bloque de 32 bits y `check-time-dependence.sh`. Lo exige `test-gate-final.py` (AC-074.14).
+- El paso `celdas` se prueba corriendo SU `run:` (extraído del YAML) en repos git descartables:
+  `python3 scripts/test-gate-final.py`, y `python3 scripts/mutate-gate-final.py` muta el propio `ci.yml`.
+- `check-dep-pins.py` vigila `ci.yml`: todo checkout con `persist-credentials: false`, ningún `pull_request_target`,
+  y ningún dato del PR (`github.event.*`, `needs.*.outputs`, `steps.*.outputs`) adentro de un `run:` (van por `env:`).
+
 ## Sanitizers y nativo
 
 - `run-cpp-tests.sh` con `SANITIZE` reusa `build-san/<config>` (borra sólo con `CLEAN=1` o si cambia la config).
@@ -136,7 +154,7 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 
 - `check-release-flags.py` (después de `assembleRelease`): flags efectivas del `.so` en las 4 ABIs, leídas
   del `build.ninja` que lo produjo, nunca del CMakeLists. Sin `-ffinite-math-only` ni lo que lo implique.
-- `check-dep-pins.py`: un lugar por pin. Todo job macOS fija Xcode con `ci-select-xcode.sh`.
+- `check-dep-pins.py`: un lugar por pin. Todo job macOS fija Xcode con `ci-select-xcode.sh`. Reglas de `ci.yml`: arriba.
 - `diff-published-artifact.py`: el gate corre sólo `--self-test`; el diff real lo corre la etapa que toca lo publicado.
 - `build-ios.sh`: `gate.sh` lo corre suelto y antes de Gradle; no es redundante.
 
