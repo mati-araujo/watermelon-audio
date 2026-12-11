@@ -976,8 +976,8 @@ def fuentes_de(top, s, info):
 
 def _seguro(valor, largo=220):
     """Texto ajeno apto para un log y para el resumen de Actions: lista blanca, sin nada activo."""
-    s = "".join(c if (c.isalnum() or c in " -_./,+=:()") else "?" for c in str(valor))
-    s = " ".join(s.split())
+    s = "".join(c if (c.isalnum() or c in " -_./,+=:();'") else "?" for c in str(valor))
+    s = " ".join(re.sub(r":{2,}", ":", s).split())  # `::` al empezar una línea es un comando del runner
     return s if len(s) <= largo else s[:largo - 3] + "..."
 
 
@@ -1032,10 +1032,11 @@ def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None):
             out += ["", "Para volver a correr %s en el run %d:" % (", ".join(rerun), run_id)]
             fallidos = [c for c in rerun if (jobs or {}).get(c) not in (None, "skipped")]
             if fallidos:
-                out.append("    gh run rerun %d --failed" % run_id)
+                out += ["  los que fallaron o se cancelaron:", "    gh run rerun %d --failed" % run_id]
             if len(fallidos) < len(rerun):
-                out.append("    gh run rerun %d    # los que quedaron skipped o ausentes sólo se corren sin --failed" % run_id)
-            out.append("    # y después volvé a disparar el workflow")
+                out += ["  los que quedaron skipped o ausentes sólo corren sin el filtro (relanza todo el run):",
+                        "    gh run rerun %d" % run_id]
+            out.append("  y después volvé a disparar el workflow.")
     if "ilegible" in clases:
         out += ["", "Lo que no se puede leer no cuenta como probado: arreglá la lectura (en un clon shallow,"
                     " `git fetch --unshallow origin`) y volvé a disparar."]

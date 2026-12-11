@@ -3061,5 +3061,365 @@ class TestEsperaCi(unittest.TestCase):
         self.assertEqual(self.api.llamadas(), [])
 
 
+# ============================================================================
+# REQ-074 S4, 4.7 y 4.8: las negativas con sus comandos, la fixture de release completa, el ensayo sobre 2.28.0
+# y la salida de punta a punta contra un remoto bare (los comandos que imprime la negativa se EJECUTAN).
+# ============================================================================
+GATE_STUB = r'''#!/usr/bin/env bash
+# gate.sh de mentira: escribe una atestacion valida con `registrar`, como lo haria el real tras un verde.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python3 - <<'PY'
+import json, os, subprocess, sys, tempfile
+def run(*a):
+    return subprocess.run(a, check=True, capture_output=True, text=True).stdout
+digs = dict(l.split("\t") for l in run("python3", "scripts/gate-attestation.py", "digest").splitlines())
+legado = run("python3", "scripts/gate-digest.py").strip()
+pins = {k: v for k, v in json.load(open(".github/toolchain-pins.json")).items() if not k.startswith("_")}
+sf3 = json.loads(run("python3", "scripts/gate-attestation.py", "sf3"))
+celdas = {c: {"resultado": "verde", "segundos": 1, "versiones": pins} for c in digs}
+celdas["cpp-tests-macos"]["extra"] = {"tests": 10, "salteados_por_recurso": 2, "salteados_otros": 0, "sf3": sf3}
+corrida = {"arranque": {"digests": digs, "legado": legado}, "guardrails": "verde", "total_seconds": 1, "celdas": celdas}
+fd, ruta = tempfile.mkstemp()
+with os.fdopen(fd, "w") as f:
+    json.dump(corrida, f)
+doc = run("python3", "scripts/gate-attestation.py", "registrar", "--corrida", ruta)
+os.unlink(ruta)
+with open(".github/local-gate.json", "w") as f:
+    f.write(doc)
+PY
+'''
+GH_LOG = r'''#!/bin/sh
+printf '%s\n' "$*" >> "$GH_LOG"
+'''
+
+
+def con_sha(jobs, s, run_id=900):
+    return [dict(j, head_sha=s, run_id=run_id) for j in jobs]
+
+
+def comandos_de(err):
+    """Los comandos del bloque «Para atestar» de la negativa, tal cual salieron (sin el sangrado)."""
+    out, dentro = [], False
+    for l in err.splitlines():
+        if l.startswith("Para atestar"):
+            dentro = True
+        elif dentro and not l.strip():
+            break
+        elif dentro and l.startswith("    "):
+            out.append(l[4:])
+    return out
+
+
+class TestNegativas(unittest.TestCase):
+    def sin_prueba(self, **kw):
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        return r, s
+
+    def test_celda_local_sin_prueba_trae_celda_motivo_y_los_comandos_exactos(self):
+        # AC-074.11. Bug: una negativa que dice «falta algo» sin celda ni comandos: nadie sabe cómo salir (D79).
+        r, s = self.sin_prueba()
+        rc, out, err = r.probada("--tag=v2.29.0")
+        self.assertEqual(rc, 1)
+        for c in LOCALES:
+            self.assertIn("- %s: " % c, err)
+        cmds = comandos_de(err)
+        s12 = s[:12]
+        self.assertEqual(cmds, [
+            "git fetch origin",
+            'git worktree add --detach "../atestacion-%s" %s' % (s12, s),
+            'cd "../atestacion-%s"' % s12,
+            'cp "$(git rev-parse --git-common-dir)/../local.properties" .',
+            "WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend",
+            "git add .github/local-gate.json",
+            'git commit -m "ci: atestacion de %s"' % s12,
+            "git push origin HEAD:refs/heads/atestacion/%s" % s,
+            "gh workflow run publish.yml --ref v2.29.0"])
+        self.assertIn("local.properties", err)
+
+    def test_sin_tag_el_redisparo_es_el_corte(self):
+        # AC-074.10. Bug: mandar a publicar un tag que todavía no existe (el corte no crea el tag si no está probado).
+        r, s = self.sin_prueba()
+        _, _, err = r.probada()
+        self.assertEqual(comandos_de(err)[-1], "gh workflow run release-please.yml")
+
+    def test_rama_valida_pero_incompleta_el_worktree_parte_de_su_punta(self):
+        # AC-074.11. Bug: empezar de cero y pisar con un push lo que otro ya atestó (el push no sería fast-forward).
+        r, s = self.sin_prueba()
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(r.doc_valido(("build",)))}))
+        _, _, err = r.probada()
+        cmds = comandos_de(err)
+        self.assertIn('git worktree add --detach "../atestacion-%s" origin/atestacion/%s' % (s[:12], s), cmds)
+        self.assertNotIn("git push origin --delete atestacion/%s" % s, cmds)
+
+    def test_rama_que_existe_y_no_es_valida_empieza_por_borrarla(self):
+        # AC-074.11. Bug: un push a una rama inválida que no la arregla: seguiría negando con otro motivo.
+        r, s = self.sin_prueba()
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(), "docs/guia.md": "otra\n"}))
+        _, _, err = r.probada()
+        cmds = comandos_de(err)
+        self.assertEqual(cmds[0], "git push origin --delete atestacion/%s" % s)
+        self.assertIn('git worktree add --detach "../atestacion-%s" %s' % (s[:12], s), cmds)
+
+    def test_linux_trae_el_rerun_y_sin_failed_si_quedo_skipped_o_ausente(self):
+        # AC-074.11. Bug: `--failed` sobre un job skipped no lo corre: la salida documentada no sale.
+        r = RepoRel(self)
+        r.escenario()
+        jobs = jobs_ok(cpp_tests="failure", cpp_tests_tsan="skipped", cpp_tests_asan=ABSENTE)
+        rc, out, err = r.probada(jobs=r.archivo_jobs(run_id=4242, jobs=jobs))
+        self.assertEqual(rc, 1)
+        self.assertIn("    gh run rerun 4242 --failed", err.splitlines())
+        self.assertIn("    gh run rerun 4242", err.splitlines())
+        for c in ("cpp-tests", "cpp-tests-tsan", "cpp-tests-asan"):
+            self.assertIn("- %s: " % c, err)
+        self.assertEqual(comandos_de(err), [])
+
+    def test_un_commit_sin_el_gate_por_celda_no_tiene_salida(self):
+        # AC-074.11. Bug: prometer comandos que no pueden funcionar sobre un commit anterior a REQ-074.
+        r = RepoRel(self)
+        r.commit("x")
+        r.git("rm", "-q", "-f", "scripts/affected-gates.py")
+        r.commit("viejo")
+        r.suelto()
+        r.master()
+        copia = os.path.join(r.raiz, "confiable")
+        os.makedirs(copia)
+        shutil.copy(SCRIPT, os.path.join(copia, "gate-attestation.py"))
+        _, _, err = r.probada(script=os.path.join(copia, "gate-attestation.py"))
+        self.assertEqual(comandos_de(err), [])
+        self.assertIn("no tiene salida", err)
+        self.assertNotIn("gate.sh", err)
+
+    def test_nada_ajeno_sin_sanear_en_la_salida_ni_en_el_resumen(self):
+        # AC-074.11. Bug: el contenido de la rama es dato: una versión con `@usuario`, HTML o un salto de línea llegaría al log y al resumen.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        malo = "x\n@evil <b>hola</b> `rm -rf` ::error::"
+        e = r.entrada("ios")
+        v = dict(e["versiones"], xcode=malo)
+        d = r.doc_valido(("build", "windows-cross", MACOS))
+        d["celdas"]["ios"] = r.entrada("ios", versiones=v)
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(d)}))
+        resumen = os.path.join(r.raiz, "resumen.md")
+        rc, out, err = r.probada("--resumen", resumen)
+        self.assertEqual(rc, 1)
+        with open(resumen, encoding="utf-8") as f:
+            md = f.read()
+        for texto in (out, err, md):
+            for veneno in ("@evil", "<b>", "`rm", "::"):
+                self.assertNotIn(veneno, texto)
+        for l in out.splitlines():
+            self.assertEqual(l.count("\t"), 4, l)
+        self.assertIn("| ios | NO |", md)
+        self.assertIn("```", md)
+
+    def test_el_resumen_trae_las_ocho_filas_y_los_comandos(self):
+        # AC-074.11. Bug: negar sólo en el log: quien mira el run de Actions no ve qué hacer.
+        r, s = self.sin_prueba()
+        resumen = os.path.join(r.raiz, "resumen.md")
+        r.probada("--tag=v2.29.0", "--resumen", resumen)
+        with open(resumen, encoding="utf-8") as f:
+            md = f.read()
+        for c in OCHO:
+            self.assertIn("| %s |" % c, md)
+        self.assertIn("git push origin HEAD:refs/heads/atestacion/%s" % s, md)
+        self.assertIn("gh workflow run publish.yml --ref v2.29.0", md)
+
+    def test_un_tag_que_no_es_v_version_es_uso_incorrecto_y_no_llega_a_los_comandos(self):
+        # AC-074.11. Bug: un tag con comillas o `;` interpolado en los comandos que el usuario va a copiar.
+        r, s = self.sin_prueba()
+        for malo in ("v1; rm -rf ~", "v1$(x)", "main", "v1 2", ""):
+            rc, out, err = r.probada("--tag=" + malo)
+            self.assertEqual(rc, 2, malo)
+
+
+class TestEnsayoDeRelease(unittest.TestCase):
+    """4.8: cadena entera jobs-del-run -> probada sobre respuestas grabadas, sin red."""
+
+    def encadenar(self, r, jobs_api, run, s, tag=None, rc_esperado=None):
+        api = Api(self)
+        run = dict(run, head_sha=s)
+        servir_run(api, run, con_sha(jobs_api, s, run["id"]))
+        salida = os.path.join(api.tmp, "jobs.json")
+        rc, _, err = cli_api(api, "jobs-del-run", "--sha=" + s, "--salida", salida)
+        self.assertEqual(rc, 0, err)
+        with open(salida, encoding="utf-8") as f:
+            return r.probada(jobs=salida)
+
+    def release(self, doc_celdas=LOCALES):
+        r = RepoRel(self)
+        r.escribir("gradle.properties", "version=2.29.0\n")
+        r.git("add", "-A")
+        r.doc(r.doc_valido(doc_celdas))
+        r.commit("release 2.29.0")
+        r.suelto()
+        r.master()
+        return r, r.sha()
+
+    def test_una_release_completa_pasa(self):
+        # AC-074.10. Bug: el caso feliz de punta a punta (run grabado de 8 celdas + atestación del árbol): sin él nunca hay release.
+        r, s = self.release()
+        rc, out, err = self.encadenar(r, JOBS_COMPLETO, RUN_COMPLETO, s)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(r.filas(out)), sorted(OCHO))
+
+    def test_falta_cada_una_de_las_ocho_y_se_niega_nombrandola(self):
+        # AC-074.10. Bug: una celda que no se mira: el release sale con una sin probar (una fixture por celda).
+        for c in OCHO:
+            if c in LINUX:
+                r, s = self.release()
+                jobs = [j for j in JOBS_COMPLETO if j["name"] != c]
+            else:
+                r, s = self.release(tuple(x for x in LOCALES if x != c))
+                jobs = JOBS_COMPLETO
+            rc, out, err = self.encadenar(r, jobs, RUN_COMPLETO, s)
+            self.assertEqual(rc, 1, c)
+            self.assertEqual([x for x, f in r.filas(out).items() if not f["ok"]], [c])
+            self.assertIn("- %s: " % c, err)
+
+    def test_2_28_0_se_niega_nombrando_lo_que_le_falta(self):
+        # AC-074.11. Bug (D76): el ensayo sobre el último release real: sin lints ni windows-cross y sin gate por celda.
+        r = RepoRel(self)
+        r.commit("x")
+        r.git("rm", "-q", "-f", "scripts/affected-gates.py", "scripts/gate-attestation.py")
+        r.commit("2.28.0: un árbol sin el gate por celda")
+        r.suelto()
+        r.master()
+        s = r.sha()
+        copia = os.path.join(r.raiz, "confiable")
+        os.makedirs(copia)
+        shutil.copy(SCRIPT, os.path.join(copia, "gate-attestation.py"))
+        api = Api(self)
+        servir_run(api, RUN_2_28_0, JOBS_2_28_0)
+        salida = os.path.join(api.tmp, "jobs.json")
+        rc, _, err = cli_api(api, "jobs-del-run", "--sha=" + RUN_2_28_0["head_sha"], "--salida", salida)
+        self.assertEqual(rc, 0, err)
+        with open(salida, encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual(sorted(doc["jobs"]), sorted(c for c in OCHO if c not in ("lints", "windows-cross")))
+        doc["sha"] = s  # el árbol de la fixture es sintético: lo real es el contenido del run
+        with open(salida, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        rc, out, err = r.probada(jobs=salida, script=os.path.join(copia, "gate-attestation.py"))
+        self.assertEqual(rc, 1)
+        filas = r.filas(out)
+        self.assertEqual(sorted(filas), sorted(OCHO))
+        self.assertTrue(all(not f["ok"] for f in filas.values()))
+        self.assertIn("otra versión", err)
+
+    def test_2_28_0_con_el_gate_por_celda_nombraria_las_dos_de_linux_ausentes(self):
+        # AC-074.11. Bug: que lints y windows-cross ausentes del run figuren como «nada falló» en un árbol que sí tiene el gate.
+        r, s = self.release()
+        api = Api(self)
+        servir_run(api, RUN_2_28_0, JOBS_2_28_0)
+        salida = os.path.join(api.tmp, "jobs.json")
+        self.assertEqual(cli_api(api, "jobs-del-run", "--sha=" + RUN_2_28_0["head_sha"], "--salida", salida)[0], 0)
+        with open(salida, encoding="utf-8") as f:
+            doc = json.load(f)
+        doc["sha"] = s
+        with open(salida, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        rc, out, err = r.probada(jobs=salida)
+        self.assertEqual(rc, 1)
+        self.assertEqual([c for c, f in r.filas(out).items() if not f["ok"]], ["lints"])
+
+
+class TestSalidaDePuntaAPunta(unittest.TestCase):
+    """4.7: tag sin prueba -> negativa -> ejecutar LITERALMENTE los comandos impresos -> vuelve a correr y pasa."""
+
+    def montar(self):
+        r = RepoRel(self)
+        r.escribir("gradle.properties", "version=2.29.0\n")
+        r.escribir(".gitignore", "local.properties\n")
+        r.escribir("scripts/gate.sh", GATE_STUB)
+        os.chmod(os.path.join(r.d, "scripts", "gate.sh"), 0o755)
+        r.commit("release 2.29.0")
+        s = r.sha()
+        remoto = os.path.join(r.raiz, "remoto.git")
+        _git(r.raiz, "clone", "-q", "--bare", r.d, remoto)
+        clon = os.path.join(r.raiz, "clon")
+        _git(r.raiz, "clone", "-q", remoto, clon)
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false")):
+            _git(clon, "config", k, v)
+        _git(clon, "checkout", "-q", "--detach", s)
+        with open(os.path.join(clon, "local.properties"), "w") as f:
+            f.write("sdk.dir=/nada\n")
+        bin = os.path.join(r.raiz, "bin")
+        os.makedirs(bin)
+        self.gh_log = os.path.join(r.raiz, "gh.log")
+        with open(os.path.join(bin, "gh"), "w") as f:
+            f.write(GH_LOG)
+        os.chmod(os.path.join(bin, "gh"), 0o755)
+        sf3 = os.path.join(r.raiz, "GeneralUser_GS.sf3")
+        with open(sf3, "wb") as f:
+            f.write(b"un sf3 de mentira")
+        self.bin, self.sf3 = bin, sf3
+        sombra = RepoRel(self)
+        sombra.d = clon
+        sombra.raiz = r.raiz
+        return r, sombra, clon, s
+
+    def probar(self, sombra, clon, s, esperado):
+        rc, out, err = sombra.probada("--tag=v2.29.0", sha=s, jobs=sombra.archivo_jobs(sha=s))
+        self.assertEqual(rc, esperado, out + err)
+        return out, err
+
+    def seguir_los_comandos(self, clon, err):
+        cmds = comandos_de(err)
+        self.assertTrue(cmds, err)
+        script = "\n".join(cmds).replace("<ruta al .sf3>", self.sf3)
+        env = _env({"PATH": self.bin + os.pathsep + os.environ["PATH"], "GH_LOG": self.gh_log})
+        p = subprocess.run(["bash", "-ec", script], cwd=clon, env=env, capture_output=True, text=True, timeout=300)
+        self.assertEqual(p.returncode, 0, "los comandos impresos fallaron:\n%s\n%s\n%s" % (script, p.stdout, p.stderr))
+
+    def test_tag_sin_prueba_negativa_comandos_y_vuelve_a_pasar(self):
+        # AC-074.11. Bug (4.7): comandos que se ven bien y no funcionan: la salida documentada tiene que andar tal cual.
+        r, sombra, clon, s = self.montar()
+        _, err = self.probar(sombra, clon, s, 1)
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "origin")
+        with open(self.gh_log) as f:
+            self.assertIn("workflow run publish.yml --ref v2.29.0", f.read())
+        out, err = self.probar(sombra, clon, s, 0)
+        self.assertIn("atestacion/" + s[:12], out)
+        self.assertEqual(_git(clon, "rev-parse", "--verify", "refs/remotes/origin/atestacion/" + s).strip(),
+                         _git(os.path.join(clon, "..", "atestacion-" + s[:12]), "rev-parse", "HEAD").strip())
+
+    def test_rama_invalida_en_el_remoto_se_borra_con_los_comandos_impresos_y_pasa(self):
+        # AC-074.11. Bug: una rama atestacion/<S> inválida que nadie sabe cómo sacar del camino.
+        r, sombra, clon, s = self.montar()
+        _git(clon, "checkout", "-q", "-b", "mala")
+        with open(os.path.join(clon, "docs", "guia.md"), "a") as f:
+            f.write("otra\n")
+        _git(clon, "commit", "-q", "-am", "toca otro archivo")
+        _git(clon, "push", "-q", "origin", "HEAD:refs/heads/atestacion/" + s)
+        _git(clon, "checkout", "-q", "--detach", s)
+        _git(clon, "fetch", "-q", "origin")
+        out, err = self.probar(sombra, clon, s, 1)
+        self.assertEqual(comandos_de(err)[0], "git push origin --delete atestacion/%s" % s)
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "--prune", "origin")
+        self.probar(sombra, clon, s, 0)
+
+    def test_rama_valida_e_incompleta_el_worktree_sigue_desde_su_punta_y_pasa(self):
+        # AC-074.11. Bug: el push desde cero a una rama existente es rechazado por no ser fast-forward.
+        r, sombra, clon, s = self.montar()
+        _git(clon, "checkout", "-q", "-b", "parcial")
+        d = r.doc_valido(("build",))
+        with open(os.path.join(clon, ATESTACION), "w") as f:
+            json.dump(d, f)
+        _git(clon, "add", ATESTACION)
+        _git(clon, "commit", "-q", "-m", "ci: parcial")
+        _git(clon, "push", "-q", "origin", "HEAD:refs/heads/atestacion/" + s)
+        _git(clon, "checkout", "-q", "--detach", s)
+        _git(clon, "fetch", "-q", "origin")
+        out, err = self.probar(sombra, clon, s, 1)
+        self.assertIn("origin/atestacion/%s" % s, "\n".join(comandos_de(err)))
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "origin")
+        self.probar(sombra, clon, s, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
