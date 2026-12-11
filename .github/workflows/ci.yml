@@ -245,7 +245,7 @@ jobs:
   # primero; cada lint con su --self-test ANTES: un parser roto deja el lint verde para siempre. scripts/CLAUDE.md, «El CI en sombra».
   lints:
     runs-on: ubuntu-latest
-    timeout-minutes: 25  # peor medido: 4.2 min (contenedor ubuntu:24.04, --cpus 4, 2026-12-10; sin check-no-ui-in-library.sh ni la instalación de JDK, SDK, NDK y Gradle, que no se midieron)
+    timeout-minutes: 25  # peor medido: 4.7 min (contenedor ubuntu:24.04, --cpus 4, 2026-12-10; los 37 pasos en rc 0; sin el checkout ni la preparación del runner, que no se midieron)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
