@@ -966,8 +966,8 @@ jobs:
         if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:compileKotlinIosArm64 :audio:compileKotlinIosSimulatorArm64
 
-      # AC-074.12 — el source set COMPARTIDO iosMain. Ni gate.sh ni este job lo compilaban, y es lo que compila
-      # un consumidor KMP con targets iOS: lo de arriba compila los dos targets, no el metadata común.
+      # AC-074.12 — el source set COMPARTIDO iosMain: es lo que compila un consumidor KMP con targets iOS.
+      # gate.sh ya lo compila; este job no: lo de arriba compila los dos targets, no el metadata común.
       - name: Compile the shared iosMain source set — AC-074.12
         if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:compileIosMainKotlinMetadata
