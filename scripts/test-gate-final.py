@@ -76,7 +76,7 @@ def celda(ev, nombre):
 # --- CLI -------------------------------------------------------------------------------------
 
 FALSO = '''\
-import json, os, sys
+import glob, json, os, sys
 log = os.environ.get("FAKE_LOG")
 if log:
     with open(log, "a") as f:
@@ -798,6 +798,15 @@ class TestVeredictoCli(Entorno):
                 self.assertIn("falta", fila)
                 self.assertNotIn("atestada", fila)
 
+    def test_el_verificador_corre_aislado_y_un_modulo_vecino_no_tapa_la_stdlib_AC_074_6(self):
+        # AC-074.6: un glob.py agregado junto al verificador no puede suplantar la stdlib que importa:
+        # si lo hiciera, este «vigente» falso lo daría por probado.
+        self.escribir("glob.py", 'print("vigente: suplantado")\nraise SystemExit(0)\n')
+        _, _, _, md = self.veredicto(self.needs(res={"build": "skipped"}), att={"build": [1, "no vigente: x"]})
+        fila = [l for l in md.splitlines() if l.startswith("| build ")][0]
+        self.assertNotIn("atestada", fila)
+        self.assertIn("falta", fila)
+
     def test_atestacion_ilegible_se_dice_AC_074_6(self):
         # AC-074.6: un verificador que se rompe figura como «no se sabe» en el motivo.
         _, _, _, md = self.veredicto(self.needs(res={"ios": "skipped"}), att={"ios": [3, "boom"]})
@@ -1220,6 +1229,22 @@ class TestCiGuarda(unittest.TestCase):
         self.assertEqual({d[c] for c in OCHO[1:]}, {"false"})
         self.assertEqual((d["filtro"], d["release"]), ("decidido", "false"))
         self.assertIn("Filtro de celdas", res)
+
+    def test_un_glob_o_json_agregado_por_el_pr_no_tapa_la_stdlib_del_filtro_AC_074_1(self):
+        # AC-074.1: el PR agrega scripts/glob.py y scripts/json.py que imprimen una salida «sólo lints» y salen 0.
+        # Sin `python3 -I` se importarían en lugar de la stdlib y la guarda no vería el .cpp.
+        b = self.base()
+        falso_filtro = filtro_json(("lints",))
+        falso_salidas = "".join("%s=%s\n" % (c, "true" if c == "lints" else "false") for c in OCHO) \
+            + "filtro=decidido\nrelease=false\n"
+        h = self.commit({
+            "audio/src/main/cpp/x.cpp": "int x;\n",
+            "scripts/glob.py": "import sys\nsys.stdout.write(%r)\nsys.exit(0)\n" % falso_filtro,
+            "scripts/json.py": "import sys\nsys.stdout.write(%r)\nsys.exit(0)\n" % falso_salidas})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        d = self.verificar_diez(out)
+        self.assertEqual({k: d[k] for k in OCHO}, {c: "true" for c in OCHO}, log)
 
     def test_un_diff_de_codigo_afecta_celdas_AC_074_1(self):
         b = self.base()
@@ -1737,7 +1762,8 @@ class TestCiAtestacionPorCelda(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def test_el_paso_va_justo_despues_de_attest_AC_074_6(self):
-        # AC-074.6: informa la atestación por celda sin decidir: continue-on-error, techo corto y sin outputs.
+        # AC-074.5 y AC-074.6: informa la atestación por celda sin decidir: continue-on-error, techo corto y sin outputs;
+        # aislado (-I): un scripts/glob.py del PR no tapa la stdlib que importa el verificador.
         for j in ("build", "ios", "cpp-tests-macos"):
             ps = self.pasos[j]
             i = [v_paso(p, "id") for p in ps].index("attest")
@@ -1747,12 +1773,12 @@ class TestCiAtestacionPorCelda(unittest.TestCase):
             self.assertRegex(v_paso(p, "timeout-minutes") or "", r"^[1-5]$", j)
             self.assertIsNone(v_paso(p, "if"), j)
             self.assertIsNone(v_paso(p, "id"), j)
-            self.assertIn("gate-attestation.py verificar %s" % j, run_de(p), j)
+            self.assertIn("python3 -I scripts/gate-attestation.py verificar %s" % j, run_de(p), j)
             self.assertNotIn("GITHUB_OUTPUT", run_de(p), j)
             self.assertNotIn("${{", run_de(p), j)
 
     def test_el_job_publica_atestado_viejo_AC_074_6(self):
-        # AC-074.6: gate-final lee `atestado_viejo` del output `valid` del paso attest, sin otro cambio de salidas.
+        # AC-074.5 y AC-074.6: gate-final lee `atestado_viejo` del output `valid` del paso attest, sin otro cambio de salidas.
         for j in ("build", "ios", "cpp-tests-macos"):
             antes = "\n".join(ci_antes_de_pasos(self.jobs[j])) + "\n"
             self.assertIn("    outputs:\n      atestado_viejo: ${{ steps.attest.outputs.valid }}\n", antes, j)
@@ -1760,7 +1786,7 @@ class TestCiAtestacionPorCelda(unittest.TestCase):
             self.assertNotIn("atestado_viejo", "\n".join(self.jobs[j]), j)
 
     def test_rc_1_es_informativo_y_el_resto_no_AC_074_6(self):
-        # AC-074.6: «no vigente» (rc 1) no es un error del paso; un rc 2/3 sí lo deja rojo (informativo, pero visible).
+        # AC-074.5 y AC-074.6: «no vigente» (rc 1) no es un error del paso; un rc 2/3 sí lo deja rojo (informativo, pero visible).
         p = paso_por(self.pasos["ios"], name=self.NOMBRE)
         run = run_de(p)
         os.makedirs(os.path.join(self.tmp, "scripts"))
@@ -1820,12 +1846,12 @@ class TestCiGateFinal(unittest.TestCase):
         self.assertIsNone(v_job(self.j, "continue-on-error"))
 
     def test_el_veredicto_recibe_needs_y_evento_por_env_AC_074_8(self):
-        # AC-074.8: toJSON(needs) por env (nunca dentro del run) y el resumen en el archivo del run.
+        # AC-074.8: toJSON(needs) por env (nunca dentro del run) y el resumen en el archivo del run; aislado con -I.
         p = self.ps[-1]
         t = "\n".join(p)
         self.assertIn("NEEDS_JSON: ${{ toJSON(needs) }}", t)
         self.assertIn("EVENTO: ${{ github.event_name }}", t)
-        self.assertEqual(run_de(p).strip(), 'python3 scripts/gate-final.py veredicto --resumen "$GITHUB_STEP_SUMMARY"')
+        self.assertEqual(run_de(p).strip(), 'python3 -I scripts/gate-final.py veredicto --resumen "$GITHUB_STEP_SUMMARY"')
         self.assertEqual(len(self.ps), 2)
 
     def test_las_celdas_coinciden_con_las_claves_de_job_AC_074_7(self):

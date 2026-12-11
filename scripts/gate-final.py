@@ -269,7 +269,7 @@ def resumen(ev, evento):
 
 def consultar_atestacion(celda, script=VECINO, techo=TECHO_ATESTACION):
     try:
-        p = subprocess.run([sys.executable, script, "verificar", celda], capture_output=True,
+        p = subprocess.run([sys.executable, "-I", script, "verificar", celda], capture_output=True,
                            stdin=subprocess.DEVNULL, timeout=techo)
     except (OSError, subprocess.SubprocessError):
         return "no-se-sabe"
