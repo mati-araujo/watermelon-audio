@@ -239,9 +239,10 @@ jobs:
   # de scripts/gate.sh corre, más lo de `cpp-tests` que es lint o test de un script, y los tests y mutantes de los
   # scripts del gate. Los lints siguen TAMBIÉN en `cpp-tests`, sin cambios, hasta que el esquema nuevo decida.
   # Lo único de `cpp-tests` que no está acá: la suite (necesita el toolchain), el bloque de 32 bits y
-  # check-time-dependence.sh (necesita la suite compilada y su traza). Tampoco corre mutate-affected-gates.py:
-  # sus mutantes de --trazar sólo los caza un test de macOS (log stream, sandbox-exec) y en Linux sobreviven 23. Los baratos primero; cada lint con su
-  # --self-test ANTES: un parser roto deja el lint verde para siempre. scripts/CLAUDE.md, «El CI en sombra».
+  # check-time-dependence.sh (necesita la suite compilada y su traza). Tampoco está check-no-ui-in-library.sh:
+  # resuelve el classpath con Gradle (JDK, SDK de Android y NDK) y es un paso del job `build`, su celda en la tabla.
+  # En Linux los mutantes de --trazar de mutate-affected-gates.py son «no evaluables acá», no rojos. Los baratos
+  # primero; cada lint con su --self-test ANTES: un parser roto deja el lint verde para siempre. scripts/CLAUDE.md, «El CI en sombra».
   lints:
     runs-on: ubuntu-latest
     timeout-minutes: 25  # peor medido: 4.2 min (contenedor ubuntu:24.04, --cpus 4, 2026-12-10; sin check-no-ui-in-library.sh ni la instalación de JDK, SDK, NDK y Gradle, que no se midieron)
@@ -343,38 +344,6 @@ jobs:
       - name: Diff del artefacto publicado — self-test
         run: python3 scripts/diff-published-artifact.py --self-test
 
-      # check-no-ui-in-library.sh resuelve el classpath con Gradle: necesita el mismo JDK, SDK de Android y NDK
-      # que el job `build` (AGP no configura el proyecto sin ellos). Mismos pins que `build`; check-dep-pins.py los vigila.
-      - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
-        with:
-          packages: platform-tools
-
-      - name: Install NDK and CMake
-        run: |
-          TXT="$(python3 scripts/android-sdk-packages.py)"
-          read -r -a PKGS <<< "$TXT"
-          echo "Paquetes del catalogo:" "${PKGS[@]}"
-          yes | sdkmanager --licenses > /dev/null 2>&1
-          sdkmanager --install "${PKGS[@]}"
-          INSTALLED="$(sdkmanager --list_installed)"
-          for p in "${PKGS[@]}"; do
-            printf '%s\n' "$INSTALLED" | grep -F " $p " \
-              || { echo "::error::$p no figura instalado"; exit 1; }
-          done
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-
-      - name: La UI no entra al artefacto publicado — WA-5.5
-        run: bash scripts/check-no-ui-in-library.sh
-
       - name: Clasificador de código nativo (touches-native)
         run: bash scripts/test-touches-native.sh
 
@@ -386,6 +355,9 @@ jobs:
 
       - name: Verificador de atestaciones (tests)
         run: bash scripts/test-attestation.sh
+
+      - name: Mutantes del filtro de celdas
+        run: python3 scripts/mutate-affected-gates.py
 
       - name: Mutantes de gate-final y del YAML en sombra
         run: python3 scripts/mutate-gate-final.py
@@ -1271,7 +1243,7 @@ jobs:
   # REQ-074 (en sombra, D58): el cruce a Windows en el CI. Corre `gate.sh --only windows-cross` en la imagen
   # fijada por scripts/windows-cross/build-image.sh (base por digest; ninguna acción nueva), con el uid del runner.
   # Es un job de código como los demás: `needs: changes`, mismo `if`, sin `continue-on-error`. El resumen del run
-  # dice cuántos objetos compiló y cuántos exports tiene la DLL, para comparar a mano con la Mac.
+  # dice cuántos objetos compiló y cuántos símbolos globales T tiene la DLL (nm -g), para comparar a mano con la Mac.
   windows-cross:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # peor medido: 5.2 min el gate adentro (arm64, --cpus 4, 2026-12-10); la imagen y el runner no se midieron
@@ -1301,8 +1273,10 @@ jobs:
           if [ "$objetos" -gt 0 ]; then echo "WMA_OBJETOS=$objetos"; fi
           dll="$(find build/windows-cross -name watermelon_audio.dll 2>/dev/null | head -n 1)"
           if [ -n "$dll" ]; then
-            n="$("${WMA_CROSS_PREFIX}objdump" -p "$dll" | grep -c '+base\[' || true)"
-            echo "WMA_EXPORTS_DLL=$n"
+            n="$("${WMA_CROSS_PREFIX}nm" -g "$dll" | awk '$2 == "T"' | wc -l | tr -d ' ')"
+            echo "WMA_SIMBOLOS_T=$n"
+            e="$("${WMA_CROSS_PREFIX}objdump" -p "$dll" | grep -c '+base\[' || true)"
+            echo "WMA_EXPORTS_JNI=$e"
           fi
           exit "$rc"
           DENTRO
@@ -1320,19 +1294,26 @@ jobs:
             if [ -f "$log" ]; then
               objetos="$(sed -n 's/^WMA_OBJETOS=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
             fi
+            simbolos=""
             exports=""
             if [ -f "$log" ]; then
-              exports="$(sed -n 's/^WMA_EXPORTS_DLL=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
+              simbolos="$(sed -n 's/^WMA_SIMBOLOS_T=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
+              exports="$(sed -n 's/^WMA_EXPORTS_JNI=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
             fi
             if [ -n "$objetos" ]; then
               echo "- objetos compilados (desktop, tests, tests-posix y DLL): $objetos (la Mac da 809)"
             else
               echo "- objetos compilados: no se pudo contar (el log no trae WMA_OBJETOS: el gate no llegó a compilar)"
             fi
-            if [ -n "$exports" ]; then
-              echo "- exports de la DLL: $exports (la Mac da 6077)"
+            if [ -n "$simbolos" ]; then
+              echo "- símbolos globales T de la DLL (nm -g): $simbolos (la Mac da 6077)"
             else
-              echo "- exports de la DLL: no se pudo contar (no hay DLL o objdump no contestó)"
+              echo "- símbolos globales T de la DLL (nm -g): no se pudo contar (no hay DLL o nm no contestó)"
+            fi
+            if [ -n "$exports" ]; then
+              echo "- exports JNI de la DLL (objdump -p): $exports"
+            else
+              echo "- exports JNI de la DLL (objdump -p): no se pudo contar (no hay DLL o objdump no contestó)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 

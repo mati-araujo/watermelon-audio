@@ -1515,12 +1515,12 @@ class TestCiLints(unittest.TestCase):
     }
     TESTS_DE_SCRIPTS = ["bash scripts/test-touches-native.sh", "python3 scripts/test-affected-gates.py",
                         "python3 scripts/test-gate-final.py", "bash scripts/test-attestation.sh",
-                        "python3 scripts/mutate-gate-final.py"]
-    # Un script de prueba que `lints` NO corre, con su razón (una excepción nueva es una decisión, no un olvido).
-    EXCEPCION_MUTANTES_DEL_FILTRO = (
-        "python3 scripts/mutate-affected-gates.py",
-        "sus 23 mutantes de --trazar sólo los caza un test de macOS (log stream, sandbox-exec): en Linux sobreviven y "
-        "un lints rojo por eso marcaría «habría bloqueado» sin motivo")
+                        "python3 scripts/mutate-affected-gates.py", "python3 scripts/mutate-gate-final.py"]
+    # Lo de `gate_guardrails` que `lints` NO corre, con su razón (una excepción nueva es una decisión, no un olvido).
+    EXCEPCIONES_GUARDRAILS = {
+        "bash scripts/check-no-ui-in-library.sh":
+            "resuelve el classpath con Gradle (JDK, SDK de Android y NDK): es un paso del job `build`, su celda en la tabla",
+    }
 
     def setUp(self):
         self.texto, self.jobs, self.pasos = ci_cargar()
@@ -1550,7 +1550,7 @@ class TestCiLints(unittest.TestCase):
         # es un lint que el CI nuevo no ejecutaría.
         gg = self.guardrails()
         self.assertGreaterEqual(len(gg), 30)
-        faltan = [c for c in gg if c not in self.runs]
+        faltan = [c for c in gg if c not in self.runs and c not in self.EXCEPCIONES_GUARDRAILS]
         self.assertEqual(faltan, [])
 
     def test_lints_contiene_todo_lint_o_test_de_script_de_cpp_tests_AC_074_14(self):
@@ -1570,13 +1570,14 @@ class TestCiLints(unittest.TestCase):
             if re.match(r"^(python3|bash) scripts/", r):
                 self.assertIn(r, self.runs, "falta en lints: %s" % r)
 
-    def test_la_excepcion_de_los_mutantes_del_filtro_esta_justificada_AC_074_14(self):
-        # AC-074.14: lo que la lista pedida no trae queda dicho en un solo lugar, con su porqué.
-        cmd, razon = self.EXCEPCION_MUTANTES_DEL_FILTRO
+    def test_la_excepcion_de_check_no_ui_esta_justificada_y_su_paso_sigue_en_build_AC_074_14(self):
+        # AC-074.14: lo que `lints` no trae queda dicho en un solo lugar, con su porqué, y sigue corriendo en su celda.
+        (cmd, razon), = self.EXCEPCIONES_GUARDRAILS.items()
         self.assertGreater(len(razon), 60)
+        self.assertIn(cmd, self.guardrails())
         self.assertNotIn(cmd, self.runs)
-        self.assertIn("mutate-affected-gates.py", self.texto)
-        self.assertTrue(os.path.exists(os.path.join(AQUI, "mutate-affected-gates.py")))
+        self.assertIn(cmd, runs_de(self.pasos["build"]))
+        self.assertNotRegex("\n".join(self.jobs["lints"]), r"setup-java|setup-android|setup-gradle|sdkmanager|android-sdk-packages")
 
     def test_las_excepciones_son_nombradas_y_justificadas_AC_074_14(self):
         for k, razon in list(self.EXCEPCIONES_SIMPLES.items()) + list(self.EXCEPCIONES_PASOS.items()):
@@ -1595,8 +1596,7 @@ class TestCiLints(unittest.TestCase):
             self.assertIn(c + " --self-test", self.runs, n)
             self.assertIn(c, self.runs, n)
             self.assertLess(self.runs.index(c + " --self-test"), self.runs.index(c), n)
-        for c in ("python3 scripts/check-windows-not-run.py", "bash scripts/check-no-ui-in-library.sh"):
-            self.assertIn(c, self.runs)
+        self.assertIn("python3 scripts/check-windows-not-run.py", self.runs)
         self.assertIn("python3 scripts/check-windows-not-run.py --self-test", self.runs)
         self.assertIn("python3 scripts/diff-published-artifact.py --self-test", self.runs)
 
@@ -1653,7 +1653,9 @@ class TestCiWindowsCross(unittest.TestCase):
         self.assertRegex(run, r"docker run --init --rm")
         self.assertIn("-name '*.obj' -o -name '*.o'", run)
         self.assertIn('echo "WMA_OBJETOS=$objetos"', run)
-        self.assertIn('echo "WMA_EXPORTS_DLL=$n"', run)
+        self.assertIn('echo "WMA_SIMBOLOS_T=$n"', run)
+        self.assertIn('echo "WMA_EXPORTS_JNI=$e"', run)
+        self.assertIn("\"${WMA_CROSS_PREFIX}nm\" -g \"$dll\" | awk '$2 == \"T\"' | wc -l", run)
         self.assertIn('--user "$(id -u):$(id -g)"', run)
         self.assertRegex(run, r"HOME=")
         self.assertRegex(run, r"safe\.directory")
@@ -1681,24 +1683,27 @@ class TestCiWindowsCross(unittest.TestCase):
 
     def test_el_resumen_cuenta_objetos_y_exports_AC_074_1(self):
         # AC-074.1 (D58): objetos y exports van al resumen para compararlos con la Mac.
-        r = self.resumen("windows-cross: x\nWMA_OBJETOS=1\nruido\nWMA_OBJETOS=809\nWMA_EXPORTS_DLL=1\nWMA_EXPORTS_DLL=6077\n")
+        r = self.resumen("windows-cross: x\nWMA_OBJETOS=1\nruido\nWMA_OBJETOS=809\nWMA_SIMBOLOS_T=1\nWMA_SIMBOLOS_T=6077\nWMA_EXPORTS_JNI=676\n")
         self.assertIn("objetos compilados (desktop, tests, tests-posix y DLL): 809", r)
-        self.assertIn("exports de la DLL: 6077", r)
+        self.assertIn("símbolos globales T de la DLL (nm -g): 6077 (la Mac da 6077)", r)
+        self.assertIn("exports JNI de la DLL (objdump -p): 676", r)
         self.assertNotIn("no se pudo contar", r)
 
     def test_lo_que_no_se_puede_contar_se_dice_y_no_se_inventa_AC_074_1(self):
         # AC-074.1 (D58): sin log, sin objetos o sin export, el resumen lo dice y no da número.
-        for log in (None, "", "  desktop: 100 objetos, 0 fallan\n", "WMA_OBJETOS=\nWMA_EXPORTS_DLL=\n",
-                    "WMA_OBJETOS=abc\nWMA_EXPORTS_DLL=abc\n", " WMA_OBJETOS=5\n"):
+        for log in (None, "", "  desktop: 100 objetos, 0 fallan\n", "WMA_OBJETOS=\nWMA_SIMBOLOS_T=\nWMA_EXPORTS_JNI=\n",
+                    "WMA_OBJETOS=abc\nWMA_SIMBOLOS_T=abc\nWMA_EXPORTS_JNI=abc\n", "WMA_EXPORTS_DLL=6077\n", " WMA_OBJETOS=5\n"):
             r = self.resumen(log)
             self.assertIn("objetos compilados: no se pudo contar", r, repr(log))
-            self.assertIn("exports de la DLL: no se pudo contar", r, repr(log))
-            self.assertNotRegex(r, r"(objetos|exports)[^\n]*: \d", repr(log))
+            self.assertIn("símbolos globales T de la DLL (nm -g): no se pudo contar", r, repr(log))
+            self.assertIn("exports JNI de la DLL (objdump -p): no se pudo contar", r, repr(log))
+            self.assertNotRegex(r, r"(objetos|símbolos|exports)[^\n]*: \d", repr(log))
         r = self.resumen("WMA_OBJETOS=3\n")
         self.assertIn("objetos compilados (desktop, tests, tests-posix y DLL): 3", r)
-        self.assertIn("exports de la DLL: no se pudo contar", r)
-        r = self.resumen("WMA_EXPORTS_DLL=7\n")
-        self.assertIn("exports de la DLL: 7", r)
+        self.assertIn("símbolos globales T de la DLL (nm -g): no se pudo contar", r)
+        r = self.resumen("WMA_SIMBOLOS_T=7\n")
+        self.assertIn("símbolos globales T de la DLL (nm -g): 7", r)
+        self.assertIn("exports JNI de la DLL (objdump -p): no se pudo contar", r)
         self.assertIn("objetos compilados: no se pudo contar", r)
 
     def test_el_safe_directory_esta_acotado_al_repo_AC_074_1(self):
