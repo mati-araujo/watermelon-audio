@@ -1268,7 +1268,7 @@ jobs:
             "$TAG" bash -s <<'DENTRO' 2>&1 | tee "$RUNNER_TEMP/cruce.log"
           mkdir -p "$HOME"
           rc=0
-          bash scripts/gate.sh --only windows-cross || rc=$?
+          bash scripts/gate.sh --only windows-cross < /dev/null || rc=$?
           objetos="$(find build/windows-cross \( -name '*.obj' -o -name '*.o' \) 2>/dev/null | wc -l | tr -d ' ')"
           if [ "$objetos" -gt 0 ]; then echo "WMA_OBJETOS=$objetos"; fi
           dll="$(find build/windows-cross -name watermelon_audio.dll 2>/dev/null | head -n 1)"
@@ -1278,9 +1278,16 @@ jobs:
             e="$("${WMA_CROSS_PREFIX}objdump" -p "$dll" | grep -c '+base\[' || true)"
             echo "WMA_EXPORTS_JNI=$e"
           fi
+          echo "WMA_RC=$rc"
           exit "$rc"
           DENTRO
           rc=${PIPESTATUS[0]}
+          # El script entra por stdin: si algo lo corta antes del final (un comando que lo lea, el contenedor
+          # que muere), el rc de docker puede ser 0 sin que el gate haya terminado. Sin la línea final, rojo.
+          if ! grep -qx 'WMA_RC=[0-9][0-9]*' "$RUNNER_TEMP/cruce.log"; then
+            echo "el contenedor terminó sin llegar al final del script: el gate no terminó"
+            [ "$rc" -ne 0 ] || rc=1
+          fi
           exit "$rc"
 
       - name: Objetos y exports del cruce (informa)

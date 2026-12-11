@@ -856,6 +856,20 @@ MUTANTES_CI = [
        [("      atestado_viejo: ${{ steps.attest.outputs.valid }}\n\n    steps:\n      - uses: actions/checkout@{CK}\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build",
          "      atestado_viejo: ${{ steps.attest.outputs.otro }}\n\n    steps:\n      - uses: actions/checkout@{CK}\n        with:\n          persist-credentials: false\n\n      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los\n      # pasos de abajo se saltean y este job termina en verde en segundos.\n      # Ante CUALQUIER duda el script emite valid=false y el gate corre\n      # entero: es un camino rápido, no una excepción. Ver\n      # docs/ci/local_first.md y scripts/verify-attestation.sh.\n      - id: attest\n        name: Verificar la atestación local\n        run: bash scripts/verify-attestation.sh build")],
        A_("test_el_job_publica_atestado_viejo")),
+    # --- windows-cross: el script entra por stdin y tiene que llegar a su final
+    ci("windows-cross-stdin", "el gate lee el script del contenedor (sin < /dev/null)",
+       [("bash scripts/gate.sh --only windows-cross < /dev/null || rc=$?", "bash scripts/gate.sh --only windows-cross || rc=$?")],
+       W_("test_el_gate_no_lee_el_script_del_contenedor")),
+    ci("windows-cross-stdin", "el paso no exige la línea final del contenedor",
+       [("          if ! grep -qx 'WMA_RC=[0-9][0-9]*' \"$RUNNER_TEMP/cruce.log\"; then", "          if false; then")],
+       W_("test_un_contenedor_que_no_llega_al_final_es_rojo")),
+    ci("windows-cross-stdin", "el contenedor no imprime la línea final",
+       [('          echo "WMA_RC=$rc"\n', "")],
+       W_("test_el_gate_no_lee_el_script_del_contenedor", "test_un_contenedor_que_no_llega_al_final_es_rojo")),
+    ci("windows-cross-stdin", "sin línea final el rc de docker se pierde",
+       [("            [ \"$rc\" -ne 0 ] || rc=1\n", "            rc=1\n")],
+       W_("test_un_contenedor_que_no_llega_al_final_es_rojo")),
+
     # --- -I: un scripts/glob.py o json.py del PR no tapa la stdlib de lo que decide o informa
     ci("aislamiento", "el filtro corre sin -I",
        [('python3 -I scripts/affected-gates.py --base', 'python3 scripts/affected-gates.py --base')],

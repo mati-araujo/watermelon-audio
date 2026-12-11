@@ -1703,6 +1703,48 @@ class TestCiWindowsCross(unittest.TestCase):
         self.assertEqual(len(usos), 1)
         self.assertRegex(usos[0], CHECKOUT_USO)
 
+    DOCKER_REAL = '#!/bin/bash\n[ "$1" = run ] || exit 9\nexec bash -s\n'
+    DOCKER_MUERTO = '#!/bin/bash\n[ "$1" = run ] || exit 9\ncat > /dev/null\necho "Killed"\nexit 0\n'
+
+    def cruce(self, gate_sh, docker):
+        """Corre el `run:` real del paso del contenedor con un docker falso que ejecuta el script de stdin."""
+        tmp = tempfile.mkdtemp(prefix="wma-test-wc.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = os.path.join(tmp, "repo")
+        for ruta, texto in (("scripts/windows-cross/build-image.sh", "echo imagen-falsa\n"),
+                            ("scripts/gate.sh", gate_sh), ("../bin/docker", docker)):
+            full = os.path.normpath(os.path.join(repo, ruta))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(texto)
+            os.chmod(full, 0o755)
+        paso = paso_por(self.ps, name="Construir la imagen y correr windows-cross adentro")
+        runner = os.path.join(tmp, "runner")
+        os.makedirs(runner)
+        env = dict(os.environ, RUNNER_TEMP=runner, HOME=os.path.join(tmp, "home"),
+                   PATH=os.path.join(tmp, "bin") + os.pathsep + os.environ["PATH"])
+        p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", run_de(paso)], cwd=repo, env=env,
+                           capture_output=True, text=True, timeout=120)
+        return p.returncode, p.stdout + p.stderr
+
+    def test_el_gate_no_lee_el_script_del_contenedor_AC_074_1(self):
+        # AC-074.1: el script entra por stdin (`bash -s`); un comando del gate que lea stdin se comería el
+        # `exit "$rc"` y el paso saldría verde con el gate en rojo. El rc del gate tiene que llegar.
+        for rc in (0, 7):
+            with self.subTest(rc=rc):
+                codigo, log = self.cruce("cat > /dev/null\nexit %d\n" % rc, self.DOCKER_REAL)
+                self.assertEqual(codigo, rc, log)
+                self.assertIn("WMA_RC=%d" % rc, log)
+
+    def test_un_contenedor_que_no_llega_al_final_es_rojo_AC_074_1(self):
+        # AC-074.1: sin la línea final con el rc el gate no terminó: aunque docker salga 0, el paso es rojo.
+        codigo, log = self.cruce("exit 0\n", self.DOCKER_MUERTO)
+        self.assertNotEqual(codigo, 0, log)
+        self.assertIn("sin llegar al final", log)
+        # Y un docker que ya falló conserva su rc.
+        codigo, log = self.cruce("exit 0\n", self.DOCKER_MUERTO.replace("exit 0", "exit 137"))
+        self.assertEqual(codigo, 137, log)
+
     def resumen(self, log):
         """Corre el paso «Objetos y exports» del YAML con un log de cruce dado; devuelve el resumen del run."""
         tmp = tempfile.mkdtemp(prefix="wma-test-wc.")
