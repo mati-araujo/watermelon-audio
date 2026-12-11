@@ -1983,6 +1983,15 @@ class TestProbadaFuncion(unittest.TestCase):
         self.assertIn("atestar", res["ios"]["clase"])
         self.assertNotIn("ilegible", res["ios"]["clase"])
 
+    def test_el_arbol_de_S_ilegible_conserva_atestar_y_otra_fuente_ilegible_no(self):
+        # AC-074.11. Bug: el árbol de S (inmutable) roto dejaba la celda en sólo «ilegible»: sin salida de atestar.
+        res = probada([fuente(mod().FUENTE_ARBOL, None, "ilegible", "JSON roto")], jobs_ok())
+        self.assertEqual(sorted(res["ios"]["clase"]), ["atestar", "ilegible"])
+        self.assertIn("no se puede leer", res["ios"]["motivo"])
+        res = probada([fuente(mod().FUENTE_ARBOL, None, "ausente", "no existe"), fuente("origin/master", None, "ilegible", "roto")],
+                      jobs_ok())
+        self.assertEqual(res["ios"]["clase"], ("ilegible",))
+
     def test_una_fuente_ilegible_no_tapa_lo_que_otra_prueba(self):
         # AC-074.10. Bug: abortar todo por la primera fuente rota aunque la siguiente pruebe la celda.
         res = probada([fuente("el árbol", None, "ilegible", "JSON roto"), fuente("la rama", doc_puro())], jobs_ok())
@@ -3166,6 +3175,39 @@ class TestNegativas(unittest.TestCase):
             "gh workflow run publish.yml --ref v2.29.0"])
         self.assertIn("local.properties", err)
 
+    def test_el_local_gate_de_S_ilegible_trae_los_comandos_y_saca_el_archivo_antes_del_gate(self):
+        # AC-074.11. Bug: «arreglá la lectura» de un commit inmutable, sin comandos de atestar.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        s = r.aparte(s, {ATESTACION: "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> x\n"})
+        r.suelto(s)
+        r.master(s)
+        rc, out, err = r.probada("--tag=v2.29.0", sha=s, jobs=r.archivo_jobs(sha=s))
+        self.assertEqual(rc, 1)
+        cmds = comandos_de(err)
+        self.assertTrue(cmds, err)
+        i = cmds.index("git rm -q .github/local-gate.json")
+        self.assertEqual(cmds[i + 1], 'git commit -m "ci: saca la atestacion ilegible de %s"' % s[:12])
+        self.assertEqual(cmds[i + 2], "WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend")
+        self.assertNotIn("arreglá la lectura", err)
+
+    def test_con_la_rama_valida_no_se_saca_nada_aunque_el_arbol_de_S_este_roto(self):
+        # AC-074.11. Bug: borrar de la punta de la rama lo que ya sirve (el gate corre desde su punta).
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        s = r.aparte(s, {ATESTACION: "{roto"})
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(r.doc_valido(("build",)))}))
+        r.suelto(s)
+        r.master(s)
+        _, _, err = r.probada(sha=s, jobs=r.archivo_jobs(sha=s))
+        self.assertNotIn("git rm -q .github/local-gate.json", comandos_de(err))
+
+    def test_sin_el_de_S_roto_no_hay_git_rm(self):
+        # AC-074.11. Bug: sacar un archivo que no existe y hacer fallar los comandos.
+        r, s = self.sin_prueba()
+        _, _, err = r.probada()
+        self.assertNotIn("git rm -q .github/local-gate.json", comandos_de(err))
+
     def test_sin_tag_el_redisparo_es_el_corte(self):
         # AC-074.10. Bug: mandar a publicar un tag que todavía no existe (el corte no crea el tag si no está probado).
         r, s = self.sin_prueba()
@@ -3356,9 +3398,11 @@ class TestEnsayoDeRelease(unittest.TestCase):
 class TestSalidaDePuntaAPunta(unittest.TestCase):
     """4.7: tag sin prueba -> negativa -> ejecutar LITERALMENTE los comandos impresos -> vuelve a correr y pasa."""
 
-    def montar(self):
+    def montar(self, local_gate_roto=False):
         r = RepoRel(self)
         r.escribir("gradle.properties", "version=2.29.0\n")
+        if local_gate_roto:
+            r.escribir(ATESTACION, "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> otra\n")
         r.escribir(".gitignore", "local.properties\n")
         r.escribir("scripts/gate.sh", GATE_STUB)
         os.chmod(os.path.join(r.d, "scripts", "gate.sh"), 0o755)
@@ -3413,6 +3457,19 @@ class TestSalidaDePuntaAPunta(unittest.TestCase):
         self.assertIn("atestacion/" + s[:12], out)
         self.assertEqual(_git(clon, "rev-parse", "--verify", "refs/remotes/origin/atestacion/" + s).strip(),
                          _git(os.path.join(clon, "..", "atestacion-" + s[:12]), "rev-parse", "HEAD").strip())
+
+    def test_local_gate_de_S_ilegible_se_saca_con_los_comandos_impresos_y_pasa(self):
+        # AC-074.11. Bug: la negativa pedía «arreglar la lectura» de un commit inmutable y, además, `registrar` (que el
+        # gate llama) se negaba con el archivo roto: seguir los comandos no habría funcionado.
+        r, sombra, clon, s = self.montar(local_gate_roto=True)
+        _, err = self.probar(sombra, clon, s, 1)
+        env = _env({"PATH": self.bin + os.pathsep + os.environ["PATH"], "GH_LOG": self.gh_log})
+        previo = subprocess.run(["bash", "scripts/gate.sh", "--no-amend"], cwd=clon, env=env, capture_output=True, text=True)
+        self.assertNotEqual(previo.returncode, 0, "el stub no pasa por `registrar`: no prueba nada")
+        self.assertIn("registrar", previo.stderr)
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "origin")
+        self.probar(sombra, clon, s, 0)
 
     def test_rama_invalida_en_el_remoto_se_borra_con_los_comandos_impresos_y_pasa(self):
         # AC-074.11. Bug: una rama atestacion/<S> inválida que nadie sabe cómo sacar del camino.

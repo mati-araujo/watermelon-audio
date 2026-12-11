@@ -777,6 +777,7 @@ def cmd_sf3(a):
 # ---------------------------------------------------------------------------
 LINUX = ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan")
 NEUTRAS = ("success", "cancelled", "skipped")
+CONCL_RELANZABLES = ("failure", "cancelled", "timed_out")  # las que `--failed` de un rerun acepta
 FUENTE_ARBOL = "el árbol de S"
 FUENTE_MASTER = "origin/master"
 REF_MASTER = "refs/remotes/origin/master"
@@ -870,13 +871,17 @@ def probada_para_release(digests, pins, fuentes, jobs):
                 motivo += "; %d tests salteados por recurso ausente: no bloquean" % n
             res[c] = _resultado(False, bloqueo, None, "relanzar") if bloqueo else _resultado(True, motivo, nombre, "ok")
             continue
-        partes, clase = [], ["atestar"]
+        partes, clase, roto_en_s = [], ["atestar"], False
         for nombre, estado, m in razones[c]:
             if estado == "ilegible":
                 clase = ["ilegible"]
+                roto_en_s = roto_en_s or nombre == FUENTE_ARBOL
                 partes.append("%s: no se puede leer (%s)" % (nombre, m))
             else:
                 partes.append("%s: %s" % (nombre, m or "no existe"))
+        if roto_en_s:
+            # S es inmutable: lo roto en su árbol se arregla atestando en otra rama, no leyendo mejor.
+            clase = ["atestar", "ilegible"]
         motivo = "; ".join(partes) or "sin fuente de atestación"
         if bloqueo:
             motivo, clase = bloqueo + "; " + motivo, ["relanzar"] + clase
@@ -987,7 +992,7 @@ def tsv_probada(res):
         _seguro(res[c]["motivo"])) for c in CELDAS)
 
 
-def _comandos_atestar(s, tag, rama):
+def _comandos_atestar(s, tag, rama, sacar_la_de_s=False):
     s12 = s[:12]
     cmds = []
     if rama in ("invalida", "ilegible"):
@@ -995,8 +1000,11 @@ def _comandos_atestar(s, tag, rama):
     cmds += ["git fetch origin",
              'git worktree add --detach "../atestacion-%s" %s' % (s12, "origin/atestacion/" + s if rama == "valida" else s),
              'cd "../atestacion-%s"' % s12,
-             'cp "$(git rev-parse --git-common-dir)/../local.properties" .',
-             "WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend",
+             'cp "$(git rev-parse --git-common-dir)/../local.properties" .']
+    if sacar_la_de_s and rama != "valida":
+        # `registrar` se niega a leer una atestación rota: se saca en un commit propio para que el gate escriba una nueva.
+        cmds += ["git rm -q .github/local-gate.json", 'git commit -m "ci: saca la atestacion ilegible de %s"' % s12]
+    cmds += ["WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend",
              "git add .github/local-gate.json",
              'git commit -m "ci: atestacion de %s"' % s12,
              "git push origin HEAD:refs/heads/atestacion/%s" % s]
@@ -1008,6 +1016,7 @@ def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None):
     """Las líneas de la negativa: cada celda con su motivo y los comandos exactos para salir."""
     mal = [c for c in CELDAS if not res[c]["ok"]]
     clases = {k for c in mal for k in res[c]["clase"]}
+    roto_en_s = any({"atestar", "ilegible"} <= set(res[c]["clase"]) for c in mal)
     out = ["NO probada para un release: %s (%d de 8 celdas sin probar)" % (s[:12], len(mal))]
     if "entorno" in clases or "sin-salida" in clases:
         out.append("  las ocho celdas (%s): %s" % (", ".join(mal), _seguro(res[mal[0]]["motivo"])))
@@ -1023,7 +1032,7 @@ def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None):
         celdas = [c for c in mal if "atestar" in res[c]["clase"]]
         out += ["", "Para atestar %s sobre %s (worktree suelto fuera del repo; gate.sh necesita local.properties,"
                     " que un worktree nuevo no trae):" % (", ".join(celdas) or "las celdas", s)]
-        out += ["    " + k for k in _comandos_atestar(s, tag, rama)]
+        out += ["    " + k for k in _comandos_atestar(s, tag, rama, roto_en_s)]
     rerun = [c for c in mal if "relanzar" in res[c]["clase"]]
     if rerun:
         if run_id is None:
@@ -1038,8 +1047,12 @@ def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None):
                         "    gh run rerun %d" % run_id]
             out.append("  y después volvé a disparar el workflow.")
     if "ilegible" in clases:
-        out += ["", "Lo que no se puede leer no cuenta como probado: arreglá la lectura (en un clon shallow,"
-                    " `git fetch --unshallow origin`) y volvé a disparar."]
+        out += ["", "Lo que no se puede leer no cuenta como probado."]
+        if roto_en_s:
+            out += ["  El .github/local-gate.json del árbol de S no se puede leer: S no cambia, por eso los comandos de"
+                    " arriba lo sacan en un commit propio antes de correr el gate."]
+        out += ["  Si es la rama atestacion/<S>: se borra y se rehace (arriba). Si es origin/master: arreglalo ahí o, en un"
+                " clon shallow, `git fetch --unshallow origin`; después volvé a disparar."]
     return out
 
 
