@@ -2759,8 +2759,10 @@ class TestJobsDelRun(unittest.TestCase):
         servir_run(self.api, run_d(), ocho_jobs())
         rc, _, err = self.correr(env={"CI_WORKFLOW_FILE": "otro.yml", "CI_WORKFLOW": "otro.yml"})
         self.assertEqual(rc, 0, err)
-        for args in self.api.llamadas():
-            self.assertIn("/workflows/ci.yml/", args[-1])
+        listados = [args[-1] for args in self.api.llamadas() if "/workflows/" in args[-1]]
+        self.assertTrue(listados)
+        for ep in listados:
+            self.assertIn("/workflows/ci.yml/", ep)
 
     def test_los_rc_de_reintento_y_de_negativa_no_se_confunden_con_traceback_ni_uso(self):
         # AC-074.11. Bug: el reintento con el rc 1 de un traceback o el 2 de argparse: wait-for-ci.sh no podría distinguirlos.

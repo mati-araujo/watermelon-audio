@@ -12,8 +12,10 @@
 # código que no es el digerido.
 #
 # Códigos de salida: 0 hecho · 1 «no» (verificar: no vigente; resolver: se niega; registrar:
-# el digest de arranque ya no es el actual) · 2 uso o entrada mal formada · 3 error interno.
-# Nunca se confunden: un error interno no es «vigente» ni «no vigente».
+# el digest de arranque ya no es el actual; probada y las lecturas de la API: negativa) · 2 uso o entrada mal
+# formada · 3 error interno. Nunca se confunden: un error interno no es «vigente» ni «no vigente».
+# Sólo `jobs-del-run` tiene dos más, para que el bucle de espera no los confunda con un traceback ni con argparse:
+# 10 «todavía no, o la API no se pudo leer: reintentar» y 11 «negativa definitiva».
 # ============================================================================
 import argparse
 import hashlib
@@ -1144,6 +1146,244 @@ def cmd_probada_pr(a):
 
 
 # ---------------------------------------------------------------------------
+# La API de GitHub (sólo GET, por `gh`): el run de S, los PR de release y el tag. Todo lo que dice la API es dato:
+# se valida su forma antes de usarlo y una lectura rota nunca es «terminó», «sin corte» ni «el tag está bien».
+# ---------------------------------------------------------------------------
+CI_WORKFLOW = "ci.yml"
+RAMA_RELEASE = "release-please--branches--master"
+LABEL_PENDING = "autorelease: pending"
+RX_REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
+POR_PAGINA = 100
+TOPE_PAGINAS = 100
+RC_REINTENTAR = 10
+RC_DEFINITIVA = 11
+
+
+class LecturaRota(Exception):
+    """La API no contestó, contestó otra cosa o dejó una lectura a medias."""
+
+
+class Reintentar(Exception):
+    """jobs-del-run: todavía no, o la API no se pudo leer; vale volver a preguntar (rc 10)."""
+
+
+class Definitiva(Exception):
+    """jobs-del-run: una negativa que esperar no arregla (rc 11)."""
+
+
+def _repo():
+    r = os.environ.get("GITHUB_REPOSITORY", "")
+    if not RX_REPO.fullmatch(r):
+        raise LecturaRota("GITHUB_REPOSITORY falta o no es dueño/repo")
+    return r
+
+
+def _gh(endpoint):
+    try:
+        p = subprocess.run(["gh", "api", "--method", "GET", "-H", "Accept: application/vnd.github+json", endpoint],
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise LecturaRota("no se pudo ejecutar gh: %s" % _seguro(type(e).__name__))
+    if p.returncode != 0:
+        raise LecturaRota("gh api salió con %d: %s" % (
+            p.returncode, _seguro((p.stderr.decode("utf-8", "replace").strip().splitlines() or [""])[0], 120)))
+    try:
+        return json.loads(p.stdout.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise LecturaRota("la respuesta de la API no es JSON")
+
+
+def _paginar(base, clave):
+    """Los items de TODAS las páginas de `base`. Con `clave` el cuerpo es {total_count, <clave>: [...]} y el total se
+    comprueba contra lo leído; sin ella es una lista y se lee hasta una página de menos de 100."""
+    items, total = [], None
+    for pagina in range(1, TOPE_PAGINAS + 1):
+        d = _gh("%s&per_page=%d&page=%d" % (base, POR_PAGINA, pagina))
+        if clave:
+            if not isinstance(d, dict) or not isinstance(d.get(clave), list) or not isinstance(d.get("total_count"), int) \
+                    or isinstance(d.get("total_count"), bool):
+                raise LecturaRota("la respuesta no trae total_count y %s" % clave)
+            if total is not None and d["total_count"] != total:
+                raise LecturaRota("total_count cambió entre páginas (%d y %d)" % (total, d["total_count"]))
+            total, pag = d["total_count"], d[clave]
+        elif isinstance(d, list):
+            pag = d
+        else:
+            raise LecturaRota("la respuesta no es una lista")
+        items += pag
+        if total is not None:
+            if len(items) == total:
+                return items
+            if len(items) > total:
+                raise LecturaRota("la API devolvió más items (%d) que su total_count (%d)" % (len(items), total))
+            if len(pag) < POR_PAGINA:
+                raise LecturaRota("paginado incompleto: leí %d de %d" % (len(items), total))
+        elif len(pag) < POR_PAGINA:
+            return items
+    raise LecturaRota("más de %d páginas" % TOPE_PAGINAS)
+
+
+def _escribir_json_atomico(ruta, doc):
+    tmp = "%s.tmp.%d" % (ruta, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, ruta)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise ErrorInterno("no se pudo escribir %s: %s" % (ruta, e.strerror or e))
+
+
+def _jobs_de_celdas(jobs, s):
+    """{celda: (status, conclusión)} de los jobs de un run; una forma rara o un job de otro commit es negativa."""
+    celdas = {}
+    for j in jobs:
+        if not isinstance(j, dict):
+            raise Definitiva("un job de la API no es un objeto")
+        nombre, status, hs = j.get("name"), j.get("status"), j.get("head_sha")
+        if not all(isinstance(x, str) and x for x in (nombre, status, hs)):
+            raise Definitiva("un job de la API no trae name, status o head_sha")
+        if hs != s:
+            raise Definitiva("el job %s es del commit %s y no de S (%s)" % (_seguro(nombre, 40), _seguro(hs, 12), s[:12]))
+        concl = None
+        if status == "completed":
+            concl = j.get("conclusion")
+            if not isinstance(concl, str) or not concl:
+                raise Definitiva("el job %s terminó sin conclusión legible" % _seguro(nombre, 40))
+        if nombre in CELDAS:
+            if nombre in celdas:
+                raise Definitiva("la celda %s figura dos veces en el run" % nombre)
+            celdas[nombre] = (status, concl)
+    return celdas
+
+
+def cmd_jobs_del_run(a):
+    s = a.sha
+    if not RX_SHA_MIN.fullmatch(s):
+        raise EntradaInvalida("--sha tiene que ser un commit de 40 hexadecimales en minúscula")
+    try:
+        repo = _repo()
+        runs = _paginar("repos/%s/actions/workflows/%s/runs?head_sha=%s&event=push" % (repo, CI_WORKFLOW, s), "workflow_runs")
+        cand = []
+        for r in runs:
+            if not isinstance(r, dict):
+                raise LecturaRota("un run de la API no es un objeto")
+            if r.get("head_sha") == s and r.get("event") == "push" and r.get("head_branch") == "master":
+                if not all(isinstance(r.get(k), int) and not isinstance(r.get(k), bool) for k in ("id", "run_number")) \
+                        or not isinstance(r.get("status"), str):
+                    raise Definitiva("el run de S no trae id, run_number y status")
+                cand.append(r)
+        if not cand:
+            raise Reintentar("todavía no hay un run push de %s para %s en master" % (CI_WORKFLOW, s[:12]))
+        run = max(cand, key=lambda r: r["run_number"])
+        rid = run["id"]
+        celdas = _jobs_de_celdas(
+            _paginar("repos/%s/actions/runs/%d/jobs?filter=latest" % (repo, rid), "jobs"), s)
+    except LecturaRota as e:
+        raise Reintentar("la API no se pudo leer: %s" % e)
+    salida = "Si el job quedó colgado, cancelalo (`gh run cancel %d`) o relanzalo (`gh run rerun %d --failed`)." % (rid, rid)
+    for c in CELDAS:
+        if c in celdas and celdas[c][0] == "completed":
+            concl = celdas[c][1]
+            if (c in LINUX and concl != "success") or (c not in LINUX and concl not in NEUTRAS):
+                raise Definitiva("la celda %s terminó en %s en el run %d: no sale verde sin relanzarla. "
+                                 "Para relanzarla: `gh run rerun %d --failed`." % (c, _concl(concl), rid, rid))
+    faltan = [c for c in CELDAS if c not in celdas or celdas[c][0] != "completed"]
+    if faltan and run["status"] != "completed":
+        raise Reintentar("todavía no terminaron: %s (run %d). %s" % (", ".join(faltan), rid, salida))
+    _escribir_json_atomico(a.salida, {"sha": s, "run_id": rid, "run_number": run["run_number"],
+                                      "jobs": {c: celdas[c][1] for c in CELDAS if c in celdas}})
+    return "run %d de %s: %d de 8 celdas con job\n" % (rid, CI_WORKFLOW, len(celdas)), 0
+
+
+def _forma_pr(p):
+    ok = (isinstance(p, dict) and isinstance(p.get("number"), int) and not isinstance(p.get("number"), bool)
+          and (p.get("merged_at") is None or isinstance(p.get("merged_at"), str)) and isinstance(p.get("labels"), list)
+          and all(isinstance(l, dict) and isinstance(l.get("name"), str) for l in p["labels"]))
+    if not ok:
+        raise LecturaRota("un PR de la API no trae number, merged_at y labels con la forma esperada")
+
+
+def cmd_pr_de_release(a):
+    try:
+        repo = _repo()
+        prs = _paginar("repos/%s/pulls?state=closed&base=master&sort=created&direction=asc" % repo, None)
+        cand = []
+        for p in prs:
+            _forma_pr(p)
+            if p["merged_at"] is not None and any(l["name"] == LABEL_PENDING for l in p["labels"]):
+                cand.append(p)
+        if len(cand) > 1:
+            raise Rechazo("hay %d PR mergeados con la label %s (%s): no se sabe cuál cortar; resolvelo a mano" % (
+                len(cand), LABEL_PENDING, ", ".join("#%d" % p["number"] for p in cand)))
+        if not cand:
+            _aviso("sin corte: ningún PR mergeado con la label %s" % LABEL_PENDING)
+            return "corte=false\n", 0
+        p = cand[0]
+        head, base = p.get("head"), p.get("base")
+        sha = p.get("merge_commit_sha")
+        if not (isinstance(sha, str) and RX_SHA_MIN.fullmatch(sha)):
+            raise Rechazo("el PR #%d no trae un merge_commit_sha de 40 hexadecimales" % p["number"])
+        if not (isinstance(base, dict) and base.get("ref") == "master"):
+            raise Rechazo("el PR #%d no es contra master" % p["number"])
+        if not (isinstance(head, dict) and head.get("ref") == RAMA_RELEASE):
+            raise Rechazo("el PR #%d no sale de la rama %s" % (p["number"], RAMA_RELEASE))
+        hrepo = head.get("repo")
+        if not (isinstance(hrepo, dict) and hrepo.get("full_name") == repo):
+            raise Rechazo("el PR #%d no sale de este repo: la label la puede poner cualquiera" % p["number"])
+    except LecturaRota as e:
+        raise Rechazo("no se pudieron leer los PR de release: %s" % e)
+    return "corte=true\nsha=%s\npr=%d\n" % (sha, p["number"]), 0
+
+
+def _version_de(top, s):
+    lineas = [l for l in _texto(_git(top, "show", "%s:gradle.properties" % s)).splitlines() if l.startswith("version=")]
+    if len(lineas) != 1 or not lineas[0][len("version="):].strip():
+        raise Rechazo("gradle.properties de %s no tiene exactamente una línea version=" % s[:12])
+    return lineas[0][len("version="):].strip()
+
+
+def cmd_tag_apunta(a):
+    t, s = a.tag, a.sha
+    if not RX_TAG.fullmatch(t):
+        raise EntradaInvalida("--tag tiene que ser v<versión>")
+    if not RX_SHA_MIN.fullmatch(s):
+        raise EntradaInvalida("--sha tiene que ser un commit de 40 hexadecimales en minúscula")
+    salida = ("Para salir, borrá el release y el tag y volvé a cortar: `gh release delete %s --yes` (si hay release) y "
+              "`git push origin :refs/tags/%s`." % (t, t))
+    try:
+        repo = _repo()
+        d = _gh("repos/%s/git/ref/tags/%s" % (repo, t))
+        if not isinstance(d, dict) or d.get("ref") != "refs/tags/" + t or not isinstance(d.get("object"), dict):
+            raise LecturaRota("la API no devolvió exactamente el ref refs/tags/%s" % t)
+        obj = d["object"]
+        for _ in range(5):
+            if obj.get("type") != "tag":
+                break
+            if not (isinstance(obj.get("sha"), str) and RX_SHA_MIN.fullmatch(obj["sha"])):
+                raise LecturaRota("el tag anotado no trae un sha")
+            d = _gh("repos/%s/git/tags/%s" % (repo, obj["sha"]))
+            if not isinstance(d, dict) or not isinstance(d.get("object"), dict):
+                raise LecturaRota("la API no devolvió el objeto del tag anotado")
+            obj = d["object"]
+        if obj.get("type") != "commit" or not (isinstance(obj.get("sha"), str) and RX_SHA_MIN.fullmatch(obj["sha"])):
+            raise LecturaRota("el tag no apunta a un commit")
+    except LecturaRota as e:
+        raise Rechazo("no se pudo leer el tag %s: %s" % (t, e))
+    if obj["sha"] != s:
+        raise Rechazo("el tag %s apunta a %s y no al commit verificado %s. %s" % (t, obj["sha"][:12], s[:12], salida))
+    version = _version_de(toplevel(), s)
+    if t != "v" + version:
+        raise Rechazo("el tag %s no es v más la version= de gradle.properties de %s (%s). %s" % (
+            t, s[:12], _seguro(version, 40), salida))
+    return "el tag %s apunta a %s y es v%s\n" % (t, s[:12], _seguro(version, 40)), 0
+
+
+# ---------------------------------------------------------------------------
 # CLI.
 # ---------------------------------------------------------------------------
 def _parser():
@@ -1191,6 +1431,17 @@ def _parser():
                             "los jobs salen del `needs` del PR")
     s.add_argument("--jobs", required=True, metavar="ARCHIVO", help="JSON {jobs: {celda: resultado}}")
     s.add_argument("--resumen", metavar="ARCHIVO")
+    s = nuevo("jobs-del-run", "lee por `gh` el run push de %s de S y deja el JSON {sha, run_id, run_number, jobs: "
+                              "{celda: conclusión}}; rc 0 terminó, 10 todavía no o la API no se pudo leer (reintentar), "
+                              "11 negativa definitiva" % CI_WORKFLOW)
+    s.add_argument("--sha", required=True, help="el commit S (40 hexadecimales en minúscula)")
+    s.add_argument("--salida", required=True, metavar="ARCHIVO", help="dónde dejar el JSON (se escribe entero o no se escribe)")
+    nuevo("pr-de-release", "el PR de release mergeado con la label `autorelease: pending`: líneas clave=valor aptas para "
+                           "GITHUB_OUTPUT (corte=false, o corte=true, sha= y pr=); rc 1 si son más de uno o no se pudo leer")
+    s = nuevo("tag-apunta", "rc 0 si el tag T apunta a S (dereferenciado) y es v + la version= de gradle.properties de S; "
+                            "si no, rc 1 con los comandos para borrar el tag y el release")
+    s.add_argument("--tag", required=True)
+    s.add_argument("--sha", required=True)
     nuevo("resolver", "en pleno merge, emite la atestación que prueba el árbol resultante (stdout) y qué "
                       "conservó y descartó (stderr)")
     s = nuevo("salteados", "desde un LastTest.log de ctest, JSON con tests, salteados_por_recurso y salteados_otros")
@@ -1202,7 +1453,8 @@ def _parser():
 
 
 COMANDOS = {"digest": cmd_digest, "verificar": cmd_verificar, "plan": cmd_plan, "registrar": cmd_registrar,
-            "estado": cmd_estado, "probada": cmd_probada, "probada-pr": cmd_probada_pr, "resolver": cmd_resolver, "salteados": cmd_salteados, "sf3": cmd_sf3}
+            "estado": cmd_estado, "probada": cmd_probada, "probada-pr": cmd_probada_pr, "jobs-del-run": cmd_jobs_del_run,
+            "pr-de-release": cmd_pr_de_release, "tag-apunta": cmd_tag_apunta, "resolver": cmd_resolver, "salteados": cmd_salteados, "sf3": cmd_sf3}
 
 
 def _a_stderr(texto):
@@ -1220,6 +1472,12 @@ def main(argv=None):
     except Rechazo as e:
         _a_stderr("%s: %s" % (a.cmd, e))
         return 1
+    except Reintentar as e:
+        _a_stderr("%s: %s" % (a.cmd, e))
+        return RC_REINTENTAR
+    except Definitiva as e:
+        _a_stderr("%s: %s" % (a.cmd, e))
+        return RC_DEFINITIVA
     except EntradaInvalida as e:
         _a_stderr("%s: entrada inválida: %s" % (a.cmd, e))
         return 2
