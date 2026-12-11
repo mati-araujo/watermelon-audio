@@ -2774,7 +2774,12 @@ class TestJobsDelRun(unittest.TestCase):
             rc, _, err = self.correr()
             self.assertEqual(rc, RC_DEFINITIVA, (concl, err))
             self.assertIn("cpp-tests-tsan", err)
-            self.assertIn("gh run rerun", err)
+            if concl == "skipped":
+                # AC-074.11. Bug: prometer un `--failed` que GitHub rechaza (no hay jobs fallidos) para un skipped.
+                self.assertNotIn("--failed", err)
+                self.assertIn("commit nuevo", err)
+            else:
+                self.assertIn("gh run rerun 900 --failed", err)
 
     def test_corta_antes_si_una_celda_local_dio_failure_pero_no_por_un_cancelled(self):
         # AC-074.11. Bug: cortar por un cancelled de falta de runner (PR 455): la atestación puede cubrirlo.
@@ -3232,18 +3237,34 @@ class TestNegativas(unittest.TestCase):
         self.assertEqual(cmds[0], "git push origin --delete atestacion/%s" % s)
         self.assertIn('git worktree add --detach "../atestacion-%s" %s' % (s[:12], s), cmds)
 
-    def test_linux_trae_el_rerun_y_sin_failed_si_quedo_skipped_o_ausente(self):
-        # AC-074.11. Bug: `--failed` sobre un job skipped no lo corre: la salida documentada no sale.
+    def test_linux_skipped_o_ausente_no_promete_rerun_y_dice_que_la_salida_es_otra_version(self):
+        # AC-074.11. Bug: `--failed` sobre un job skipped lo rechaza GitHub (no hay fallidos) y relanzar el run entero no
+        # sirve si el skip viene de `changes` con code=false: la salida es un commit nuevo, no un rerun.
         r = RepoRel(self)
         r.escenario()
         jobs = jobs_ok(cpp_tests="failure", cpp_tests_tsan="skipped", cpp_tests_asan=ABSENTE)
         rc, out, err = r.probada(jobs=r.archivo_jobs(run_id=4242, jobs=jobs))
         self.assertEqual(rc, 1)
         self.assertIn("    gh run rerun 4242 --failed", err.splitlines())
-        self.assertIn("    gh run rerun 4242", err.splitlines())
+        self.assertNotIn("    gh run rerun 4242", err.splitlines())
+        self.assertEqual(err.count("rerun"), 1, err)
+        self.assertIn("los que fallaron o se cancelaron (cpp-tests):", err)
+        self.assertIn("cpp-tests-asan, cpp-tests-tsan: ese commit no corrió esa celda en el CI", err)
+        self.assertIn("la salida es un commit nuevo, otra versión", err)
         for c in ("cpp-tests", "cpp-tests-tsan", "cpp-tests-asan"):
             self.assertIn("- %s: " % c, err)
         self.assertEqual(comandos_de(err), [])
+
+    def test_linux_sin_ningun_fallido_no_trae_rerun_ni_el_redisparo(self):
+        # AC-074.11. Bug: «volvé a disparar el workflow» tras una salida que no es un rerun.
+        r = RepoRel(self)
+        r.escenario()
+        jobs = jobs_ok(cpp_tests_tsan="skipped", cpp_tests_asan=ABSENTE)
+        rc, out, err = r.probada(jobs=r.archivo_jobs(run_id=4242, jobs=jobs))
+        self.assertEqual(rc, 1)
+        self.assertNotIn("rerun", err)
+        self.assertNotIn("volvé a disparar el workflow", err)
+        self.assertIn("commit nuevo", err)
 
     def test_un_commit_sin_el_gate_por_celda_no_tiene_salida(self):
         # AC-074.11. Bug: prometer comandos que no pueden funcionar sobre un commit anterior a REQ-074.

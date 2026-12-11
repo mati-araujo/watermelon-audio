@@ -1038,14 +1038,19 @@ def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None):
         if run_id is None:
             out += ["", "No hay run de ci.yml para %s en master: sin él Linux no se puede probar; esperá a que corra." % s[:12]]
         else:
-            out += ["", "Para volver a correr %s en el run %d:" % (", ".join(rerun), run_id)]
-            fallidos = [c for c in rerun if (jobs or {}).get(c) not in (None, "skipped")]
+            fallidos = [c for c in rerun if (jobs or {}).get(c) in CONCL_RELANZABLES]
+            sin_terminar = [c for c in rerun if c in (jobs or {}) and jobs[c] is None]
+            sin_correr = [c for c in rerun if c not in fallidos and c not in sin_terminar]
+            out += ["", "Celdas del run %d sin success: %s." % (run_id, ", ".join(rerun))]
             if fallidos:
-                out += ["  los que fallaron o se cancelaron:", "    gh run rerun %d --failed" % run_id]
-            if len(fallidos) < len(rerun):
-                out += ["  los que quedaron skipped o ausentes sólo corren sin el filtro (relanza todo el run):",
-                        "    gh run rerun %d" % run_id]
-            out.append("  y después volvé a disparar el workflow.")
+                out += ["  los que fallaron o se cancelaron (%s):" % ", ".join(fallidos), "    gh run rerun %d --failed" % run_id]
+            if sin_terminar:
+                out.append("  %s: el job no terminó; esperá a que termine el run y volvé a disparar." % ", ".join(sin_terminar))
+            if sin_correr:
+                out += ["  %s: ese commit no corrió esa celda en el CI (skipped o ausente) y relanzar el run"
+                        " no la hace correr: la salida es un commit nuevo, otra versión." % ", ".join(sin_correr)]
+            if fallidos:
+                out.append("  y después volvé a disparar el workflow.")
     if "ilegible" in clases:
         out += ["", "Lo que no se puede leer no cuenta como probado."]
         if roto_en_s:
@@ -1304,8 +1309,11 @@ def cmd_jobs_del_run(a):
         if c in celdas and celdas[c][0] == "completed":
             concl = celdas[c][1]
             if (c in LINUX and concl != "success") or (c not in LINUX and concl not in NEUTRAS):
-                raise Definitiva("la celda %s terminó en %s en el run %d: no sale verde sin relanzarla. "
-                                 "Para relanzarla: `gh run rerun %d --failed`." % (c, _concl(concl), rid, rid))
+                if concl in CONCL_RELANZABLES:
+                    raise Definitiva("la celda %s terminó en %s en el run %d: no sale verde sin relanzarla. "
+                                     "Para relanzarla: `gh run rerun %d --failed`." % (c, _concl(concl), rid, rid))
+                raise Definitiva("la celda %s terminó en %s en el run %d: ese commit no la corrió en el CI y relanzar el "
+                                 "run no la hace correr. La salida es un commit nuevo, otra versión." % (c, _concl(concl), rid))
     faltan = [c for c in CELDAS if c not in celdas or celdas[c][0] != "completed"]
     if faltan and run["status"] != "completed":
         raise Reintentar("todavía no terminaron: %s (run %d). %s" % (", ".join(faltan), rid, salida))
