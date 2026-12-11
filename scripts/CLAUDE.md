@@ -32,12 +32,9 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - El paso `celdas` se prueba corriendo SU `run:` (extraído del YAML) en repos git descartables:
   `python3 scripts/test-gate-final.py`, y `python3 scripts/mutate-gate-final.py` muta el propio `ci.yml`.
 - `check-dep-pins.py` vigila `ci.yml`: todo checkout con `persist-credentials: false`, ningún `pull_request_target`,
-  y ningún dato del PR (`github` entero, `github.event` entero o `.*`, `github.head_ref`, con punto o corchetes,
-  `needs.*.outputs`, `steps.*.outputs`; sin distinguir mayúsculas) adentro de un `run:` (van por `env:`). Un `run:` es
-  su valor más las líneas que lo siguen, más indentadas que la clave: bloque `|`/`>` con cualquier indicador, o plano.
-
-## Timeouts de pasos
-
+  y todo `${{` en una clave segura (`env:`, `with:`, `outputs:`, `if:`, `group:`, `runs-on:`); en cualquier otro sitio, comentarios
+  incluidos, cuenta como `run:` y sólo admite `github.event_name` y `github.sha` (lista blanca, fail-closed; GitHub interpola
+  hasta los comentarios del `run:`).
 - `run_with_timeout` devuelve 124 sólo si su watcher dejó la marca (`$WORK_DIR/marca-timeout.<pid>`, propia del
   intento: se borra antes y después, el paso no sabe dónde está) antes de matar. Una muerte por señal que el paso se
   buscó (un 139 de gradlew a los 0 s) conserva su rc: en un paso de simulador es rojo sin reintento, con su motivo.

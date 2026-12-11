@@ -40,11 +40,11 @@
 #   ci-persist-credentials, ci-pull-request-target, ci-inyeccion
 #                    ci.yml (corre el codigo de cualquier PR): TODO checkout lleva
 #                    `persist-credentials: false` (haya o no escritura), ningun
-#                    `pull_request_target`, y un `${{ }}` con datos del PR
-#                    (`github` entero, `github.event` entero o `.*`, `github.head_ref`, ambos
-#                    tambien con corchetes `github['event']`, `needs.*.outputs`,
-#                    `steps.*.outputs`, con punto o corchetes, sin distinguir mayusculas) no aparece adentro de un `run:`: entra por
-#                    `env:`. Unica excepcion declarada: el paso `filter` del job
+#                    `pull_request_target`, y todo `${{` de ci.yml (comentarios incluidos;
+#                    GitHub los interpola) va en una clave segura (`env:`, `with:`,
+#                    `outputs:`, `if:`, `group:`, `runs-on:`); cualquier otro sitio cuenta
+#                    como un `run:` y sólo admite `github.event_name` y `github.sha` (lista
+#                    blanca, fail-closed). Unica excepcion declarada: el paso `filter` del job
 #                    `changes`. Que ningun job suba de `contents: read` ya lo
 #                    cubre `permissions`.
 #   gradle-wrapper   gradle-wrapper.properties declara `distributionSha256Sum`
@@ -104,13 +104,9 @@ CHECKOUT = re.compile(r"uses:\s*['\"]?actions/checkout@")
 NO_PERSIST = re.compile(r"^persist-credentials:\s*['\"]?false['\"]?\s*(#.*)?$", re.I)
 CI_WORKFLOW = WORKFLOWS_DIR + "ci.yml"
 PR_TARGET = re.compile(r"(?<![\w-])pull_request_target(?![\w-])")
-EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
-PR_DATA = re.compile(r"(?<![\w.-])github\s*\.\s*(?:event(?!\w)|head_ref)"
-                     r"|(?<![\w.-])github\s*\[\s*['\"](?:event|head_ref)['\"]\s*\]"
-                     r"|(?<![\w.'\"-])github(?![\w.'\"\[-])"
-                     r"|(?<![\w.-])(?:needs|steps)\s*[.\[][^}]*outputs", re.I)
-RUN_KEY = re.compile(r"^(\s*)(- )?run:\s*(.*?)\s*$")
-BLOCK_SCALAR = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?\s*(#.*)?$")
+OK_EXPR = re.compile(r"\$\{\{\s*github\.(?:event_name|sha)\s*\}\}")
+SAFE_OWN_KEY = re.compile(r"^(?:-\s+)?(?:if|group|runs-on)\s*:")
+SAFE_PARENT = re.compile(r"^(?:-\s+)?(?:env|with|outputs):\s*(#.*)?$")
 ID_FILTER = re.compile(r"^(- )?id:\s*['\"]?filter['\"]?\s*(#.*)?$")
 
 SDK_PKG = re.compile(r"\b(ndk|cmake);[0-9]")
@@ -507,20 +503,24 @@ def check_permissions(root, files, findings):
                                      f"y su checkout no lleva `persist-credentials: false`"))
 
 
-def run_bodies(job_lines):
-    """(k, texto) de cada `run:` del job: su valor y las lineas que lo siguen, mas indentadas que la clave
-    (el bloque `run: |`, o la continuacion de un `run:` plano o entre comillas)."""
-    for k, line in enumerate(job_lines):
-        m = RUN_KEY.match(line)
-        if not m or line.lstrip().startswith("#"):
-            continue
-        key_indent = len(m.group(1)) + (2 if m.group(2) else 0)
-        body = [] if BLOCK_SCALAR.match(m.group(3)) else [m.group(3)]
-        for nxt in job_lines[k + 1:]:
-            if nxt.strip() and indent_of(nxt) <= key_indent:
-                break
-            body.append(nxt)
-        yield k, "\n".join(body)
+def col(line):
+    """Columna de la clave: cuenta el `- ` de una entrada de lista."""
+    return len(line) - len(line.lstrip(" -"))
+
+
+def filter_step(lines):
+    """Rango de lineas del paso `filter` del job `changes` (la unica excepcion declarada)."""
+    j = next((i for i, l in enumerate(lines) if JOBS_KEY.match(l)), None)
+    body = [i for i in range(j + 1, len(lines)) if lines[i].strip() and not lines[i].lstrip().startswith("#")] if j is not None else []
+    if not body:
+        return range(0)
+    ji = indent_of(lines[body[0]])
+    h = next((i for i in body if indent_of(lines[i]) == ji and re.match(r"changes:\s*(#.*)?$", lines[i].strip())), None)
+    if h is None:
+        return range(0)
+    end = next((i for i in body if i > h and indent_of(lines[i]) <= ji), len(lines))
+    k = next((i for i in range(h, end) if ID_FILTER.match(lines[i].strip())), None)
+    return range(*step_bounds(lines, k)) if k is not None else range(0)
 
 
 def check_ci(root, files, findings):
@@ -542,14 +542,17 @@ def check_ci(root, files, findings):
             if not any(NO_PERSIST.match(l) for l in step):
                 findings.append(("ci-persist-credentials", f"{CI_WORKFLOW}: el checkout del job `{job}` no "
                                  f"lleva `persist-credentials: false`"))
-        for k, body in run_bodies(job_lines):
-            a, b = step_bounds(job_lines, k)
-            if job == "changes" and any(ID_FILTER.match(l.strip()) for l in job_lines[a:b]):
-                continue  # la unica excepcion declarada: el paso `filter`, que esta etapa no toca
-            for expr in EXPR.findall(body):
-                if PR_DATA.search(expr):
-                    findings.append(("ci-inyeccion", f"{CI_WORKFLOW}: el job `{job}` interpola `${{{{{expr.strip()}}}}}` "
-                                     f"dentro de un `run:`; va por `env:`"))
+    lines, exempt = text.splitlines(), filter_step(text.splitlines())
+    for n, line in enumerate(lines):
+        rest = OK_EXPR.sub("", line)
+        if "${{" not in rest or n in exempt or SAFE_OWN_KEY.match(line.strip()):
+            continue
+        parent = next((l.strip() for l in reversed(lines[:n]) if l.strip() and not l.lstrip().startswith("#")
+                       and col(l) < col(line)), None)
+        if (parent is None and line.lstrip().startswith("#")) or (parent and SAFE_PARENT.match(parent)):
+            continue  # fuera de un run: comentario de cabecera, o env/with/outputs
+        findings.append(("ci-inyeccion", f"{CI_WORKFLOW}:{n + 1}: `${{{{` fuera de env/with/outputs/if/group: "
+                         f"solo `github.event_name` y `github.sha` pueden ir dentro de un `run:`; el resto, por `env:`"))
 
 
 def check_wrapper(root, files, findings):
@@ -1041,6 +1044,33 @@ CASES = [
     ("un run entre comillas que sigue en las lineas siguientes", mutate(
         ".github/workflows/ci.yml", RUN_XCODE_IOS,
         RUN_XCODE_IOS + "      - run: \"echo hola\n          ${{ github.head_ref }}\"\n"), "ci-inyeccion"),
+    ("toJSON(needs) dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo '${{ toJSON(needs) }}'\n"), "ci-inyeccion"),
+    ("toJSON(needs.changes) dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo '${{ toJSON(needs.changes) }}'\n"), "ci-inyeccion"),
+    ("toJSON(steps) dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo '${{ toJSON(steps) }}'\n"), "ci-inyeccion"),
+    ("toJSON(github.event.pull_request) dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - run: echo '${{ toJSON(github.event.pull_request) }}'\n"), "ci-inyeccion"),
+    ("un comentario de un run con el body del PR (GitHub tambien lo interpola)", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + '      - run: |\n          echo hola\n          # ${{ github.event.pull_request.body }}\n'), "ci-inyeccion"),
+    ("env.T dentro de un run", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + '      - run: echo ${{ env.T }}\n'), "ci-inyeccion"),
+    ("la clave run con dos espacios tras el guion", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + '      -  run: echo ${{ github.head_ref }}\n'), "ci-inyeccion"),
+    ("la clave run entre comillas", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + '      - "run": echo ${{ github.head_ref }}\n'), "ci-inyeccion"),
+    ("la clave run en un mapa de flujo", mutate(
+        ".github/workflows/ci.yml", RUN_XCODE_IOS,
+        RUN_XCODE_IOS + "      - {run: 'echo ${{ github.head_ref }}'}\n"), "ci-inyeccion"),
     ("uses por tag en una composite action local", add(
         ".github/actions/setup/action.yml",
         "runs:\n  using: composite\n  steps:\n    - uses: actions/setup-java@v5\n"), "actions"),
@@ -1055,16 +1085,9 @@ GREEN_CASES = [
     ("los datos del PR por env: y no dentro del run", mutate(
         ".github/workflows/ci.yml", RUN_XCODE_IOS,
         RUN_XCODE_IOS + "      - env:\n          TITULO: ${{ github.event.pull_request.title }}\n        run: echo \"$TITULO\"\n")),
-    ("github.event_name, github.sha y runner.os dentro de un run no son datos del PR", mutate(
+    ("github.event_name y github.sha dentro de un run no son datos del PR", mutate(
         ".github/workflows/ci.yml", RUN_XCODE_IOS,
-        RUN_XCODE_IOS + "      - run: echo ${{ github.event_name }} ${{ github.sha }} ${{ runner.os }}\n")),
-    ("github.event_name dentro de toJSON y con corchetes no es github.event", mutate(
-        ".github/workflows/ci.yml", RUN_XCODE_IOS,
-        RUN_XCODE_IOS + "      - run: echo ${{ toJSON(github.event_name) }} ${{ github['event_name'] }}\n")),
-    ("github.event_name, github.sha y needs.x.result con otras formas no son datos del PR", mutate(
-        ".github/workflows/ci.yml", RUN_XCODE_IOS,
-        RUN_XCODE_IOS + "      - run: echo ${{ GITHUB.event_name }} ${{ github['sha'] }} ${{ needs.changes.result }}"
-        " ${{ needs['changes'].result }}\n")),
+        RUN_XCODE_IOS + "      - run: echo ${{ github.event_name }} ${{ github.sha }}\n")),
     ("los datos del PR por env: tras un run plano no son del run", mutate(
         ".github/workflows/ci.yml", RUN_XCODE_IOS,
         RUN_XCODE_IOS + "      - run: echo hola\n        env:\n          T: ${{ github.event.pull_request.title }}\n")),
