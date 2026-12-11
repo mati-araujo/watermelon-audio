@@ -1279,10 +1279,68 @@ class TestCiGuarda(unittest.TestCase):
             self.todas_true(self.verificar_diez(out), "guarda")
         self.assertFalse(self.marcas())
 
-    def test_cabeza_inexistente_AC_074_1(self):
+    def test_cabeza_inexistente_o_rara_AC_074_1(self):
+        b = self.base(filtro=self.FALSO_OK)
+        for mala in ("e" * 40, "", "HEAD", "main", "-x"):
+            rc, out, res, log = self.correr(b, mala)
+            self.assertEqual(rc, 0, "%r: %s" % (mala, log))
+            self.todas_true(self.verificar_diez(out), "guarda")
+        self.assertFalse(self.marcas())
+
+    def test_el_rango_sale_de_las_variables_y_no_del_arbol_AC_074_1(self):
+        # AC-074.1: en un PR el árbol es el merge commit, no la cabeza: el filtro tiene que recibir base y cabeza.
         b = self.base()
-        rc, out, res, log = self.correr(b, "e" * 40)
+        h1 = self.commit({"docs/a.md": "x\n"})
+        self.commit({"audio/src/commonMain/kotlin/A.kt": "x\n"})
+        rc, out, res, log = self.correr(b, h1)
+        d = self.verificar_diez(out)
+        self.assertEqual({d[c] for c in OCHO[1:]}, {"false"})
+        self.assertEqual(d["filtro"], "decidido")
+
+    def test_sin_directorio_temporal_da_todas_AC_074_1(self):
+        # AC-074.1: sin dónde guardar la salida del filtro no hay filtro: todas.
+        b = self.base()
+        h = self.commit({"docs/a.md": "x\n"})
+        falso = os.path.join(self.tmp, "bin")
+        os.makedirs(falso)
+        with open(os.path.join(falso, "mktemp"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(falso, "mktemp"), 0o755)
+        rc, out, res, log = self.correr(b, h, extra_env={"PATH": falso + os.pathsep + os.environ["PATH"]})
+        self.assertEqual(rc, 0, log)
         self.todas_true(self.verificar_diez(out), "guarda")
+
+    def test_no_deja_temporales_AC_074_1(self):
+        b = self.base()
+        h = self.commit({"docs/a.md": "x\n"})
+        tdir = os.path.join(self.tmp, "tmpdir")
+        os.makedirs(tdir)
+        for h2 in (h, "e" * 40):
+            self.correr(b, h2, extra_env={"TMPDIR": tdir})
+            self.assertEqual(os.listdir(tdir), [])
+
+    def test_un_diff_ilegible_da_todas_AC_074_1(self):
+        # AC-074.1: si git no puede listar el diff (objeto de árbol perdido) no hay «no toca»: todas, y rc 0.
+        b = self.base(filtro=self.FALSO_OK)
+        h = self.commit({"docs/a.md": "x\n"})
+        arbol = self.git("rev-parse", h + "^{tree}")
+        os.remove(os.path.join(self.repo, ".git", "objects", arbol[:2], arbol[2:]))
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        self.todas_true(self.verificar_diez(out), "guarda")
+        self.assertFalse(self.marcas())
+
+    def test_sin_variables_del_evento_da_todas_AC_074_1(self):
+        b = self.base()
+        h = self.commit({"docs/a.md": "x\n"})
+        out = os.path.join(self.tmp, "salida.txt")
+        open(out, "w").close()
+        env = {k: v for k, v in os.environ.items() if k not in ("BASE_PR", "HEAD_PR")}
+        env.update(EVENTO="pull_request", GITHUB_OUTPUT=out, GITHUB_STEP_SUMMARY=os.path.join(self.tmp, "r.md"))
+        p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", self.paso], cwd=self.repo, env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.todas_true(self.verificar_diez(leer(out)), "guarda")
 
     def test_sin_merge_base_AC_074_1(self):
         # AC-074.1: historias sin ancestro común no tienen rango que acotar: todas.
@@ -1307,17 +1365,18 @@ class TestCiGuarda(unittest.TestCase):
         self.assertEqual({d[c] for c in OCHO[1:]}, {"false"})
         self.assertFalse(self.marcas())
 
-    def test_el_filtro_con_rc_3_da_todas_AC_074_1(self):
-        f = "import sys\nprint('{\"estado\":\"indeterminado\",\"motivo\":\"x\"}')\nsys.exit(3)\n"
-        b = self.base(filtro=f)
-        h = self.commit({"docs/a.md": "x\n"})
-        rc, out, res, log = self.correr(b, h)
-        self.assertEqual(rc, 0, log)
-        d = self.verificar_diez(out)
-        self.assertEqual({d[c] for c in OCHO}, {"true"})
-        self.assertEqual(d["release"], "true")
-        self.assertIn(d["filtro"], ("indeterminado", "invalido"))
-        self.assertNotEqual(d["filtro"], "decidido")
+    def test_el_filtro_con_rc_distinto_de_cero_da_todas_AC_074_1(self):
+        # AC-074.1: el rc del filtro llega a gate-final tal cual: un «decidido» impreso con rc 3 (o 7) no vale.
+        decidido = "print('{\"estado\":\"decidido\",\"celdas\":[\"lints\"],\"release\":false,\"rutas\":[]}')\n"
+        for rc_filtro, esperado in ((3, "indeterminado"), (7, "invalido")):
+            self.setUp()
+            b = self.base(filtro="import sys\n" + decidido + "sys.exit(%d)\n" % rc_filtro)
+            h = self.commit({"docs/a.md": "x\n"})
+            rc, out, res, log = self.correr(b, h)
+            self.assertEqual(rc, 0, log)
+            d = self.verificar_diez(out)
+            self.assertEqual({d[c] for c in OCHO}, {"true"})
+            self.assertEqual((d["release"], d["filtro"]), ("true", esperado))
 
     def test_salida_vacia_o_json_invalido_da_todas_AC_074_1(self):
         for cuerpo in ("import sys\nsys.exit(0)\n", "print('esto no es json')\n", "print('{')\n",

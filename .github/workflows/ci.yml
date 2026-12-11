@@ -175,7 +175,6 @@ jobs:
           BASE_PUSH: ${{ github.event.before }}
           HEAD_PUSH: ${{ github.sha }}
         run: |
-          set -u
           CELDAS="lints cpp-tests cpp-tests-asan cpp-tests-tsan build windows-cross cpp-tests-macos ios"
 
           todas() {
@@ -185,25 +184,24 @@ jobs:
           }
 
           if [ "$EVENTO" = "pull_request" ]; then
-            BASE="$BASE_PR"; HEAD="$HEAD_PR"
+            BASE="${BASE_PR:-}"; HEAD="${HEAD_PR:-}"
           else
-            BASE="$BASE_PUSH"; HEAD="$HEAD_PUSH"
+            BASE="${BASE_PUSH:-}"; HEAD="${HEAD_PUSH:-}"
           fi
           T="$(mktemp -d)" || todas guarda "sin directorio temporal"
           trap 'rm -rf "$T"' EXIT
 
+          # Sólo shas de 40 (o 64) hexadecimales: nada que git pueda leer como opción o como nombre de rama.
           HEX='^[0-9a-f]{40}([0-9a-f]{24})?$'
           [[ "$BASE" =~ $HEX ]] || todas guarda "la base no es un sha"
           [[ "$HEAD" =~ $HEX ]] || todas guarda "la cabeza no es un sha"
-          git cat-file -e "${BASE}^{commit}" 2>/dev/null || todas guarda "base inalcanzable"
-          git cat-file -e "${HEAD}^{commit}" 2>/dev/null || todas guarda "cabeza inalcanzable"
-          MB="$(git merge-base "$BASE" "$HEAD" 2>/dev/null)" || todas guarda "sin merge-base"
-          [[ "$MB" =~ $HEX ]] || todas guarda "sin merge-base"
+          # Falla si la base o la cabeza no están en el clon (primer push, historia incompleta) o no comparten ancestro.
+          MB="$(git merge-base "$BASE" "$HEAD" 2>/dev/null)" || todas guarda "base inalcanzable o sin merge-base"
 
           # Merge-base contra HEAD (nunca dos puntos), con borrados y sin detectar renombres: renombrar
           # el filtro lista el nombre viejo Y el nuevo. -z: un salto de línea en una ruta no parte nombres.
-          git diff --name-only --no-renames -z "$MB" "$HEAD" -- > "$T/rutas" 2>/dev/null || todas guarda "diff ilegible"
-          while IFS= read -r -d '' ruta || [ -n "$ruta" ]; do
+          git diff --name-only --no-renames -z "$MB" "$HEAD" > "$T/rutas" 2>/dev/null || todas guarda "diff ilegible"
+          while IFS= read -r -d '' ruta; do
             case "$ruta" in
               scripts/affected-gates.py|scripts/gate-final.py) todas guarda "el diff toca el filtro o su traductor" ;;
             esac
@@ -385,7 +383,7 @@ jobs:
       - name: Tests de gate-final y del YAML en sombra
         run: python3 scripts/test-gate-final.py
 
-      - name: El verificador de atestaciones no da falsos verdes
+      - name: Verificador de atestaciones (tests)
         run: bash scripts/test-attestation.sh
 
       - name: Mutantes del filtro de celdas
