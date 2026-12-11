@@ -1683,7 +1683,7 @@ class TestCiWindowsCross(unittest.TestCase):
 
     def test_el_resumen_cuenta_objetos_y_exports_AC_074_1(self):
         # AC-074.1 (D58): objetos y exports van al resumen para compararlos con la Mac.
-        r = self.resumen("windows-cross: x\nWMA_OBJETOS=1\nruido\nWMA_OBJETOS=809\nWMA_SIMBOLOS_T=1\nWMA_SIMBOLOS_T=6077\nWMA_EXPORTS_JNI=676\n")
+        r = self.resumen("windows-cross: x\nWMA_OBJETOS=1\nruido\nWMA_OBJETOS=809\nWMA_SIMBOLOS_T=1\nWMA_SIMBOLOS_T=6077\nWMA_EXPORTS_JNI=1\nWMA_EXPORTS_JNI=676\n")
         self.assertIn("objetos compilados (desktop, tests, tests-posix y DLL): 809", r)
         self.assertIn("símbolos globales T de la DLL (nm -g): 6077 (la Mac da 6077)", r)
         self.assertIn("exports JNI de la DLL (objdump -p): 676", r)
