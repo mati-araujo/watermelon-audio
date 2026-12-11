@@ -1983,14 +1983,16 @@ class TestProbadaFuncion(unittest.TestCase):
         self.assertIn("atestar", res["ios"]["clase"])
         self.assertNotIn("ilegible", res["ios"]["clase"])
 
-    def test_el_arbol_de_S_ilegible_conserva_atestar_y_otra_fuente_ilegible_no(self):
-        # AC-074.11. Bug: el árbol de S (inmutable) roto dejaba la celda en sólo «ilegible»: sin salida de atestar.
+    def test_toda_celda_sin_prueba_conserva_atestar_y_sólo_el_arbol_de_S_roto_pide_sacarlo(self):
+        # AC-074.11. Bug: una fuente ilegible dejaba la celda en sólo «ilegible»: sin comandos de atestar, aunque la salida
+        # por atestacion/<S> sigue existiendo (antes de este cambio sólo la conservaba el árbol de S).
         res = probada([fuente(mod().FUENTE_ARBOL, None, "ilegible", "JSON roto")], jobs_ok())
-        self.assertEqual(sorted(res["ios"]["clase"]), ["atestar", "ilegible"])
+        self.assertEqual(sorted(res["ios"]["clase"]), ["arbol-roto", "atestar", "ilegible"])
         self.assertIn("no se puede leer", res["ios"]["motivo"])
-        res = probada([fuente(mod().FUENTE_ARBOL, None, "ausente", "no existe"), fuente("origin/master", None, "ilegible", "roto")],
-                      jobs_ok())
-        self.assertEqual(res["ios"]["clase"], ("ilegible",))
+        for nombre in ("origin/master", "la rama"):
+            res = probada([fuente(mod().FUENTE_ARBOL, None, "ausente", "no existe"), fuente(nombre, None, "ilegible", "roto")],
+                          jobs_ok())
+            self.assertEqual(sorted(res["ios"]["clase"]), ["atestar", "ilegible"], nombre)
 
     def test_una_fuente_ilegible_no_tapa_lo_que_otra_prueba(self):
         # AC-074.10. Bug: abortar todo por la primera fuente rota aunque la siguiente pruebe la celda.
@@ -2065,12 +2067,14 @@ class RepoRel(Repo):
         self.master()
         return self.sha()
 
-    def archivo_jobs(self, sha=None, run_id=777, jobs=None, crudo=None):
+    def archivo_jobs(self, sha=None, run_id=777, jobs=None, crudo=None, hay_fallido=None):
         self.n += 1
         ruta = os.path.join(self.raiz, "jobs-%d.json" % self.n)
+        doc = {"sha": sha or self.sha(), "run_id": run_id, "run_number": 5, "jobs": jobs or jobs_ok()}
+        if hay_fallido is not None:
+            doc["hay_fallido"] = hay_fallido
         with open(ruta, "w", encoding="utf-8") as f:
-            f.write(crudo if crudo is not None else json.dumps(
-                {"sha": sha or self.sha(), "run_id": run_id, "run_number": 5, "jobs": jobs or jobs_ok()}))
+            f.write(crudo if crudo is not None else json.dumps(doc))
         return ruta
 
     def probada(self, *extra, sha=None, jobs=None, cwd=None, script=None, env=None):
@@ -2241,7 +2245,7 @@ class TestProbadaSubcomando(unittest.TestCase):
         r.rama_att(s, r.aparte(s, {ATESTACION: "{roto"}))
         filas, err = self.negada(r, r.probada(), LOCALES)
         self.assertIn("no se puede leer", filas["build"]["motivo"])
-        self.assertEqual(filas["build"]["clase"], "ilegible")
+        self.assertEqual(filas["build"]["clase"], "atestar+ilegible")
         r2 = RepoRel(self)
         s = r2.escenario(doc_en_arbol=False)
         r2.master(r2.aparte(s, {ATESTACION: "[1, 2"}))
@@ -2781,6 +2785,58 @@ class TestJobsDelRun(unittest.TestCase):
             else:
                 self.assertIn("gh run rerun 900 --failed", err)
 
+    def test_changes_fallido_deja_las_de_linux_skipped_y_la_salida_es_el_rerun_de_lo_fallido(self):
+        # AC-074.11. Bug: «otra versión» para tres Linux skipped por `needs: changes` cuando `changes` falló: el rerun
+        # de lo fallido sí los relanza.
+        self.servir_changes("failure")
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+        self.assertIn("gh run rerun 900 --failed", err)
+        self.assertNotIn("commit nuevo", err)
+        self.assertFalse(os.path.exists(self.salida))
+
+    def test_sin_ningun_job_fallido_los_skipped_siguen_siendo_otra_version(self):
+        # AC-074.11. Bug: prometer un rerun cuando nada falló y el skip es del filtro `changes`.
+        self.servir_changes("success")
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+        self.assertNotIn("--failed", err)
+        self.assertIn("commit nuevo", err)
+
+    def test_un_run_en_curso_no_promete_un_rerun_inmediato(self):
+        # AC-074.11. Bug: GitHub rechaza `--failed` con el run en curso; el consejo es esperar o cancelar primero.
+        self.servir_changes("failure", status="in_progress")
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+        self.assertIn("esperá a que el run termine", err)
+        self.assertIn("gh run cancel 900", err)
+
+    def test_el_json_registra_si_algun_job_fallo_celda_o_no(self):
+        # AC-074.11. Bug: que `probada` no sepa de un job fallido que no es una celda (`changes`).
+        servir_run(self.api, run_d(), ocho_jobs() + [job_d("changes", "failure")])
+        self.assertEqual(self.correr()[0], 0)
+        self.assertIs(self.escrito()["hay_fallido"], True)
+        self.api = Api(self)
+        servir_run(self.api, run_d(), ocho_jobs() + [job_d("changes", "skipped")])
+        self.assertEqual(self.correr()[0], 0)
+        self.assertIs(self.escrito()["hay_fallido"], False)
+
+    def test_la_espera_no_aconseja_un_rerun_con_el_run_en_curso(self):
+        # AC-074.11. Bug: el «todavía no» proponía `--failed`, que GitHub rechaza con el run sin terminar.
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(ios=None))
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertIn("Esperá a que el run termine", err)
+        self.assertIn("lo rechaza con el run en curso", err)
+
+    def servir_changes(self, changes, status="completed"):
+        js = ocho_jobs(cpp_tests="skipped", cpp_tests_asan="skipped", cpp_tests_tsan="skipped") + [job_d("changes", changes)]
+        if status != "completed":
+            js = [j for j in js if j["name"] != "ios"] + [job_d("ios", None, "in_progress")]
+            servir_run(self.api, run_d(status=status, conclusion=None), js)
+        else:
+            servir_run(self.api, run_d(), js)
+
     def test_corta_antes_si_una_celda_local_dio_failure_pero_no_por_un_cancelled(self):
         # AC-074.11. Bug: cortar por un cancelled de falta de runner (PR 455): la atestación puede cubrirlo.
         js = [j for j in ocho_jobs(build="failure") if j["name"] != "ios"] + [job_d("ios", None, "in_progress")]
@@ -3196,6 +3252,32 @@ class TestNegativas(unittest.TestCase):
         self.assertEqual(cmds[i + 2], "WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend")
         self.assertNotIn("arreglá la lectura", err)
 
+    def test_master_ilegible_con_S_sin_prueba_trae_los_comandos_sin_sacar_nada_y_dice_que_se_arregla_aparte(self):
+        # AC-074.11. Bug: la celda quedaba en sólo «ilegible»: la negativa remitía a comandos «de arriba» que no existían.
+        r, s = self.sin_prueba()
+        r.master(r.aparte(s, {ATESTACION: "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> x\n"}))
+        rc, out, err = r.probada("--tag=v2.29.0")
+        self.assertEqual(rc, 1)
+        cmds = comandos_de(err)
+        self.assertIn("WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend", cmds)
+        self.assertEqual(cmds[-1], "gh workflow run publish.yml --ref v2.29.0")
+        self.assertNotIn("git rm -q .github/local-gate.json", cmds)
+        self.assertNotIn("git push origin --delete atestacion/%s" % s, cmds)
+        self.assertIn("se arregla en master, aparte", err)
+        self.assertNotIn("--unshallow", err)
+        for c in LOCALES:
+            self.assertEqual(r.filas(out)[c]["clase"], "atestar+ilegible")
+
+    def test_rama_ilegible_con_S_sin_prueba_empieza_por_borrarla_y_el_pie_remite_a_esos_comandos(self):
+        # AC-074.11. Bug: «se borra y se rehace (arriba)» sin comandos arriba.
+        r, s = self.sin_prueba()
+        r.rama_att(s, r.aparte(s, {ATESTACION: "{roto"}))
+        _, _, err = r.probada()
+        cmds = comandos_de(err)
+        self.assertEqual(cmds[0], "git push origin --delete atestacion/%s" % s)
+        self.assertIn("bash scripts/gate.sh --no-amend", "\n".join(cmds))
+        self.assertIn("el primero la borra", err)
+
     def test_con_la_rama_valida_no_se_saca_nada_aunque_el_arbol_de_S_este_roto(self):
         # AC-074.11. Bug: borrar de la punta de la rama lo que ya sirve (el gate corre desde su punta).
         r = RepoRel(self)
@@ -3254,6 +3336,38 @@ class TestNegativas(unittest.TestCase):
         for c in ("cpp-tests", "cpp-tests-tsan", "cpp-tests-asan"):
             self.assertIn("- %s: " % c, err)
         self.assertEqual(comandos_de(err), [])
+
+    def test_linux_skipped_con_un_job_fallido_en_el_run_propone_el_rerun_de_lo_fallido(self):
+        # AC-074.11. Bug: `needs: changes` con `changes` en failure deja las tres de Linux skipped y «otra versión» las condena.
+        r = RepoRel(self)
+        r.escenario()
+        jobs = jobs_ok(cpp_tests="skipped", cpp_tests_tsan="skipped", cpp_tests_asan="skipped")
+        rc, out, err = r.probada(jobs=r.archivo_jobs(run_id=4242, jobs=jobs, hay_fallido=True))
+        self.assertEqual(rc, 1)
+        self.assertIn("    gh run rerun 4242 --failed", err.splitlines())
+        self.assertEqual(err.count("rerun"), 1, err)
+        self.assertNotIn("otra versión", err)
+        self.assertIn("y después volvé a disparar el workflow.", err)
+        self.assertEqual(comandos_de(err), [])
+        self.assertTrue(all(not f["ok"] for c, f in r.filas(out).items() if c in ("cpp-tests", "cpp-tests-asan", "cpp-tests-tsan")))
+        # Con una celda propia en failure y las otras skipped, un solo rerun las cubre a todas.
+        jobs = jobs_ok(cpp_tests="failure", cpp_tests_tsan="skipped", cpp_tests_asan="skipped")
+        rc, out, err = r.probada(jobs=r.archivo_jobs(run_id=4242, jobs=jobs, hay_fallido=True))
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.count("rerun"), 1, err)
+        self.assertIn("el mismo comando los relanza", err)
+
+    def test_hay_fallido_no_booleano_es_una_entrada_invalida_y_no_cambia_el_rc(self):
+        # AC-074.11. Bug: aceptar cualquier cosa en el campo nuevo del JSON de jobs.
+        r = RepoRel(self)
+        r.escenario()
+        for malo in ("true", 1, [], None):
+            rc, out, err = r.probada(jobs=r.archivo_jobs(
+                crudo=json.dumps({"sha": r.sha(), "run_id": 1, "jobs": jobs_ok(), "hay_fallido": malo})))
+            self.assertEqual(rc, 1, malo)
+            self.assertIn("hay_fallido", err)
+        rc, out, err = r.probada(jobs=r.archivo_jobs(hay_fallido=True))
+        self.assertEqual(rc, 0, err)
 
     def test_linux_sin_ningun_fallido_no_trae_rerun_ni_el_redisparo(self):
         # AC-074.11. Bug: «volvé a disparar el workflow» tras una salida que no es un rerun.
@@ -3488,6 +3602,23 @@ class TestSalidaDePuntaAPunta(unittest.TestCase):
         previo = subprocess.run(["bash", "scripts/gate.sh", "--no-amend"], cwd=clon, env=env, capture_output=True, text=True)
         self.assertNotEqual(previo.returncode, 0, "el stub no pasa por `registrar`: no prueba nada")
         self.assertIn("registrar", previo.stderr)
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "origin")
+        self.probar(sombra, clon, s, 0)
+
+    def test_master_ilegible_y_S_sin_archivo_ni_rama_se_atesta_con_los_comandos_impresos_y_pasa(self):
+        # AC-074.11. Bug: con el local-gate.json de origin/master roto la negativa no traía comandos de atestar: sin salida.
+        r, sombra, clon, s = self.montar()
+        _git(clon, "checkout", "-q", "-b", "rota")
+        with open(os.path.join(clon, ATESTACION), "w") as f:
+            f.write("<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> otra\n")
+        _git(clon, "add", ATESTACION)
+        _git(clon, "commit", "-q", "-m", "master con el local-gate roto")
+        _git(clon, "push", "-q", "origin", "HEAD:refs/heads/master")
+        _git(clon, "checkout", "-q", "--detach", s)
+        _git(clon, "fetch", "-q", "origin")
+        out, err = self.probar(sombra, clon, s, 1)
+        self.assertNotIn("git rm -q .github/local-gate.json", comandos_de(err))
         self.seguir_los_comandos(clon, err)
         _git(clon, "fetch", "-q", "origin")
         self.probar(sombra, clon, s, 0)

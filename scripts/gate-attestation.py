@@ -871,17 +871,17 @@ def probada_para_release(digests, pins, fuentes, jobs):
                 motivo += "; %d tests salteados por recurso ausente: no bloquean" % n
             res[c] = _resultado(False, bloqueo, None, "relanzar") if bloqueo else _resultado(True, motivo, nombre, "ok")
             continue
-        partes, clase, roto_en_s = [], ["atestar"], False
+        partes, roto, roto_en_s = [], False, False
         for nombre, estado, m in razones[c]:
             if estado == "ilegible":
-                clase = ["ilegible"]
+                roto = True
                 roto_en_s = roto_en_s or nombre == FUENTE_ARBOL
                 partes.append("%s: no se puede leer (%s)" % (nombre, m))
             else:
                 partes.append("%s: %s" % (nombre, m or "no existe"))
-        if roto_en_s:
-            # S es inmutable: lo roto en su árbol se arregla atestando en otra rama, no leyendo mejor.
-            clase = ["atestar", "ilegible"]
+        # Una fuente ilegible que no es el árbol de S es una fuente menos: la salida por atestacion/<S> sigue ahí. Si lo
+        # roto es el árbol de S (inmutable), además hay que sacarlo en un commit propio antes de correr el gate.
+        clase = ["atestar"] + (["ilegible"] if roto else []) + (["arbol-roto"] if roto_en_s else [])
         motivo = "; ".join(partes) or "sin fuente de atestación"
         if bloqueo:
             motivo, clase = bloqueo + "; " + motivo, ["relanzar"] + clase
@@ -1012,11 +1012,11 @@ def _comandos_atestar(s, tag, rama, sacar_la_de_s=False):
     return cmds
 
 
-def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None):
+def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None, hay_fallido=False):
     """Las líneas de la negativa: cada celda con su motivo y los comandos exactos para salir."""
     mal = [c for c in CELDAS if not res[c]["ok"]]
     clases = {k for c in mal for k in res[c]["clase"]}
-    roto_en_s = any({"atestar", "ilegible"} <= set(res[c]["clase"]) for c in mal)
+    roto_en_s = any("arbol-roto" in res[c]["clase"] for c in mal)
     out = ["NO probada para un release: %s (%d de 8 celdas sin probar)" % (s[:12], len(mal))]
     if "entorno" in clases or "sin-salida" in clases:
         out.append("  las ocho celdas (%s): %s" % (", ".join(mal), _seguro(res[mal[0]]["motivo"])))
@@ -1046,18 +1046,24 @@ def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None):
                 out += ["  los que fallaron o se cancelaron (%s):" % ", ".join(fallidos), "    gh run rerun %d --failed" % run_id]
             if sin_terminar:
                 out.append("  %s: el job no terminó; esperá a que termine el run y volvé a disparar." % ", ".join(sin_terminar))
-            if sin_correr:
+            if sin_correr and hay_fallido:
+                # needs: changes -> un job del que dependen falló: quedaron skipped por la dependencia y `--failed` los relanza.
+                out.append("  %s: no corrieron porque un job del que dependen falló o se canceló en ese run%s" % (
+                    ", ".join(sin_correr), "; el mismo comando los relanza." if fallidos else ":"))
+                if not fallidos:
+                    out.append("    gh run rerun %d --failed" % run_id)
+            elif sin_correr:
                 out += ["  %s: ese commit no corrió esa celda en el CI (skipped o ausente) y relanzar el run"
                         " no la hace correr: la salida es un commit nuevo, otra versión." % ", ".join(sin_correr)]
-            if fallidos:
+            if fallidos or (sin_correr and hay_fallido):
                 out.append("  y después volvé a disparar el workflow.")
     if "ilegible" in clases:
         out += ["", "Lo que no se puede leer no cuenta como probado."]
         if roto_en_s:
             out += ["  El .github/local-gate.json del árbol de S no se puede leer: S no cambia, por eso los comandos de"
                     " arriba lo sacan en un commit propio antes de correr el gate."]
-        out += ["  Si es la rama atestacion/<S>: se borra y se rehace (arriba). Si es origin/master: arreglalo ahí o, en un"
-                " clon shallow, `git fetch --unshallow origin`; después volvé a disparar."]
+        out += ["  Si es la rama atestacion/<S>: se borra y se rehace con los comandos de arriba (el primero la borra)."
+                " Si es origin/master: se arregla en master, aparte; no impide atestar S, la rama atestacion/<S> la prueba."]
     return out
 
 
@@ -1079,9 +1085,9 @@ def _agregar(ruta, texto):
         raise ErrorInterno("no se pudo escribir el resumen %s: %s" % (ruta, e.strerror or e))
 
 
-def _informar(res, s, a, run_id, jobs, rama):
+def _informar(res, s, a, run_id, jobs, rama, hay_fallido=False):
     todas = all(r["ok"] for r in res.values())
-    lineas = [] if todas else mensaje_negativa(res, s, getattr(a, "tag", None), run_id, jobs, rama)
+    lineas = [] if todas else mensaje_negativa(res, s, getattr(a, "tag", None), run_id, jobs, rama, hay_fallido)
     for l in lineas:
         print(l, file=sys.stderr)
     if getattr(a, "resumen", None):
@@ -1095,7 +1101,7 @@ def _negar_todo(motivo, s, clase, a):
 
 
 def _leer_jobs(ruta, s):
-    """({celda: conclusión}, run_id) del archivo de `jobs-del-run`; falla si no es del mismo S."""
+    """({celda: conclusión}, run_id, hay_fallido) del archivo de `jobs-del-run`; falla si no es del mismo S."""
     try:
         with open(ruta, "rb") as f:
             crudo = f.read(TOPE_DOC + 1)
@@ -1113,8 +1119,11 @@ def _leer_jobs(ruta, s):
     if s is not None and doc.get("sha") != s:
         raise EntradaInvalida("el archivo de jobs no es del sha %s (dice %s): los jobs de otro commit no prueban S" % (
             s[:12], _seguro(doc.get("sha"), 12)))
+    hay_fallido = doc.get("hay_fallido", False)
+    if not isinstance(hay_fallido, bool):
+        raise EntradaInvalida("el archivo de jobs trae un hay_fallido que no es booleano")
     run_id = doc.get("run_id")
-    return jobs, run_id if isinstance(run_id, int) and not isinstance(run_id, bool) else None
+    return jobs, run_id if isinstance(run_id, int) and not isinstance(run_id, bool) else None, hay_fallido
 
 
 def cmd_probada(a):
@@ -1126,7 +1135,7 @@ def cmd_probada(a):
     try:
         top = toplevel()
         if _texto(_git(top, "rev-parse", "--is-shallow-repository")).strip() != "false":
-            return _negar_todo("el clon es shallow: no se puede leer la historia para juzgar la descendencia de la rama", s, "entorno", a)
+            return _negar_todo("el clon es shallow: no se puede leer la historia para juzgar la descendencia de la rama (git fetch --unshallow origin)", s, "entorno", a)
         head = _texto(_git(top, "rev-parse", "--verify", "HEAD")).strip()
         if head != s:
             return _negar_todo("HEAD (%s) no es S (%s): la comprobación corre con el checkout de S" % (head[:12], s[:12]), s, "entorno", a)
@@ -1138,7 +1147,7 @@ def cmd_probada(a):
         if not _es_ancestro(top, s, tip):
             return _negar_todo("S no es ancestro de origin/master: el commit no llegó a master", s, "entorno", a)
         try:
-            jobs, run_id = _leer_jobs(a.jobs, s)
+            jobs, run_id, hay_fallido = _leer_jobs(a.jobs, s)
         except EntradaInvalida as e:
             return _negar_todo(str(e), s, "entorno", a)
         ctx = Contexto(ajeno_ok=True)
@@ -1149,14 +1158,14 @@ def cmd_probada(a):
         res = probada_para_release(ctx.digests, ctx.pins, fuentes_de(top, s, info), jobs)
     except ErrorInterno as e:
         return _negar_todo("no se puede leer el árbol de S: %s" % _una_linea(e)[:160], s, "entorno", a)
-    return _informar(res, s, a, run_id, jobs, info.get("rama"))
+    return _informar(res, s, a, run_id, jobs, info.get("rama"), hay_fallido)
 
 
 def cmd_probada_pr(a):
     """El modo del PR de release (`gate-final`): una sola fuente, el árbol del checkout; los jobs, de `needs`."""
     ctx = Contexto()
     s = _texto(_git(ctx.top, "rev-parse", "--verify", "HEAD")).strip()
-    jobs, _ = _leer_jobs(a.jobs, None)
+    jobs, _, _ = _leer_jobs(a.jobs, None)
     doc, estado, motivo = _atestacion_en(ctx.top, "HEAD")
     res = probada_para_release(ctx.digests, ctx.pins, [(FUENTE_ARBOL, doc, estado, motivo)], jobs)
     if a.resumen:
@@ -1300,25 +1309,36 @@ def cmd_jobs_del_run(a):
             raise Reintentar("todavía no hay un run push de %s para %s en master" % (CI_WORKFLOW, s[:12]))
         run = max(cand, key=lambda r: r["run_number"])
         rid = run["id"]
-        celdas = _jobs_de_celdas(
-            _paginar("repos/%s/actions/runs/%d/jobs?filter=latest" % (repo, rid), "jobs"), s)
+        todos = _paginar("repos/%s/actions/runs/%d/jobs?filter=latest" % (repo, rid), "jobs")
+        celdas = _jobs_de_celdas(todos, s)
+        hay_fallido = any(j["status"] == "completed" and j["conclusion"] in CONCL_RELANZABLES for j in todos)
     except LecturaRota as e:
         raise Reintentar("la API no se pudo leer: %s" % e)
-    salida = "Si el job quedó colgado, cancelalo (`gh run cancel %d`) o relanzalo (`gh run rerun %d --failed`)." % (rid, rid)
+    if run["status"] == "completed":
+        rerun = "`gh run rerun %d --failed`" % rid
+    else:
+        rerun = "esperá a que el run termine (o cancelalo con `gh run cancel %d`) y después `gh run rerun %d --failed`" % (rid, rid)
+    salida = ("Esperá a que el run termine; si quedó colgado, cancelalo (`gh run cancel %d`) y después relanzá lo fallido "
+              "(`gh run rerun %d --failed`: GitHub lo rechaza con el run en curso)." % (rid, rid))
     for c in CELDAS:
         if c in celdas and celdas[c][0] == "completed":
             concl = celdas[c][1]
             if (c in LINUX and concl != "success") or (c not in LINUX and concl not in NEUTRAS):
                 if concl in CONCL_RELANZABLES:
                     raise Definitiva("la celda %s terminó en %s en el run %d: no sale verde sin relanzarla. "
-                                     "Para relanzarla: `gh run rerun %d --failed`." % (c, _concl(concl), rid, rid))
+                                     "Para relanzarla: %s." % (c, _concl(concl), rid, rerun))
+                if hay_fallido:
+                    raise Definitiva("la celda %s terminó en %s en el run %d: quedó sin correr porque un job del que depende "
+                                     "falló o se canceló. Para relanzarlo con sus dependientes: %s." % (
+                                         c, _concl(concl), rid, rerun))
                 raise Definitiva("la celda %s terminó en %s en el run %d: ese commit no la corrió en el CI y relanzar el "
                                  "run no la hace correr. La salida es un commit nuevo, otra versión." % (c, _concl(concl), rid))
     faltan = [c for c in CELDAS if c not in celdas or celdas[c][0] != "completed"]
     if faltan and run["status"] != "completed":
         raise Reintentar("todavía no terminaron: %s (run %d). %s" % (", ".join(faltan), rid, salida))
     _escribir_json_atomico(a.salida, {"sha": s, "run_id": rid, "run_number": run["run_number"],
-                                      "jobs": {c: celdas[c][1] for c in CELDAS if c in celdas}})
+                                      "jobs": {c: celdas[c][1] for c in CELDAS if c in celdas},
+                                      "hay_fallido": hay_fallido})
     return "run %d de %s: %d de 8 celdas con job\n" % (rid, CI_WORKFLOW, len(celdas)), 0
 
 
@@ -1454,7 +1474,7 @@ def _parser():
     s.add_argument("--jobs", required=True, metavar="ARCHIVO", help="JSON {jobs: {celda: resultado}}")
     s.add_argument("--resumen", metavar="ARCHIVO")
     s = nuevo("jobs-del-run", "lee por `gh` el run push de %s de S y deja el JSON {sha, run_id, run_number, jobs: "
-                              "{celda: conclusión}}; rc 0 terminó, 10 todavía no o la API no se pudo leer (reintentar), "
+                              "{celda: conclusión}, hay_fallido}; rc 0 terminó, 10 todavía no o la API no se pudo leer (reintentar), "
                               "11 negativa definitiva" % CI_WORKFLOW)
     s.add_argument("--sha", required=True, help="el commit S (40 hexadecimales en minúscula)")
     s.add_argument("--salida", required=True, metavar="ARCHIVO", help="dónde dejar el JSON (se escribe entero o no se escribe)")
