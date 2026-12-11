@@ -118,7 +118,7 @@ MUTANTES = [
      S_("test_resumen_que_no_se_puede_escribir_es_rc_3") + V_("test_resumen_imposible_de_escribir_es_rc_3")),
     # --- saneo (AC-074.8)
     ("saneo", "los controles y todo lo imprimible pasan",
-     [("c.isalnum() or c in PERMITIDOS", "c.isalnum() or c in PERMITIDOS or c.isprintable()")],
+     [("c.isalnum() or c in permitidos", "c.isalnum() or c in permitidos or c.isprintable()")],
      N_("test_una_sola_linea_y_sin_nada_activo")),
     ("saneo", "se permite la barra vertical (cierra la celda)",
      [('PERMITIDOS = " -_./,+="', 'PERMITIDOS = " -_./,+=|"')],
@@ -312,7 +312,7 @@ MUTANTES = [
      [("    except (OSError, subprocess.SubprocessError):\n        return", "    except FileNotFoundError:\n        return")],
      V_("test_techo_de_la_atestacion_es_no_se_sabe")),
     ("atestación", "el verificador no tiene techo",
-     [("stdin=subprocess.DEVNULL, timeout=techo)", "stdin=subprocess.DEVNULL)")],
+     [('"verificar", celda], capture_output=True,\n                           stdin=subprocess.DEVNULL, timeout=techo)', '"verificar", celda], capture_output=True,\n                           stdin=subprocess.DEVNULL)')],
      V_("test_techo_de_la_atestacion_es_no_se_sabe")),
     ("atestación", "el techo del verificador es de 120 s",
      [("TECHO_ATESTACION = 60", "TECHO_ATESTACION = 120")],

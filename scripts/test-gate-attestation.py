@@ -2678,6 +2678,14 @@ class TestJobsDelRun(unittest.TestCase):
             self.assertNotIn("Traceback", err)
             self.assertFalse(os.path.exists(self.salida), nombre)
 
+    def test_mas_items_que_el_total_count_se_dice_y_es_reintentar(self):
+        # AC-074.11. Bug: aceptar una lectura que contradice su propio total_count (la API cambió entre páginas).
+        servir_run(self.api, run_d(), ocho_jobs(), total=5)
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertIn("más items", err)
+        self.assertFalse(os.path.exists(self.salida))
+
     def test_paginado_incompleto_es_reintentar_aunque_la_primera_pagina_traiga_las_ocho(self):
         # AC-074.11. Bug: ignorar total_count: 100 jobs de 101 leídos, y justo el que falta es la celda roja.
         filler = [job_d("x%d" % i, id=1000 + i) for i in range(92)]
@@ -2916,8 +2924,10 @@ class TestPrDeRelease(unittest.TestCase):
     def test_sin_el_repo_en_el_entorno_es_negativa(self):
         # AC-074.10. Bug: adivinar el repo (de un remoto o de `gh repo view`) y consultar otro.
         self.servir()
-        rc, out, _ = cli_api(self.api, "pr-de-release", env={"GITHUB_REPOSITORY": "no es un repo"})
-        self.assertEqual((rc, out), (1, ""))
+        for malo in ("no es un repo", "", "a/b/c", "../x", "dueño/repo con espacio"):
+            rc, out, _ = cli_api(self.api, "pr-de-release", env={"GITHUB_REPOSITORY": malo})
+            self.assertEqual((rc, out), (1, ""), malo)
+        self.assertEqual(self.api.llamadas(), [])
 
     def test_la_salida_es_apta_para_github_output(self):
         # AC-074.10. Bug: un valor con salto de línea inyecta otra clave en $GITHUB_OUTPUT.

@@ -1153,7 +1153,7 @@ def cmd_probada_pr(a):
 CI_WORKFLOW = "ci.yml"
 RAMA_RELEASE = "release-please--branches--master"
 LABEL_PENDING = "autorelease: pending"
-RX_REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
+RX_REPO = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9_.-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}")
 POR_PAGINA = 100
 TOPE_PAGINAS = 100
 RC_REINTENTAR = 10
