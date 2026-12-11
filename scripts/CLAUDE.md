@@ -25,7 +25,7 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   son la suite, el bloque de 32 bits y `check-time-dependence.sh`; la de `gate_guardrails` es
   `check-no-ui-in-library.sh` (Gradle, JDK, SDK y NDK: vive en `build`). Lo exige `test-gate-final.py` (AC-074.14).
 - Lo que decide o informa (`affected-gates.py`, `gate-final.py`, `gate-attestation.py verificar`) corre con `python3 -I`:
-  un `scripts/glob.py` o `json.py` agregado por el PR tapa la stdlib y la guarda no lo ve. `gate-final.py` también
+  un `glob.py` o `json.py` agregado en scripts/ por el PR tapa la stdlib y la guarda no lo ve. `gate-final.py` también
   lanza el verificador con `-I`. El sha de `actions/checkout` vive sólo en `ci.yml`; tests y mutantes lo leen de ahí.
 - `windows-cross` pasa el script por stdin (`bash -s`): `gate.sh` va con `< /dev/null` y, sin la línea final
   `WMA_RC=n` en el log, el paso es rojo aunque docker salga 0.
