@@ -556,7 +556,7 @@ MUTANTES = [
      [JR + "test_paginado_incompleto_es_reintentar_aunque_la_primera_pagina_traiga_las_ocho"]),
     ("jobs-del-run", "más items que total_count se aceptan",
      [("            if len(items) > total:", "            if False:")],
-     [JR + "test_api_que_no_contesta_es_reintentar_y_nunca_un_archivo"]),
+     [JR + "test_mas_items_que_el_total_count_se_dice_y_es_reintentar"]),
     ("jobs-del-run", "total_count de cualquier tipo",
      [('            if not isinstance(d, dict) or not isinstance(d.get(clave), list) or not isinstance(d.get("total_count"), int) \\\n                    or isinstance(d.get("total_count"), bool):',
        '            if not isinstance(d, dict) or not isinstance(d.get(clave), list):')],
