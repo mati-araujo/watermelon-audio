@@ -79,9 +79,10 @@ jobs:
         run: bash scripts/ci-select-xcode.sh
 
       - name: Verify tag matches Gradle version
+        env:
+          TAG_VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
           GRADLE_VERSION="$(grep '^version=' gradle.properties | cut -d= -f2-)"
-          TAG_VERSION="${{ steps.version.outputs.VERSION }}"
           if [ "$GRADLE_VERSION" != "$TAG_VERSION" ]; then
             echo "Tag version ($TAG_VERSION) does not match gradle.properties version ($GRADLE_VERSION)." >&2
             exit 1
