@@ -2373,5 +2373,691 @@ class TestProbadaSubcomando(unittest.TestCase):
         self.assertTrue(filas["build"]["ok"])
 
 
+# ============================================================================
+# REQ-074 S4, la lectura de la API (4.4 y 4.5): `jobs-del-run`, `pr-de-release`, `tag-apunta` y `wait-for-ci.sh`.
+# Un `gh` de mentira en el PATH sirve respuestas grabadas: ningún test toca la red. El fake sólo conoce GET.
+# ============================================================================
+REPO_API = "mati-araujo/watermelon-audio"
+ESPERA = os.environ.get("WAIT_FOR_CI") or os.path.join(AQUI, "wait-for-ci.sh")
+RC_REINTENTAR, RC_DEFINITIVA = 10, 11
+
+# Respuestas reales de la API de GitHub (GET), recortadas a los campos que lee el script.
+JOBS_2_28_0 = [
+    {'id': 124424117593, 'name': 'changes', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158444, 'name': 'cpp-tests-tsan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158452, 'name': 'build', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158533, 'name': 'cpp-tests-macos', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158548, 'name': 'cpp-tests', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158590, 'name': 'cpp-tests-asan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158598, 'name': 'ios', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+]
+JOBS_CANCELADO = [
+    {'id': 149585047680, 'name': 'changes', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114426, 'name': 'cpp-tests', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114431, 'name': 'ios', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114464, 'name': 'cpp-tests-asan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114480, 'name': 'build', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114521, 'name': 'cpp-tests-tsan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114564, 'name': 'cpp-tests-macos', 'status': 'completed', 'conclusion': 'cancelled', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+]
+JOBS_COMPLETO = [
+    {'id': 150029864724, 'name': 'lints', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029865509, 'name': 'changes', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982864, 'name': 'cpp-tests-asan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982935, 'name': 'ios', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982960, 'name': 'cpp-tests', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982968, 'name': 'build', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982985, 'name': 'windows-cross', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029983034, 'name': 'cpp-tests-macos', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029983990, 'name': 'cpp-tests-tsan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150043231240, 'name': 'gate-final', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+]
+JOBS_RELANZADO = [
+    {'id': 123565000958, 'name': 'cpp-tests-macos', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565001180, 'name': 'ios', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565001915, 'name': 'changes', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565003041, 'name': 'build', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565004336, 'name': 'cpp-tests', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565059768, 'name': 'cpp-tests-tsan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565076761, 'name': 'cpp-tests-asan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+]
+RUN_2_28_0 = {'id': 41162893826, 'run_number': 891, 'run_attempt': 1, 'event': 'push', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'head_branch': 'master', 'status': 'completed', 'conclusion': 'success'}
+RUN_CANCELADO = {'id': 48667669045, 'run_number': 979, 'run_attempt': 1, 'event': 'push', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'head_branch': 'master', 'status': 'completed', 'conclusion': 'failure'}
+RUN_COMPLETO = {'id': 48798479593, 'run_number': 981, 'run_attempt': 1, 'event': 'push', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'head_branch': 'master', 'status': 'completed', 'conclusion': 'success'}
+RUN_RELANZADO = {'id': 40902822699, 'run_number': 885, 'run_attempt': 3, 'event': 'pull_request', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'head_branch': 'release-please--branches--master', 'status': 'completed', 'conclusion': 'success'}
+PULL_416 = {'number': 416, 'merged_at': '2026-10-29T16:10:06Z', 'merge_commit_sha': '314519667fff8c5a8a121b20ca91fa7af855f564', 'base': {'ref': 'master'}, 'head': {'ref': 'release-please--branches--master', 'repo': {'full_name': 'mati-araujo/watermelon-audio'}}, 'labels': [{'name': 'autorelease: tagged'}]}
+PULL_418 = {'number': 418, 'merged_at': '2026-10-31T03:06:16Z', 'merge_commit_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'base': {'ref': 'master'}, 'head': {'ref': 'release-please--branches--master', 'repo': {'full_name': 'mati-araujo/watermelon-audio'}}, 'labels': [{'name': 'autorelease: tagged'}]}
+
+
+FAKE_GH = r'''#!%s
+import json, os, sys, urllib.parse
+args = sys.argv[1:]
+ruta = os.environ["FAKE_GH"]
+with open(ruta + ".log", "a") as f:
+    f.write(json.dumps(args) + "\n")
+u = urllib.parse.urlsplit(args[-1])
+clave = u.path + ("?" + "&".join(sorted(u.query.split("&"))) if u.query else "")
+with open(ruta) as f:
+    tabla = json.load(f)
+r = tabla.get(clave)
+if r is None:
+    sys.stderr.write("gh: Not Found (HTTP 404)\n")
+    sys.exit(1)
+if isinstance(r, list):
+    est = ruta + ".estado"
+    try:
+        with open(est) as f:
+            n = json.load(f)
+    except OSError:
+        n = {}
+    i = n.get(clave, 0)
+    n[clave] = i + 1
+    with open(est, "w") as f:
+        json.dump(n, f)
+    r = r[min(i, len(r) - 1)]
+if r.get("rc", 0) != 0:
+    sys.stderr.write(r.get("stderr", "gh: error\n"))
+    sys.exit(r["rc"])
+sys.stdout.write(r["crudo"] if "crudo" in r else json.dumps(r["cuerpo"]))
+''' % sys.executable
+
+
+def clave_api(endpoint):
+    import urllib.parse
+    u = urllib.parse.urlsplit(endpoint)
+    return u.path + ("?" + "&".join(sorted(u.query.split("&"))) if u.query else "")
+
+
+def ep_runs(s, pagina=1):
+    return "repos/%s/actions/workflows/ci.yml/runs?head_sha=%s&event=push&per_page=100&page=%d" % (REPO_API, s, pagina)
+
+
+def ep_jobs(run_id, pagina=1):
+    return "repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d" % (REPO_API, run_id, pagina)
+
+
+def ep_pulls(pagina=1):
+    return "repos/%s/pulls?state=closed&base=master&sort=created&direction=asc&per_page=100&page=%d" % (REPO_API, pagina)
+
+
+def ep_tag(tag):
+    return "repos/%s/git/ref/tags/%s" % (REPO_API, tag)
+
+
+def ep_tag_obj(sha):
+    return "repos/%s/git/tags/%s" % (REPO_API, sha)
+
+
+class Api:
+    """Un directorio con un `gh` de mentira, su tabla de respuestas y el registro de sus llamadas."""
+
+    def __init__(self, test):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="wma-gate-api."))
+        test.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        gh = os.path.join(self.bin, "gh")
+        with open(gh, "w") as f:
+            f.write(FAKE_GH)
+        os.chmod(gh, 0o755)
+        self.ruta = os.path.join(self.tmp, "tabla.json")
+        self.tabla = {}
+
+    def poner(self, endpoint, cuerpo=None, **kw):
+        self.tabla[clave_api(endpoint)] = kw if cuerpo is None else {"cuerpo": cuerpo}
+
+    def secuencia(self, endpoint, *respuestas):
+        self.tabla[clave_api(endpoint)] = [kw if "rc" in kw or "crudo" in kw else {"cuerpo": kw} for kw in respuestas]
+
+    def env(self, **extra):
+        with open(self.ruta, "w") as f:
+            json.dump(self.tabla, f)
+        e = {"PATH": self.bin + os.pathsep + os.environ.get("PATH", ""), "FAKE_GH": self.ruta,
+             "GITHUB_REPOSITORY": REPO_API}
+        e.update(extra)
+        return _env(e)
+
+    def llamadas(self):
+        try:
+            with open(self.ruta + ".log") as f:
+                return [json.loads(l) for l in f if l.strip()]
+        except OSError:
+            return []
+
+    def solo_get(self, test):
+        for args in self.llamadas():
+            test.assertEqual(args[:3], ["api", "--method", "GET"], args)
+            for malo in ("-X", "-f", "-F", "--field", "--raw-field", "--input", "POST", "PUT", "PATCH", "DELETE"):
+                test.assertNotIn(malo, args)
+
+
+def cli_api(api, *args, cwd=None, env=None):
+    p = subprocess.run([sys.executable, "-I", SCRIPT, *args], cwd=cwd or api.tmp, env=api.env(**(env or {})),
+                       capture_output=True, text=True, timeout=120)
+    return p.returncode, p.stdout, p.stderr
+
+
+SHA_A = "ab" * 20
+SHA_B = "cd" * 20
+
+
+def run_d(id=900, numero=1, sha=SHA_A, rama="master", evento="push", status="completed", conclusion="success"):
+    return {"id": id, "run_number": numero, "run_attempt": 1, "event": evento, "head_sha": sha, "head_branch": rama,
+            "status": status, "conclusion": conclusion}
+
+
+def job_d(nombre, concl="success", status="completed", sha=SHA_A, id=None, run_id=900):
+    return {"id": id or (abs(hash(nombre)) % 10**9), "name": nombre, "status": status, "conclusion": concl,
+            "head_sha": sha, "run_id": run_id}
+
+
+def ocho_jobs(sha=SHA_A, run_id=900, **concl):
+    js = []
+    for c in OCHO:
+        k = c.replace("-", "_")
+        v = concl.get(k, "success")
+        js.append(job_d(c, v, "completed" if v is not None else "in_progress", sha, run_id=run_id))
+    return js
+
+
+def servir_run(api, run, jobs, total=None):
+    api.poner(ep_runs(run["head_sha"]), {"total_count": 1, "workflow_runs": [run]})
+    api.poner(ep_jobs(run["id"]), {"total_count": len(jobs) if total is None else total, "jobs": jobs})
+
+
+class TestJobsDelRun(unittest.TestCase):
+    def setUp(self):
+        self.api = Api(self)
+        self.salida = os.path.join(self.api.tmp, "jobs.json")
+
+    def correr(self, sha=SHA_A, env=None):
+        return cli_api(self.api, "jobs-del-run", "--sha=" + sha, "--salida", self.salida, env=env)
+
+    def escrito(self):
+        with open(self.salida, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_2_28_0_con_su_run_real_no_trae_lints_ni_windows_cross(self):
+        # AC-074.11. Bug: dar por presentes celdas que un commit anterior a REQ-074 nunca corrió (run 41162893826).
+        servir_run(self.api, RUN_2_28_0, JOBS_2_28_0)
+        rc, out, err = self.correr(RUN_2_28_0["head_sha"])
+        self.assertEqual(rc, 0, err)
+        d = self.escrito()
+        self.assertEqual((d["sha"], d["run_id"], d["run_number"]), (RUN_2_28_0["head_sha"], 41162893826, 891))
+        self.assertEqual(sorted(d["jobs"]), sorted(c for c in OCHO if c not in ("lints", "windows-cross")))
+        self.assertEqual(set(d["jobs"].values()), {"success"})
+        self.api.solo_get(self)
+
+    def test_un_cancelled_de_runner_se_informa_tal_cual(self):
+        # AC-074.11. Bug: normalizar cancelled a otra cosa: la función decide qué hacer con él (run 48667669045).
+        servir_run(self.api, RUN_CANCELADO, JOBS_CANCELADO)
+        rc, _, err = self.correr(RUN_CANCELADO["head_sha"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.escrito()["jobs"]["cpp-tests-macos"], "cancelled")
+
+    def test_un_run_completo_de_las_ocho_celdas(self):
+        # AC-074.11. Bug: perder una celda al traducir los nombres de job (run 48798479593).
+        servir_run(self.api, RUN_COMPLETO, JOBS_COMPLETO)
+        rc, _, err = self.correr(RUN_COMPLETO["head_sha"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(self.escrito()["jobs"]), sorted(OCHO))
+
+    def test_un_run_relanzado_con_steps_vacios_se_lee_igual(self):
+        # AC-074.11. Bug (D71): usar `steps` para saber qué corrió: en un relanzado vienen vacíos (intento 3 del run 885).
+        run = dict(RUN_RELANZADO, event="push", head_branch="master")
+        servir_run(self.api, run, JOBS_RELANZADO)
+        rc, _, err = self.correr(run["head_sha"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.escrito()["jobs"]["ios"], "success")
+
+    def test_no_mira_la_conclusion_del_run_entero(self):
+        # AC-074.11. Bug (D71): un run en `failure` por la sombra (gate-final) bloquea aunque las ocho celdas estén verdes.
+        servir_run(self.api, run_d(conclusion="failure"), ocho_jobs() + [job_d("gate-final", "failure")])
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        # y al revés: un run en success con una celda de Linux roja no sale
+        self.api = Api(self)
+        servir_run(self.api, run_d(conclusion="success"), ocho_jobs(cpp_tests_asan="failure"))
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+
+    def test_toma_el_run_de_mayor_run_number_de_push_en_master(self):
+        # AC-074.11. Bug: tomar el primero de la lista (un relanzamiento viejo) o un run de otra rama/evento.
+        viejo, nuevo = run_d(id=901, numero=3), run_d(id=902, numero=7)
+        otra_rama, otro_evento, otro_sha = (run_d(id=903, numero=9, rama="x"), run_d(id=904, numero=10, evento="pull_request"),
+                                            run_d(id=905, numero=11, sha=SHA_B))
+        self.api.poner(ep_runs(SHA_A), {"total_count": 5, "workflow_runs": [viejo, otra_rama, nuevo, otro_evento, otro_sha]})
+        self.api.poner(ep_jobs(901), {"total_count": 8, "jobs": ocho_jobs(run_id=901, lints="failure")})
+        self.api.poner(ep_jobs(902), {"total_count": 8, "jobs": ocho_jobs(run_id=902)})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.escrito()["run_id"], 902)
+
+    def test_sin_run_todavia_es_reintentar(self):
+        # AC-074.11. Bug: «no hay run» leído como negativa definitiva: el CI recién arranca cuando el tag aparece.
+        self.api.poner(ep_runs(SHA_A), {"total_count": 0, "workflow_runs": []})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertFalse(os.path.exists(self.salida))
+
+    def test_api_que_no_contesta_es_reintentar_y_nunca_un_archivo(self):
+        # AC-074.11. Bug: 403, JSON roto o paginado incompleto tomados por «terminó»: se publicaría con el run a medias.
+        casos = {
+            "403": lambda a: a.poner(ep_runs(SHA_A), rc=1, stderr="gh: Forbidden (HTTP 403)\n"),
+            "json roto": lambda a: a.poner(ep_runs(SHA_A), crudo="{roto"),
+            "no es objeto": lambda a: a.poner(ep_runs(SHA_A), crudo="[]"),
+            "sin workflow_runs": lambda a: a.poner(ep_runs(SHA_A), {"total_count": 1}),
+            "jobs 403": lambda a: (a.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]}),
+                                   a.poner(ep_jobs(900), rc=1, stderr="gh: Forbidden (HTTP 403)\n")),
+            "jobs json roto": lambda a: (a.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]}),
+                                         a.poner(ep_jobs(900), crudo="{roto")),
+        }
+        for nombre, armar in casos.items():
+            self.api = Api(self)
+            armar(self.api)
+            rc, _, err = self.correr()
+            self.assertEqual(rc, RC_REINTENTAR, (nombre, err))
+            self.assertNotIn("Traceback", err)
+            self.assertFalse(os.path.exists(self.salida), nombre)
+
+    def test_paginado_incompleto_es_reintentar_aunque_la_primera_pagina_traiga_las_ocho(self):
+        # AC-074.11. Bug: ignorar total_count: 100 jobs de 101 leídos, y justo el que falta es la celda roja.
+        filler = [job_d("x%d" % i, id=1000 + i) for i in range(92)]
+        pagina1 = ocho_jobs() + filler
+        self.api.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]})
+        self.api.poner(ep_jobs(900, 1), {"total_count": 101, "jobs": pagina1})
+        self.api.poner(ep_jobs(900, 2), {"total_count": 101, "jobs": []})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertFalse(os.path.exists(self.salida))
+        self.api.poner(ep_jobs(900, 2), {"total_count": 101, "jobs": [job_d("x93", id=2000)]})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+
+    def test_lee_todas_las_paginas_y_la_celda_en_la_segunda_cuenta(self):
+        # AC-074.11. Bug: leer sólo la primera página: una celda que cae en la segunda figura ausente.
+        filler = [job_d("x%d" % i, id=1000 + i) for i in range(96)]
+        js = ocho_jobs()
+        self.api.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d(status="in_progress", conclusion=None)]})
+        self.api.poner(ep_jobs(900, 1), {"total_count": 104, "jobs": filler + js[:4]})
+        self.api.poner(ep_jobs(900, 2), {"total_count": 104, "jobs": js[4:]})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(self.escrito()["jobs"]), sorted(OCHO))
+
+    def test_jobs_de_otro_sha_duplicados_o_sin_campos_son_negativa_definitiva(self):
+        # AC-074.11. Bug: aceptar un job de otro commit (un relanzado mezclado), dos «build» o un job sin nombre.
+        base = ocho_jobs()
+        casos = {
+            "otro sha": base[:-1] + [job_d("ios", sha=SHA_B)],
+            "duplicado": base + [job_d("build", id=77)],
+            "sin nombre": base + [{"id": 5, "status": "completed", "conclusion": "success", "head_sha": SHA_A}],
+            "sin head_sha": base + [{"id": 5, "name": "changes", "status": "completed", "conclusion": "success"}],
+            "sin status": base + [{"id": 5, "name": "changes", "conclusion": "success", "head_sha": SHA_A}],
+            "completado sin conclusion": base[:-1] + [{"id": 5, "name": "ios", "status": "completed", "head_sha": SHA_A}],
+        }
+        for nombre, jobs in casos.items():
+            self.api = Api(self)
+            servir_run(self.api, run_d(), jobs)
+            rc, _, err = self.correr()
+            self.assertEqual(rc, RC_DEFINITIVA, (nombre, err))
+            self.assertFalse(os.path.exists(self.salida), nombre)
+
+    def test_termina_con_las_ocho_completas_aunque_el_run_siga_corriendo(self):
+        # AC-074.11. Bug: esperar a gate-final (en sombra, no es celda): el publish esperaría por un job que no decide.
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs() + [job_d("gate-final", None, "in_progress")])
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+
+    def test_una_celda_que_no_termino_con_el_run_en_curso_es_reintentar_y_se_nombra(self):
+        # AC-074.11. Bug: dar por terminado lo que no terminó (una ausencia sólo es definitiva con el run completed).
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(ios=None)[:7])
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertIn("ios", err)
+        self.assertFalse(os.path.exists(self.salida))
+        self.api = Api(self)
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(ios=None))
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertIn("ios", err)
+
+    def test_una_celda_ausente_con_el_run_completo_es_definitiva_y_se_escribe(self):
+        # AC-074.11. Bug: esperar para siempre una celda que el run ya no va a correr: es lo que pasa con 2.28.0.
+        servir_run(self.api, run_d(), [j for j in ocho_jobs() if j["name"] != "lints"])
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("lints", self.escrito()["jobs"])
+
+    def test_corta_antes_si_una_de_linux_termino_en_algo_distinto_de_success(self):
+        # AC-074.11. Bug: esperar 45 min a que termine un run que ya no puede salir verde.
+        for concl in ("failure", "cancelled", "skipped", "timed_out"):
+            self.api = Api(self)
+            js = ocho_jobs(cpp_tests_tsan=concl)
+            js = [j for j in js if j["name"] != "ios"] + [job_d("ios", None, "in_progress")]
+            servir_run(self.api, run_d(status="in_progress", conclusion=None), js)
+            rc, _, err = self.correr()
+            self.assertEqual(rc, RC_DEFINITIVA, (concl, err))
+            self.assertIn("cpp-tests-tsan", err)
+            self.assertIn("gh run rerun", err)
+
+    def test_corta_antes_si_una_celda_local_dio_failure_pero_no_por_un_cancelled(self):
+        # AC-074.11. Bug: cortar por un cancelled de falta de runner (PR 455): la atestación puede cubrirlo.
+        js = [j for j in ocho_jobs(build="failure") if j["name"] != "ios"] + [job_d("ios", None, "in_progress")]
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), js)
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+        self.assertIn("build", err)
+        self.api = Api(self)
+        js = [j for j in ocho_jobs(cpp_tests_macos="cancelled") if j["name"] != "ios"] + [job_d("ios", None, "in_progress")]
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), js)
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+
+    def test_el_workflow_es_una_constante_sin_variable_de_entorno(self):
+        # AC-074.11. Bug (D73): CI_WORKFLOW_FILE redirigía la espera a otro workflow que dé verde.
+        servir_run(self.api, run_d(), ocho_jobs())
+        rc, _, err = self.correr(env={"CI_WORKFLOW_FILE": "otro.yml", "CI_WORKFLOW": "otro.yml"})
+        self.assertEqual(rc, 0, err)
+        for args in self.api.llamadas():
+            self.assertIn("/workflows/ci.yml/", args[-1])
+
+    def test_los_rc_de_reintento_y_de_negativa_no_se_confunden_con_traceback_ni_uso(self):
+        # AC-074.11. Bug: el reintento con el rc 1 de un traceback o el 2 de argparse: wait-for-ci.sh no podría distinguirlos.
+        self.assertNotIn(RC_REINTENTAR, (0, 1, 2, 3))
+        self.assertNotIn(RC_DEFINITIVA, (0, 1, 2, 3, RC_REINTENTAR))
+        rc, _, _ = cli_api(self.api, "jobs-del-run", "--sha=" + SHA_A)
+        self.assertEqual(rc, 2)
+        rc, _, _ = cli_api(self.api, "jobs-del-run", "--sha=HEAD", "--salida", self.salida)
+        self.assertEqual(rc, 2)
+
+    def test_la_salida_se_escribe_entera_o_no_se_escribe(self):
+        # AC-074.11. Bug: un archivo a medias que el lector toma por válido.
+        with open(self.salida, "w") as f:
+            f.write("viejo")
+        self.api.poner(ep_runs(SHA_A), {"total_count": 0, "workflow_runs": []})
+        self.correr()
+        with open(self.salida) as f:
+            self.assertEqual(f.read(), "viejo")
+        servir_run(self.api, run_d(), ocho_jobs())
+        self.assertEqual(self.correr()[0], 0)
+        self.assertEqual(self.escrito()["sha"], SHA_A)
+
+
+def pr_d(numero, merged="2026-12-01T10:00:00Z", label="autorelease: pending", sha=SHA_A, base="master",
+         head="release-please--branches--master", repo=REPO_API):
+    return {"number": numero, "merged_at": merged, "merge_commit_sha": sha, "base": {"ref": base},
+            "head": {"ref": head, "repo": {"full_name": repo} if repo else None}, "labels": [{"name": label}] if label else []}
+
+
+class TestPrDeRelease(unittest.TestCase):
+    def setUp(self):
+        self.api = Api(self)
+
+    def correr(self):
+        return cli_api(self.api, "pr-de-release")
+
+    def servir(self, *prs, pagina=1):
+        self.api.poner(ep_pulls(pagina), list(prs))
+
+    def salida(self, out):
+        d = dict(l.split("=", 1) for l in out.splitlines())
+        return d
+
+    def test_sin_ningun_pr_pending_es_sin_corte_con_rc_0(self):
+        # AC-074.10. Bug: «sin corte» tomado por error (el workflow seguiría con un sha vacío) o por un tag a crear.
+        self.servir(PULL_416, PULL_418)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.salida(out), {"corte": "false"})
+        self.api.solo_get(self)
+
+    def test_un_pr_pending_mergeado_da_su_merge_commit_sha(self):
+        # AC-074.10. Bug: tomar el head del PR o el HEAD de master en vez del commit de merge.
+        self.servir(PULL_416, pr_d(500, sha=SHA_B), PULL_418)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.salida(out), {"corte": "true", "sha": SHA_B, "pr": "500"})
+
+    def test_pr_cerrado_sin_mergear_con_la_label_no_cuenta(self):
+        # AC-074.10. Bug: contar los PR 139, 200 y 203 (cerrados sin mergear, con `autorelease: pending`): 0 cortes y no 3.
+        self.servir(pr_d(139, merged=None), pr_d(200, merged=None), pr_d(203, merged=None), pr_d(500, sha=SHA_B))
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.salida(out)["pr"], "500")
+        self.servir(pr_d(139, merged=None), pr_d(203, merged=None))
+        rc, out, err = self.correr()
+        self.assertEqual((rc, self.salida(out)), (0, {"corte": "false"}))
+
+    def test_dos_pr_pending_mergeados_son_negativa_con_sus_numeros(self):
+        # AC-074.10. Bug: tomar el último: dos cortes pendientes son una ambigüedad que decide un humano.
+        self.servir(pr_d(500, sha=SHA_A), pr_d(501, sha=SHA_B))
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 1)
+        self.assertIn("500", err)
+        self.assertIn("501", err)
+        self.assertNotIn("corte=true", out)
+        self.assertNotIn("sha=", out)
+
+    def test_la_label_es_exacta(self):
+        # AC-074.10. Bug: un contains: «autorelease: pending-algo» o con otra capitalización dispara un corte.
+        for label in ("autorelease: pending ", "Autorelease: pending", "autorelease:pending", "autorelease: tagged",
+                      "autorelease: pending-x", "pending"):
+            self.servir(pr_d(500, label=label))
+            rc, out, err = self.correr()
+            self.assertEqual((rc, self.salida(out)), (0, {"corte": "false"}), label)
+
+    def test_lee_todas_las_paginas_hasta_una_de_menos_de_100(self):
+        # AC-074.10. Bug: leer sólo la primera página: con más de 100 PR cerrados el pending de la segunda no aparece.
+        self.servir(*[pr_d(i, merged=None, label=None) for i in range(100)])
+        self.servir(pr_d(500, sha=SHA_B), pagina=2)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.salida(out)["pr"], "500")
+        self.assertEqual(len([a for a in self.api.llamadas() if "pulls" in a[-1]]), 2)
+
+    def test_un_pending_en_la_primera_pagina_y_otro_en_la_segunda_son_dos(self):
+        # AC-074.10. Bug: cortar la lectura al primer encontrado.
+        self.servir(pr_d(500, sha=SHA_A), *[pr_d(i, merged=None, label=None) for i in range(99)])
+        self.servir(pr_d(501, sha=SHA_B), pagina=2)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 1)
+        self.assertIn("501", err)
+
+    def test_un_pr_con_datos_que_no_son_de_este_repo_o_de_release_please_es_negativa(self):
+        # AC-074.10. Bug: tagear el commit de un PR de un fork o de otra base con la label puesta a mano.
+        for malo in (pr_d(500, sha="no-es-un-sha"), pr_d(500, sha=None), pr_d(500, sha=SHA_A.upper()), pr_d(500, base="otra"),
+                     pr_d(500, head="mi-rama"), pr_d(500, repo="otro/repo"), pr_d(500, repo=None)):
+            self.servir(malo)
+            rc, out, err = self.correr()
+            self.assertEqual(rc, 1, malo)
+            self.assertNotIn("corte=true", out)
+
+    def test_cualquier_lectura_rota_es_negativa_sin_salida(self):
+        # AC-074.10. Bug: una lectura rota tomada por «sin corte»: el release del día no se corta y nadie lo sabe.
+        casos = [dict(rc=1, stderr="gh: Forbidden (HTTP 403)\n"), dict(crudo="{roto"), dict(crudo="{}"),
+                 {"cuerpo": [{"number": 1}]}, {"cuerpo": ["x"]}, {"cuerpo": [dict(pr_d(5), labels=None)]},
+                 {"cuerpo": [dict(pr_d(5), merged_at=5)]}, {"cuerpo": [{"number": "x", "merged_at": None, "labels": []}]}]
+        for caso in casos:
+            self.api = Api(self)
+            self.api.tabla[clave_api(ep_pulls(1))] = caso
+            rc, out, err = self.correr()
+            self.assertEqual(rc, 1, caso)
+            self.assertEqual(out, "", caso)
+            self.assertNotIn("Traceback", err)
+
+    def test_la_segunda_pagina_que_falla_es_negativa(self):
+        # AC-074.10. Bug: un paginado a medias tomado por completo.
+        self.servir(*[pr_d(i, merged=None, label=None) for i in range(100)])
+        self.api.poner(ep_pulls(2), rc=1, stderr="gh: Forbidden (HTTP 403)\n")
+        rc, out, _ = self.correr()
+        self.assertEqual((rc, out), (1, ""))
+
+    def test_sin_el_repo_en_el_entorno_es_negativa(self):
+        # AC-074.10. Bug: adivinar el repo (de un remoto o de `gh repo view`) y consultar otro.
+        self.servir()
+        rc, out, _ = cli_api(self.api, "pr-de-release", env={"GITHUB_REPOSITORY": "no es un repo"})
+        self.assertEqual((rc, out), (1, ""))
+
+    def test_la_salida_es_apta_para_github_output(self):
+        # AC-074.10. Bug: un valor con salto de línea inyecta otra clave en $GITHUB_OUTPUT.
+        self.servir(pr_d(500, sha=SHA_B))
+        _, out, _ = self.correr()
+        for l in out.splitlines():
+            self.assertRegex(l, r"^(corte=(true|false)|sha=[0-9a-f]{40}|pr=[0-9]+)$")
+
+
+class TestTagApunta(unittest.TestCase):
+    def setUp(self):
+        self.api = Api(self)
+        self.r = Repo(self)
+        self.r.escribir("gradle.properties", "group=x\nversion=2.29.0\n")
+        self.r.commit("version")
+        self.s = self.r.git("rev-parse", "HEAD").strip()
+
+    def correr(self, tag="v2.29.0", sha=None):
+        return cli_api(self.api, "tag-apunta", "--tag=" + tag, "--sha=" + (sha or self.s), cwd=self.r.d)
+
+    def ref_liviana(self, tag, sha):
+        self.api.poner(ep_tag(tag), {"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": sha}})
+
+    def test_un_tag_liviano_sobre_S_con_la_version_del_gradle_pasa(self):
+        # AC-074.10. Bug: el caso feliz del corte: sin él nunca se llega al PR.
+        self.ref_liviana("v2.29.0", self.s)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.api.solo_get(self)
+
+    def test_un_tag_anotado_se_dereferencia_hasta_el_commit(self):
+        # AC-074.10. Bug: comparar el sha del objeto tag con S: un tag anotado correcto sería «otro sha».
+        obj = "ef" * 20
+        self.api.poner(ep_tag("v2.29.0"), {"ref": "refs/tags/v2.29.0", "object": {"type": "tag", "sha": obj}})
+        self.api.poner(ep_tag_obj(obj), {"sha": obj, "object": {"type": "commit", "sha": self.s}})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.api.poner(ep_tag_obj(obj), {"sha": obj, "object": {"type": "commit", "sha": SHA_B}})
+        self.assertEqual(self.correr()[0], 1)
+
+    def test_un_tag_en_otro_sha_es_negativa_con_los_comandos_para_borrarlo(self):
+        # AC-074.10. Bug: no comparar el sha: se publicaría lo que otro commit probó. La salida es borrar tag y release.
+        self.ref_liviana("v2.29.0", SHA_B)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 1)
+        self.assertIn("gh release delete v2.29.0", err)
+        self.assertIn("git push origin :refs/tags/v2.29.0", err)
+        self.assertIn(self.s[:12], err)
+
+    def test_el_tag_tiene_que_ser_v_mas_la_version_del_gradle_de_S(self):
+        # AC-074.10. Bug: tagear 2.30.0 sobre un commit que dice 2.29.0.
+        self.ref_liviana("v2.30.0", self.s)
+        rc, _, err = self.correr(tag="v2.30.0")
+        self.assertEqual(rc, 1)
+        self.assertIn("2.29.0", err)
+
+    def test_la_version_sale_de_S_aunque_el_checkout_sea_otro_commit(self):
+        # AC-074.10. Bug: leer el gradle.properties del disco cuando el cwd no es S.
+        self.r.escribir("gradle.properties", "version=9.9.9\n")
+        self.r.commit("otra version")
+        self.ref_liviana("v2.29.0", self.s)
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+
+    def test_una_respuesta_por_prefijo_o_de_otro_ref_no_vale(self):
+        # AC-074.10. Bug: la API puede devolver una lista por prefijo (v2.29 -> v2.29.0, v2.29.1): se toma el primero.
+        self.api.poner(ep_tag("v2.29.0"), [{"ref": "refs/tags/v2.29.0", "object": {"type": "commit", "sha": self.s}}])
+        self.assertEqual(self.correr()[0], 1)
+        self.api.poner(ep_tag("v2.29.0"), {"ref": "refs/tags/v2.29.0-rc1", "object": {"type": "commit", "sha": self.s}})
+        self.assertEqual(self.correr()[0], 1)
+
+    def test_api_rota_o_tag_inexistente_es_negativa(self):
+        # AC-074.10. Bug: un 404 o un 403 leídos como «no hay nada que comparar».
+        for caso in (dict(rc=1, stderr="gh: Not Found (HTTP 404)\n"), dict(crudo="{roto"), {"cuerpo": {"object": 1}},
+                     {"cuerpo": {"ref": "refs/tags/v2.29.0", "object": {"type": "blob", "sha": self.s}}},
+                     {"cuerpo": {"ref": "refs/tags/v2.29.0", "object": {"type": "commit", "sha": "x"}}}):
+            self.api = Api(self)
+            self.api.tabla[clave_api(ep_tag("v2.29.0"))] = caso
+            rc, _, err = self.correr()
+            self.assertEqual(rc, 1, caso)
+            self.assertNotIn("Traceback", err)
+
+    def test_un_nombre_de_tag_que_no_es_v_version_es_uso_incorrecto(self):
+        # AC-074.10. Bug: un tag con `..`, espacios o un guion inicial llega a la URL de la API.
+        for malo in ("2.29.0", "v", "v2.29.0/../x", "v2 29", "--help", "refs/tags/v2.29.0", ""):
+            rc, _, err = self.correr(tag=malo)
+            self.assertEqual(rc, 2, malo)
+            self.assertEqual(self.api.llamadas(), [])
+
+
+class TestEsperaCi(unittest.TestCase):
+    def setUp(self):
+        self.api = Api(self)
+        self.dir = os.path.join(self.api.tmp, "scripts")
+        os.makedirs(self.dir)
+        shutil.copy(ESPERA, os.path.join(self.dir, "wait-for-ci.sh"))
+        shutil.copy(SCRIPT, os.path.join(self.dir, "gate-attestation.py"))
+        self.salida = os.path.join(self.api.tmp, "jobs.json")
+
+    def correr(self, techo="60", env=None, args=None):
+        e = self.api.env(WAIT_CEILING_SECONDS=techo, WAIT_INTERVAL_SECONDS="0", **(env or {}))
+        a = args if args is not None else [SHA_A, self.salida]
+        p = subprocess.run(["bash", os.path.join(self.dir, "wait-for-ci.sh")] + a, env=e, capture_output=True, text=True,
+                           timeout=120, cwd=self.api.tmp)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_espera_y_sale_0_cuando_el_run_termina_dejando_el_json(self):
+        # AC-074.11. Bug: el bucle no reintenta un «todavía no» o no deja el archivo que lee `probada`.
+        self.api.secuencia(ep_runs(SHA_A), {"total_count": 0, "workflow_runs": []},
+                           {"total_count": 1, "workflow_runs": [run_d()]})
+        self.api.poner(ep_jobs(900), {"total_count": 8, "jobs": ocho_jobs()})
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, out + err)
+        with open(self.salida, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["sha"], SHA_A)
+        self.api.solo_get(self)
+
+    def test_techo_vencido_es_negativa_que_nombra_la_celda_y_la_salida(self):
+        # AC-074.11. Bug: un techo que vence sin decir qué faltaba ni cómo salir (cancelar o relanzar el job).
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(cpp_tests_macos=None))
+        rc, out, err = self.correr(techo="0")
+        self.assertEqual(rc, 1)
+        self.assertIn("cpp-tests-macos", err)
+        self.assertIn("gh run cancel 900", err)
+        self.assertIn("gh run rerun 900", err)
+        self.assertFalse(os.path.exists(self.salida))
+
+    def test_una_negativa_definitiva_sale_1_sin_seguir_esperando(self):
+        # AC-074.11. Bug: reintentar hasta el techo con una celda de Linux ya en failure.
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(cpp_tests_asan="failure"))
+        rc, out, err = self.correr(techo="3600")
+        self.assertEqual(rc, 1)
+        self.assertIn("cpp-tests-asan", err)
+        self.assertEqual(len([a for a in self.api.llamadas() if "/jobs" in a[-1]]), 1)
+
+    def test_un_rc_desconocido_es_negativa_y_no_reintento(self):
+        # AC-074.11. Bug: `*) sleep` ante un traceback (rc 3) o un 1: se espera 45 min un script roto.
+        for rc_falso in ("1", "2", "3", "7", "139"):
+            marca = os.path.join(self.api.tmp, "n-" + rc_falso)
+            with open(os.path.join(self.dir, "gate-attestation.py"), "w") as f:
+                f.write("import sys\nopen(%r, 'a').write('x')\nsys.exit(%s)\n" % (marca, rc_falso))
+            rc, out, err = self.correr(techo="3600")
+            self.assertEqual(rc, 1, rc_falso)
+            with open(marca) as f:
+                self.assertEqual(f.read(), "x", rc_falso)
+
+    def test_el_workflow_no_se_cambia_por_variable_de_entorno(self):
+        # AC-074.11. Bug (D73): CI_WORKFLOW_FILE apunta la espera a otro workflow.
+        servir_run(self.api, run_d(), ocho_jobs())
+        rc, out, err = self.correr(env={"CI_WORKFLOW_FILE": "otro.yml"})
+        self.assertEqual(rc, 0, out + err)
+        for args in self.api.llamadas():
+            self.assertNotIn("otro.yml", args[-1])
+
+    def test_sin_argumentos_es_uso_incorrecto(self):
+        # AC-074.11. Bug: esperar sin saber qué sha ni dónde dejar el JSON.
+        self.assertNotEqual(self.correr(args=[])[0], 0)
+        self.assertNotEqual(self.correr(args=[SHA_A])[0], 0)
+        self.assertEqual(self.api.llamadas(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
