@@ -8,8 +8,8 @@ name: Publish
 # 🔴 SIN ESCAPE (REQ-074 S4, AC-074.11). Ningun tag se publica sin que las ocho
 # celdas del CI esten «probadas para un release» sobre su commit, y no hay input,
 # variable ni nombre de rama que lo saltee: se niega ANTES de compilar nada, y la
-# negativa trae los comandos para salir (atestar el mismo contenido o relanzar el
-# job de Linux que falto). Son tres jobs:
+# negativa trae los comandos para salir (atestar el mismo contenido, relanzar el
+# job de Linux que fallo, o un commit nuevo si el CI no corrio esa celda). Son tres jobs:
 #   - `verificar` (ubuntu, `contents: read`): exige que lo disparado sea un TAG,
 #     espera al CI de su commit y corre `gate-attestation.py probada` y
 #     `tag-apunta`. Es el unico que decide.

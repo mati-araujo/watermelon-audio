@@ -74,8 +74,10 @@ jobs:
           salida="$(python3 -I scripts/gate-attestation.py pr-de-release)"
           printf '%s\n' "$salida" >> "$GITHUB_OUTPUT"
 
-      # El contenido de S no se ejecuta: corre el script de ESTE checkout, que sólo lee el
-      # arbol de S (el worktree) para decidir.
+      # Corre el script de ESTE checkout, pero lee el arbol de S (el worktree) y carga de
+      # ahi el filtro `scripts/affected-gates.py` para calcular los digests: algo de S SE
+      # EJECUTA. Por eso `probada` exige antes que S sea ancestro de origin/master, es
+      # decir, codigo que ya paso por master.
       - name: Las ocho celdas probadas para un release
         if: steps.pr.outputs.corte == 'true'
         env:
