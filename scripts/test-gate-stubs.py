@@ -2660,17 +2660,23 @@ class TestCierreDeRevision(BaseAtestacion):
         c.esperar(lambda: bool(c.colgados()))
         os.kill(p.pid, signal.SIGTERM)
         try:
-            p.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            self.fail("el gate no salió con la señal:\n" + c.salida_de(p)[-1500:])
+            try:
+                p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.fail("el gate no salió con la señal:\n" + c.salida_de(p)[-1500:])
+            salida = c.salida_de(p)
+            m = re.search(r"sólo se mata al hijo directo \(pid (\d+)\)", salida)
+            self.assertTrue(m, salida[-1500:])
+            # ANTES de matar al nieto colgado: muerto el nieto, el hijo directo puede terminar solo y la comprobación pasaría
+            # aunque el gate no lo hubiera matado.
+            try:
+                c.esperar(lambda: not ejecutando(int(m.group(1))), timeout=20)
+            except AssertionError:
+                self.fail("el hijo directo sobrevivió a la señal:\n" + salida[-1500:])
         finally:
             for pid in c.colgados():  # es nieto del gate: sin `ps` no se lo puede listar, y acá no tiene que quedar
                 if vivo(pid):
                     os.kill(pid, signal.SIGKILL)
-        salida = c.salida_de(p)
-        m = re.search(r"sólo se mata al hijo directo \(pid (\d+)\)", salida)
-        self.assertTrue(m, salida[-1500:])
-        self.assertFalse(ejecutando(int(m.group(1))), "el hijo directo sobrevivió a la señal")
 
     # ---- punto 9: lo que se dice de la atestación es lo que pasó
     def test_con_deriva_y_rojo_no_dice_que_se_atesto_igual_AC_074_4(self):
@@ -2795,6 +2801,13 @@ class TestPartida(unittest.TestCase):
         git("branch", "--quiet", "-D", "unica", cwd=origen)
         clonar(origen, clon)
         p = subprocess.run(["git", "symbolic-ref", "-q", "--short", "HEAD"], cwd=clon, capture_output=True, text=True)
+        self.assertEqual((0, "de-partida"), (p.returncode, p.stdout.strip()))
+
+
+    def test_la_base_de_los_casos_esta_en_una_rama_y_no_en_un_HEAD_suelto_AC_074_4(self):
+        # AC-074.4. Bug: el test de arriba prueba `clonar` aparte; si `base()` dejara de usarlo, o lo reemplazara por
+        # un `git clone` a secas, los casos que cambian de rama volverían a partir de un HEAD suelto sin que nada rompa.
+        p = subprocess.run(["git", "symbolic-ref", "-q", "--short", "HEAD"], cwd=base(), capture_output=True, text=True)
         self.assertEqual((0, "de-partida"), (p.returncode, p.stdout.strip()))
 
 
