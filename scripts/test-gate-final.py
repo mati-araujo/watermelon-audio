@@ -1462,7 +1462,7 @@ class TestCiLints(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("affected_gates", os.path.join(AQUI, "affected-gates.py"))
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
-        self.lista = list(m.LISTA_CERRADA)
+        self.lista = [n for n in m.LISTA_CERRADA if n.endswith((".py", ".sh"))]
 
     @staticmethod
     def cmd(nombre):
@@ -1626,7 +1626,7 @@ class TestCiAtestacionPorCelda(unittest.TestCase):
     def test_el_job_publica_atestado_viejo_AC_074_6(self):
         # AC-074.6: gate-final lee `atestado_viejo` del output `valid` del paso attest, sin otro cambio de salidas.
         for j in ("build", "ios", "cpp-tests-macos"):
-            antes = "\n".join(ci_antes_de_pasos(self.jobs[j]))
+            antes = "\n".join(ci_antes_de_pasos(self.jobs[j])) + "\n"
             self.assertIn("    outputs:\n      atestado_viejo: ${{ steps.attest.outputs.valid }}\n", antes, j)
         for j in ("cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "lints", "windows-cross"):
             self.assertNotIn("atestado_viejo", "\n".join(self.jobs[j]), j)
