@@ -118,7 +118,7 @@ MUTANTES = [
      S_("test_resumen_que_no_se_puede_escribir_es_rc_3") + V_("test_resumen_imposible_de_escribir_es_rc_3")),
     # --- saneo (AC-074.8)
     ("saneo", "los controles y todo lo imprimible pasan",
-     [("c.isalnum() or c in PERMITIDOS", "c.isalnum() or c in PERMITIDOS or c.isprintable()")],
+     [("c.isalnum() or c in permitidos", "c.isalnum() or c in permitidos or c.isprintable()")],
      N_("test_una_sola_linea_y_sin_nada_activo")),
     ("saneo", "se permite la barra vertical (cierra la celda)",
      [('PERMITIDOS = " -_./,+="', 'PERMITIDOS = " -_./,+=|"')],
@@ -312,7 +312,7 @@ MUTANTES = [
      [("    except (OSError, subprocess.SubprocessError):\n        return", "    except FileNotFoundError:\n        return")],
      V_("test_techo_de_la_atestacion_es_no_se_sabe")),
     ("atestación", "el verificador no tiene techo",
-     [("stdin=subprocess.DEVNULL, timeout=techo)", "stdin=subprocess.DEVNULL)")],
+     [('"verificar", celda], capture_output=True,\n                           stdin=subprocess.DEVNULL, timeout=techo)', '"verificar", celda], capture_output=True,\n                           stdin=subprocess.DEVNULL)')],
      V_("test_techo_de_la_atestacion_es_no_se_sabe")),
     ("atestación", "el techo del verificador es de 120 s",
      [("TECHO_ATESTACION = 60", "TECHO_ATESTACION = 120")],
@@ -720,10 +720,10 @@ MUTANTES_CI = [
        [("  lints:\n    runs-on: ubuntu-latest\n", "  lints:\n    runs-on: macos-latest\n")],
        L_("test_lints_corre_siempre")),
     ci("lints", "lints pierde su techo medido",
-       [("    timeout-minutes: 25  # peor medido: 4.7 min (contenedor", "    timeout-minutes: 25  # (contenedor")],
+       [("    timeout-minutes: 25  # peor medido: 8.7 min en el runner", "    timeout-minutes: 25  # 8.7 min en el runner")],
        L_("test_lints_corre_siempre")),
     ci("lints", "lints sin timeout",
-       [("    timeout-minutes: 25  # peor medido: 4.7 min (contenedor ubuntu:24.04, --cpus 4, 2026-12-10; los 37 pasos en rc 0; sin el checkout ni la preparación del runner, que no se midieron)\n", "")],
+       [("    timeout-minutes: 25  # peor medido: 8.7 min en el runner (run 48793944082, 2026-12-11); 4.7 min en el contenedor ubuntu:24.04 --cpus 4, sin checkout (2026-12-10)\n", "")],
        L_("test_lints_corre_siempre")),
     ci("lints", "cpp-tests pierde un lint",
        [(cmd_paso("Toda espera cruda en un test esta clasificada", "python3 scripts/check-test-waits.py") + "\n", "")],
@@ -760,7 +760,7 @@ MUTANTES_CI = [
        [("  windows-cross:\n    runs-on: ubuntu-latest\n", "  windows-cross:\n    runs-on: ubuntu-latest\n    continue-on-error: true\n")],
        W_("test_job_requerido_de_hoy_se_comporta_como_los_demas")),
     ci("windows-cross", "windows-cross sin techo",
-       [("    timeout-minutes: 30  # peor medido: 5.2 min el gate adentro (arm64, --cpus 4, 2026-12-10); la imagen y el runner no se midieron\n", "")],
+       [("    timeout-minutes: 30  # peor medido: 13.2 min en el runner (run 48793944082, 2026-12-11; 643 s de objetos, ~1.5 min de imagen); 5.2 min el gate adentro en arm64 --cpus 4 (2026-12-10)\n", "")],
        W_("test_job_requerido_de_hoy_se_comporta_como_los_demas")),
     ci("windows-cross", "la imagen no sale de build-image.sh",
        [("bash scripts/windows-cross/build-image.sh >", "docker build -t x . >")],
@@ -953,6 +953,48 @@ MUTANTES_CI = [
        F_("test_las_celdas_coinciden_con_las_claves_de_job", "test_needs_es_exactamente_el_resto_de_los_jobs")),
 ]
 MUTANTES += MUTANTES_CI
+
+# --- el PR de release informa «probada para un release» (AC-074.10): informa y no bloquea
+RE = "TestVeredictoRelease."
+
+
+def R_(*n): return [RE + x for x in n]
+
+
+MUTANTES_RELEASE = [
+    ("release", "informa también sin release=true",
+     [('    if salidas.get("filtro") == "decidido" and salidas.get("release") == "true":', "    if True:")],
+     R_("test_sin_release_o_sin_filtro_decidido_no_llama_a_la_funcion")),
+    ("release", "informa también con el filtro sin decidir",
+     [('    if salidas.get("filtro") == "decidido" and salidas.get("release") == "true":', '    if salidas.get("release") == "true":')],
+     R_("test_sin_release_o_sin_filtro_decidido_no_llama_a_la_funcion")),
+    ("release", "nunca informa",
+     [('    if salidas.get("filtro") == "decidido" and salidas.get("release") == "true":', "    if False:")],
+     R_("test_en_un_release_decidido_informa_con_la_funcion_y_sigue_en_sombra",
+        "test_en_push_tambien_informa")),
+    ("release", "un NO de la función cambia el rc del veredicto",
+     [('    return 1 if ev["contradicciones"] else 0', '    return 1 if ev["contradicciones"] or "| NO |" in md else 0')],
+     R_("test_el_rc_no_cambia_con_lo_que_diga_la_funcion")),
+    ("release", "no le pasa los jobs del PR a la función",
+     [('json.dump({"jobs": {c: r for c, r in resultados.items() if c in CELDAS}}, f)', 'json.dump({"jobs": {}}, f)')],
+     R_("test_le_pasa_a_la_funcion_los_resultados_de_los_jobs_del_pr")),
+    ("release", "una salida truncada se lee como las ocho probadas",
+     [('    if [f[0] for f in filas] != list(CELDAS) or any(len(f) != 5 or f[1] not in ("ok", "no") for f in filas):', "    if False:")],
+     R_("test_si_la_funcion_no_se_puede_leer_lo_dice_y_no_inventa_un_veredicto")),
+    ("release", "un rc de uso de la función se toma por veredicto",
+     [("    if p.returncode not in (0, 1):", "    if False:")],
+     R_("test_si_la_funcion_no_se_puede_leer_lo_dice_y_no_inventa_un_veredicto")),
+    ("release", "el motivo de la función llega sin sanear",
+     [('sanear_texto(f, 60), sanear_texto(m)) for c, ok, f, m in r]', 'f, m) for c, ok, f, m in r]')],
+     R_("test_lo_ajeno_se_sanea_en_el_resumen")),
+    ("release", "un `::` al inicio de línea sobrevive al saneo",
+     [('    return re.sub(r":{2,}", ":", sanear(valor, largo, PERMITIDOS_TEXTO))', "    return sanear(valor, largo, PERMITIDOS_TEXTO)")],
+     R_("test_lo_ajeno_se_sanea_en_el_resumen")),
+    ("release", "el saneo del motivo come la puntuación legible",
+     [("PERMITIDOS_TEXTO = PERMITIDOS + \":;()'\"", "PERMITIDOS_TEXTO = PERMITIDOS")],
+     R_("test_el_motivo_conserva_la_puntuacion_legible")),
+]
+MUTANTES += MUTANTES_RELEASE
 
 
 def cargar_tests():

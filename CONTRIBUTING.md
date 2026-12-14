@@ -69,20 +69,28 @@ subirla. La versión es la de `gradle.properties`, y NoisyPad tiene que pedir ex
 # 1. Prefijos de Conventional Commits en los cambios que van al release
 #    (feat:, fix:, perf:, build:, docs:, chore:). Qué tipo ve el consumidor: CLAUDE.md §Commits.
 
-# 2. Cuando decidas cortar una versión, disparar `Release Please` A MANO (workflow_dispatch).
-#    Desde el 2026-08-25 ya no corre en cada push a master. Mergear su PR actualiza
-#    CHANGELOG.md, .release-please-manifest.json y gradle.properties, pero NO publica.
+# 2. Cuando decidas cortar una versión, disparar `Release Please` A MANO desde master
+#    (workflow_dispatch). Abre o actualiza el PR de release; no publica.
 
-# 3. Disparar `Release Please` OTRA VEZ: ese segundo disparo crea el release y el tag vX.Y.Z.
-#    Es fácil olvidarlo; es idempotente, así que se puede volver a correr.
+# 3. Atestar el PR de release: en un worktree de su rama,
+#    `WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend`, commit `ci:` de
+#    .github/local-gate.json y push; esperar el CI y mergear. Si release-please reescribe la
+#    rama, la atestación se pierde y se repite.
 
-# 4. Publicar como tercer gesto: disparar `Publish` sobre ese tag. Espera el CI verde del
-#    commit (fail-closed); el input `saltear_espera_ci` es sólo para un rescate.
+# 4. Disparar `Release Please` OTRA VEZ: verifica que el merge commit está probado para un
+#    release (ocho celdas), crea el release y el tag vX.Y.Z. Es fácil olvidarlo; es idempotente.
 
-# 5. Subir la versión en NoisyPad
+# 5. Disparar `Publish` a mano sobre el tag (`gh workflow run publish.yml --ref vX.Y.Z`, o desde la
+#    UI): el tag lo crea release-please con el GITHUB_TOKEN y GitHub no encadena workflows, así que
+#    el push del tag no lo dispara (el trigger `push: tags` sólo cubre un tag empujado por una
+#    persona). Verifica lo mismo antes de publicar y no tiene vía de escape. Si se niega, la negativa
+#    trae los comandos (rama `atestacion/<sha>` para una celda local; relanzar el job fallido de Linux,
+#    o un commit nuevo si el CI no corrió esa celda).
+
+# 6. Subir la versión en NoisyPad
 #    En cada build.gradle.kts: "com.watermellonstudios:audio:<versión>" (coordenada KMP)
 
-# 6. Compilar y probar NoisyPad
+# 7. Compilar y probar NoisyPad
 cd ../NoisyPad
 ./gradlew assembleRelease
 ```

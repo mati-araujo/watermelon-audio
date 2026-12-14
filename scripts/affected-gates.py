@@ -436,7 +436,8 @@ AUDITORIA = {
     },
     "windows-cross": {
         # medido: 4 carpetas (desktop 248, dll 248, tests 536, tests-posix 555); deps 533, inputs 326
-        "carpetas": (("MinGW (objetos y DLL)", "build/windows-cross/*/*", 4, 150),),
+        # {prefijo}: el del toolchain que corrió en ESTA máquina (`_resolver_patron`); otro dejado en el mismo árbol no cuenta
+        "carpetas": (("MinGW (objetos y DLL)", "build/windows-cross/{prefijo}/*", 4, 150),),
         "minimos": {"ninja-deps": 320, "ninja-inputs": 190},
         "gradle": None,
         "traza": False,
@@ -550,10 +551,48 @@ def _rojo(tipo, detalle, **extra):
     return dict(extra, tipo=tipo, detalle=detalle)
 
 
+RX_DEFAULT_PREFIX = re.compile(r'^DEFAULT_PREFIX\s*=\s*"([^"]*)"\s*$', re.M)
+RX_PREFIJO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
+
+
+def prefijo_windows_cross(raiz):
+    """(carpeta, motivo): la carpeta de build/windows-cross del toolchain que corrió acá, derivada como lo hace
+    scripts/windows-cross/check.py (WMA_CROSS_PREFIX, o su DEFAULT_PREFIX; sin el guion final). Una sola fuente:
+    el default se lee de check.py y no se repite. Si no se puede determinar, (None, motivo): es rojo."""
+    if os.environ.get("WMA_CROSS_BUILD_DIR"):
+        return None, "WMA_CROSS_BUILD_DIR cambia el build dir y esta auditoría no sabe cuál es el propio"
+    prefijo = os.environ.get("WMA_CROSS_PREFIX")
+    if not prefijo:
+        try:
+            with open(os.path.join(raiz, "scripts", "windows-cross", "check.py"), encoding="utf-8") as f:
+                m = RX_DEFAULT_PREFIX.search(f.read())
+        except (OSError, UnicodeDecodeError) as e:
+            return None, "no se pudo leer DEFAULT_PREFIX de scripts/windows-cross/check.py: %s" % e
+        prefijo = m.group(1) if m else ""
+    carpeta = prefijo.rstrip("-")
+    if not RX_PREFIJO.fullmatch(carpeta):
+        return None, "el prefijo %r (WMA_CROSS_PREFIX o DEFAULT_PREFIX de check.py) no sirve de nombre de carpeta" % prefijo
+    return carpeta, None
+
+
+def _resolver_patron(patron, raiz):
+    """(patron, motivo): sustituye {prefijo} por el toolchain propio; sin {prefijo} el patrón queda igual."""
+    if "{prefijo}" not in patron:
+        return patron, None
+    carpeta, motivo = prefijo_windows_cross(raiz)
+    if carpeta is None:
+        return None, "no se pudo determinar el toolchain propio de windows-cross: %s" % motivo
+    return patron.replace("{prefijo}", carpeta), None
+
+
 def inventariar(celda, raiz, rastreados, sin_gradle):
     """(inventario, rojos, carpetas): inventario[fuente][carpeta] = rutas trackeadas."""
     spec, inv, rojos, carpetas = AUDITORIA[celda], {}, [], []
     for nombre, patron, min_dirs, _min in spec["carpetas"]:
+        patron, motivo = _resolver_patron(patron, raiz)
+        if patron is None:
+            rojos.append(_rojo("build dir ausente", "%s: %s" % (nombre, motivo), carpeta=nombre))
+            continue
         dirs = sorted(d for d in glob.glob(os.path.join(raiz, patron))
                       if os.path.isfile(os.path.join(d, "build.ninja")))
         if len(dirs) < min_dirs:
@@ -735,7 +774,8 @@ def auditar_celda(celda, raiz, rastreados, traza=None, sin_gradle=False, sin_tra
                                fuente=fuente))
     por_carpeta = {}
     for _nombre, patron, _n, minimo in spec["carpetas"]:
-        for d in carpetas:
+        patron, _motivo = _resolver_patron(patron, raiz)  # sin patrón ya hay un rojo, y `carpetas` no trae nada suyo
+        for d in carpetas if patron else ():
             rel = os.path.relpath(d, raiz)
             if not fnmatch.fnmatchcase(rel, patron):
                 continue

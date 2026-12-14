@@ -219,7 +219,8 @@ celdas, y quien consume lo trata como «todas».
 
 **La auditoría** (`--auditar CELDA|todas [--traza ARCHIVO | --sin-traza] [--sin-gradle]`) contrasta la tabla con
 los inputs reales de `build`, `ios`, `cpp-tests-macos` y `windows-cross`: `ninja -t deps|inputs` de sus build
-dirs, los inputs que Gradle mismo resuelve y la traza de la suite bajo `sandbox-exec`, que produce
+dirs (los de `windows-cross`, sólo bajo `build/windows-cross/<prefijo propio>/`: `WMA_CROSS_PREFIX` o el `DEFAULT_PREFIX` de
+`windows-cross/check.py` sin el guion final, y un prefijo que no se puede determinar es rojo), los inputs que Gradle mismo resuelve y la traza de la suite bajo `sandbox-exec`, que produce
 `--trazar --salida T -- bash scripts/run-cpp-tests.sh`. Da rc 1 si una celda usa una ruta que la tabla le
 excluye. Falla cerrado (build dir o `.ninja_deps` ausente, inventario vacío o bajo el mínimo, traza de otro
 árbol) y el resumen dice qué **no** cubre.
@@ -281,9 +282,57 @@ run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún ch
   contra repos descartables: diff de prosa, filtro roto tocado, base inexistente o adelantada, renombre y borrado
   del filtro, filtro con rc 3 o con salida vacía, ruta con salto de línea y salida de `gate-final` fuera de
   vocabulario. `mutate-gate-final.py` muta `ci.yml` (guarda por guarda) y exige rojo.
-- **`check-dep-pins.py` y `ci.yml`.** Tres claves: `ci-persist-credentials` (todo checkout, haya o no escritura),
-  `ci-pull-request-target` y `ci-inyeccion` (lista blanca, fail-closed: todo `${{` de `ci.yml` vive bajo un padre `env:`, `with:` u `outputs:` (`with:` no vale para `script:`) o en una clave `if:`, `group:` o `runs-on:`; adentro de un escalar —un `run: |`, aunque imite esas claves— o en cualquier otro sitio cuenta como un `run:` y sólo admite `github.event_name` y `github.sha`; un comentario fuera de todo escalar no se interpola; sólo el paso `filter` de `changes` está exceptuado). Que ningún job suba
-  de `contents: read` ya lo cubre `permissions`.
+- **`check-dep-pins.py` y los workflows.** Tres claves, sobre **todos** los workflows y no sólo `ci.yml` (cero
+  workflows es rojo): `ci-persist-credentials` (todo checkout, haya o no escritura), `ci-pull-request-target` y
+  `ci-inyeccion` (lista blanca, fail-closed). Todo `${{` vive bajo un padre `env:`, `with:`, `outputs:` o `concurrency:`
+  (`concurrency:` es un padre seguro) o en una clave `if:`, `group:` o `runs-on:`. `with:` no vale para `script`, `args`,
+  `entrypoint`, `command`, `cmd`, `run` ni `shell`; una expresión en `shell:` o en `BASH_ENV`, `ENV` y afines es rojo,
+  también bajo `env:`. Adentro de un escalar (un `run: |`, aunque imite esas claves) o en cualquier otro sitio cuenta
+  como un `run:` y sólo admite `github.event_name` y `github.sha`; un comentario fuera de todo escalar no se interpola.
+  El paso `filter` de `changes` en `ci.yml` es la única excepción, y exime sólo tres expresiones exactas
+  (`github.event.pull_request.{base,head}.sha` y `github.event.before`). No es un parser de YAML: es un recorrido
+  por indentación y lo que no entiende es rojo: anclas, alias, `<<:`, claves entre comillas, un `$` o `{` armado por
+  escape o por continuación de línea, y los saltos U+2028, U+2029 y U+0085. Que ningún job suba de `contents: read`
+  ya lo cubre `permissions`.
+
+## El release: «probada para un release» (REQ-074 S4)
+
+Antes de crear el tag y antes de publicar hay que probar que el commit S (el merge commit del PR de release, o el que
+apunta el tag) está probado en las ocho celdas. Es **una** función pura, `probada_para_release`
+(`gate-attestation.py`), que usan el corte, el publish, `gate-final` y `--estado`: no lee git ni red, sus fuentes de
+atestación le llegan ya leídas. La definición normativa está en la spec; el camino del mantenedor, en
+[`docs/release.md`](../release.md).
+
+| subcomando | qué hace | rc |
+|---|---|---|
+| `probada --sha S --jobs F [--tag T] [--resumen F]` | las ocho celdas de S; stdout TSV `celda\tok\|no\tclase\tfuente\tmotivo`, stderr la negativa con los comandos | 0 las ocho; 1 alguna no; 2 uso; 3 interno |
+| `probada-pr --jobs F` | lo mismo con una sola fuente, el árbol del checkout (el PR de release, para `gate-final`) | ídem |
+| `jobs-del-run --sha S --salida F` | el run `push` de `ci.yml` sobre S por `gh` (sólo GET, paginado completo, `total_count` comprobado); deja `{sha, run_id, run_number, jobs, hay_fallido}` | 0 terminó; 10 todavía no o API ilegible; 11 negativa definitiva |
+| `pr-de-release` | `corte=false`, o `corte=true`, `sha=` y `pr=` (apto para `$GITHUB_OUTPUT`) | 0; 1 si son más de uno, no sale de la rama de release-please de este repo o la API no se leyó |
+| `tag-apunta --tag T --sha S` | el tag, dereferenciado, apunta a S y es `v` + la `version=` de `gradle.properties` de S | 0; 1 con los comandos para borrar el release y el tag |
+
+Las reglas, y por qué:
+
+- **Linux** (`lints`, `cpp-tests`, `cpp-tests-asan`, `cpp-tests-tsan`): su job en el run `push` de S en `success`.
+  Un job ausente, sin terminar o en otra conclusión no prueba. **Las locales** (`build`, `ios`, `cpp-tests-macos`,
+  `windows-cross`): una entrada vigente en el árbol de S, en `origin/master` o en `origin/atestacion/<S>`; vale la
+  primera que la pruebe, celda por celda, y no se lee la siguiente fuente si ya están todas. La rama tiene que
+  descender de S y diferir de él sólo en `.github/local-gate.json`, como archivo regular.
+- Para una celda local, el job de CI de S en `cancelled` o `skipped` no suma ni resta (la celda se atestó acá y el
+  CI la salteó, o se canceló); `failure` u otra conclusión **bloquea** aunque haya entrada vigente.
+- `cpp-tests-macos` sin `sf3` bien formado no prueba para un release: lo que depende de ese recurso no se corrió. La
+  regla vieja de «0 salteados» salió; los tests salteados por recurso ausente se nombran en el motivo y no bloquean.
+- Todo lo que no se puede leer (clon shallow, HEAD distinto de S, índice sucio, S que no es ancestro de
+  `origin/master`, jobs de otro sha) es una negativa de las ocho celdas, nunca una prueba. Un S sin el filtro ni el
+  script por celda es anterior a REQ-074 y «no tiene salida». Lo ajeno que imprime pasa por `_seguro` (lista blanca).
+- `jobs-del-run` toma el run de mayor `run_number` del evento `push` en `master` y sus jobs en la última ejecución.
+  Una celda de Linux sin `success` o una local en `failure` es rc 11 en cuanto se ve, sin esperar al resto.
+  `wait-for-ci.sh` sólo hace el bucle (30 s, techo `WAIT_CEILING_SECONDS` = 2700) y sale 1 con todo lo que no sea 0.
+- `gate-final.py` agrega a su resumen, sin decidir, lo que dice `probada-pr` cuando el filtro decidió y `release=true`.
+
+Los workflows (`release-please.yml`, `publish.yml`) tienen un job `verificar` de lectura que corre estas piezas y un
+job que escribe que depende de él; se prueban con `test-gate-attestation.py` (respuestas grabadas de la API) y los
+mutantes de `mutate-gate-attestation.py`.
 
 ## Tiempo real
 
@@ -515,7 +564,7 @@ por contenido, porque `.cxx/` acumula un hash por configuración.
 
 - **`check-dep-pins.py` (REQ-047 S4):** un lugar por pin: googletest, NDK/CMake del SDK, `java-version`, el
   Xcode del CI (aplicado por `ci-select-xcode.sh` en todo job de macOS) y el SHA+tag de cada action. Reglas de
-  `ci.yml`: ver «El CI en sombra».
+  los workflows: ver «El CI en sombra».
 - **`diff-published-artifact.py --self-test` (REQ-047 S4, 4.10):** el instrumento de AC-047.2 puede fallar, y el
   self-test lo prueba. El diff real contra el registro no es gate (necesita publish y credencial): lo corre la
   etapa que toca lo publicado.

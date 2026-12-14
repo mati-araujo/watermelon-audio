@@ -1210,6 +1210,8 @@ class TestBanco(unittest.TestCase):
 # margen y cada test rompe UNA cosa.
 # ----------------------------------------------------------------------------
 N_AUD = 400
+PREFIJO_BREW = "x86_64-w64-mingw32"        # DEFAULT_PREFIX de scripts/windows-cross/check.py, sin el guion final
+PREFIJO_CONTENEDOR = "x86_64-w64-mingw32ucrt"
 # Lo que ctest registra en el build dir falso; el nombre largo es el que el kernel trunca a MAXCOMLEN (16).
 EJECUTABLES_DE_TEST = ("core_tests", "effects_tests", "libusb_backend_lifetime_tests")
 CPP_DIR = "audio/src/main/cpp/dsp"
@@ -1244,6 +1246,7 @@ class Auditoria:
             self.r.escribir("%s/h%03d.h" % (CPP_DIR, i), "int h%d;\n" % i)
         for extra in ("NOTAS.md", "OTRO.txt", "tests/t.cpp", "tests/testdata/x.bin"):
             self.r.escribir("%s/%s" % (CPP_DIR, extra))
+        self.r.escribir("scripts/windows-cross/check.py", 'DEFAULT_PREFIX = "%s-"\n' % PREFIJO_BREW)
         self.r.commit("fixture")
         self.cpps = ["%s/f%03d.cpp" % (CPP_DIR, i) for i in range(N_AUD)]
         self.hdrs = ["%s/h%03d.h" % (CPP_DIR, i) for i in range(N_AUD)]
@@ -1267,11 +1270,11 @@ class Auditoria:
         with open(os.path.join(self.d, ".fake-gradle-%s.txt" % tarea), "w", encoding="utf-8") as f:
             f.write("".join("WMA-INPUT %s\n" % os.path.join(self.d, r) for r in rutas))
 
-    def construir(self, celda):
+    def construir(self, celda, prefijo=PREFIJO_BREW):
         dirs = []
         for _n, patron, min_dirs, _m in self.m.AUDITORIA[celda]["carpetas"]:
             for i in range(max(min_dirs, 1)):
-                d = os.path.join(self.d, patron.replace("*", "x%d" % i))
+                d = os.path.join(self.d, patron.replace("{prefijo}", prefijo).replace("*", "x%d" % i))
                 os.makedirs(d)
                 for f, t in (("build.ninja", ""), (".ninja_deps", "x")):
                     with open(os.path.join(d, f), "w") as h:
@@ -1326,8 +1329,10 @@ class Auditoria:
                 f.write("%s/%s\t%s\n" % (self.d, r, procs))
         return ruta
 
-    def auditar(self, celda, *extra, rc=0, test=None):
-        env = {"PATH": self.bin + os.pathsep + os.environ.get("PATH", "")}
+    def auditar(self, celda, *extra, rc=0, test=None, entorno=None):
+        # vacío = sin definir: el caso no hereda el WMA_CROSS_PREFIX de la máquina que lo corre (el contenedor lo exporta)
+        env = {"PATH": self.bin + os.pathsep + os.environ.get("PATH", ""), "WMA_CROSS_PREFIX": "", "WMA_CROSS_BUILD_DIR": ""}
+        env.update(entorno or {})
         d = json_de(test, rc, ["--auditar", celda, "--raiz", self.d, *extra], self.d, env)
         return d
 
@@ -1347,11 +1352,11 @@ class TestAuditoria(unittest.TestCase):
     def setUp(self):
         self.a = Auditoria(self)
 
-    def aud(self, celda, *extra, rc=0):
-        return self.a.auditar(celda, *extra, rc=rc, test=self)
+    def aud(self, celda, *extra, rc=0, entorno=None):
+        return self.a.auditar(celda, *extra, rc=rc, test=self, entorno=entorno)
 
-    def rojo(self, celda, tipo, *extra):
-        d = self.aud(celda, *extra, rc=1)
+    def rojo(self, celda, tipo, *extra, entorno=None):
+        d = self.aud(celda, *extra, rc=1, entorno=entorno)
         self.assertEqual(d["estado"], "rojo")
         self.assertIn(tipo, self.a.tipos(d), d["rojos"])
         return d
@@ -1422,6 +1427,78 @@ class TestAuditoria(unittest.TestCase):
         for d_ in self.a.dirs["cpp-tests-macos"]:
             shutil.rmtree(d_)
         self.rojo("cpp-tests-macos", "build dir ausente", "--traza", self.a.traza())
+
+    # --- windows-cross audita sólo el toolchain de ESTA máquina (S4 4.10)
+    def _resto_de_otro_toolchain(self, prefijo=PREFIJO_CONTENEDOR, n=4):
+        """Build dirs de otro toolchain bajo build/windows-cross, con inventarios que darían rojo si se miraran."""
+        dirs = self.a.construir("windows-cross", prefijo)[:n]
+        for d in dirs:
+            self.a.poner(d, "inputs", self.a.cpps + ["%s/NOTAS.md" % CPP_DIR])
+        return dirs
+
+    def test_un_resto_de_otro_toolchain_ni_da_rojo_ni_cuenta_AUDITORIA(self):
+        # Atrapa: el glob `build/windows-cross/*/*` (el contenedor deja x86_64-w64-mingw32ucrt en el mismo árbol y la
+        # auditoría de la Mac lo tomaba por propio: rojo del 2026-12-11 con 0 rutas).
+        restos = self._resto_de_otro_toolchain()
+        d = self.aud("windows-cross")
+        self.assertEqual((d["estado"], d["rojos"]), ("verde", []))
+        self.assertEqual({os.path.relpath(x, self.a.d) for x in restos} & set(d["celdas"][0]["carpetas"]), set())
+        self.assertEqual(len(d["celdas"][0]["carpetas"]), 4, "sólo las carpetas del toolchain propio")
+
+    def test_si_falta_el_build_dir_propio_es_rojo_aunque_haya_restos_de_otro_toolchain(self):
+        # Atrapa: los restos de otro toolchain tapando que el propio no corrió (fail-closed).
+        for d_ in self.a.dirs["windows-cross"]:
+            shutil.rmtree(d_)
+        self._resto_de_otro_toolchain()
+        d = self.rojo("windows-cross", "build dir ausente")
+        self.assertIn(PREFIJO_BREW, json.dumps(d["rojos"]), "el rojo nombra el prefijo propio")
+
+    def test_los_restos_de_otro_toolchain_no_suman_a_los_minimos(self):
+        # Atrapa: contar las rutas del otro para llegar al mínimo de la celda.
+        for d_ in self.a.dirs["windows-cross"]:
+            self.a.poner(d_, "deps", self.a.hdrs[:3])
+            self.a.poner(d_, "inputs", self.a.cpps[:3])
+        self._resto_de_otro_toolchain()
+        d = self.rojo("windows-cross", "por debajo del mínimo")
+        self.assertEqual({x.get("fuente") for x in d["rojos"] if x.get("fuente")}, {"ninja-deps", "ninja-inputs"})
+
+    def test_el_prefijo_propio_es_el_de_WMA_CROSS_PREFIX(self):
+        # Atrapa: fijar el prefijo de Homebrew: en el contenedor (WMA_CROSS_PREFIX con ucrt) se auditaría lo ajeno.
+        propios = self.a.construir("windows-cross", PREFIJO_CONTENEDOR)
+        for d_ in self.a.dirs["windows-cross"]:  # los de Homebrew, ahora el resto de otro
+            self.a.poner(d_, "inputs", self.a.cpps + ["%s/NOTAS.md" % CPP_DIR])
+        d = self.aud("windows-cross", entorno={"WMA_CROSS_PREFIX": PREFIJO_CONTENEDOR + "-"})
+        self.assertEqual((d["estado"], d["rojos"]), ("verde", []))
+        self.assertEqual(set(d["celdas"][0]["carpetas"]), {os.path.relpath(x, self.a.d) for x in propios})
+
+    def test_sin_prefijo_en_el_entorno_se_lee_el_default_de_check_py(self):
+        # Atrapa: un default propio en affected-gates.py que se desvía del de check.py (dos fuentes).
+        self.a.r.escribir("scripts/windows-cross/check.py", 'DEFAULT_PREFIX = "%s-"\n' % PREFIJO_CONTENEDOR)
+        self.rojo("windows-cross", "build dir ausente")  # los build dirs de la Mac ya no son los propios
+        self.a.construir("windows-cross", PREFIJO_CONTENEDOR)
+        d = self.aud("windows-cross")
+        self.assertEqual((d["estado"], d["rojos"]), ("verde", []))
+
+    def test_si_no_se_puede_determinar_el_toolchain_propio_es_rojo(self):
+        # Atrapa: caer a «todos los toolchains» cuando no se sabe cuál es el propio.
+        casos = {
+            "sin check.py": (lambda: os.remove(os.path.join(self.a.d, "scripts/windows-cross/check.py")), "no se pudo leer"),
+            "check.py sin DEFAULT_PREFIX": (lambda: self.a.r.escribir("scripts/windows-cross/check.py", "X = 1\n"), "no sirve"),
+            "DEFAULT_PREFIX vacío": (lambda: self.a.r.escribir("scripts/windows-cross/check.py", 'DEFAULT_PREFIX = ""\n'), "no sirve"),
+        }
+        for nombre, (romper, texto) in casos.items():
+            with self.subTest(caso=nombre):
+                self.setUp()
+                romper()
+                d = self.rojo("windows-cross", "build dir ausente")
+                self.assertIn("toolchain", json.dumps(d["rojos"], ensure_ascii=False))
+                self.assertIn(texto, json.dumps(d["rojos"], ensure_ascii=False))
+        for nombre, entorno in (("con una barra", {"WMA_CROSS_PREFIX": "../x-"}), ("con un comodín", {"WMA_CROSS_PREFIX": "x*-"}),
+                                ("sólo guiones", {"WMA_CROSS_PREFIX": "--"}),
+                                ("con WMA_CROSS_BUILD_DIR", {"WMA_CROSS_BUILD_DIR": "/tmp/otro"})):
+            with self.subTest(caso=nombre):
+                self.setUp()
+                self.rojo("windows-cross", "build dir ausente", entorno=entorno)
 
     def test_rc_de_ninja_distinto_de_cero_es_rojo(self):
         # Atrapa: ignorar el rc de ninja y auditar su salida parcial (o vacía).
@@ -1978,7 +2055,8 @@ while True:
         while not os.path.exists(listo) and p.poll() is None and time.monotonic() < fin:
             time.sleep(0.1)
         self.assertTrue(os.path.exists(listo), "la corrida no arrancó")
-        vivos = lambda: [l for l in subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout.splitlines()
+        # errors="replace": el `ps` lista procesos de toda la máquina y uno ajeno puede traer bytes que no son UTF-8
+        vivos = lambda: [l for l in subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, errors="replace").stdout.splitlines()
                          if "log stream" in l and self.a.d in l]
         # si el código está roto, el huérfano que deja este test no sobrevive al test (por pid, el de su raíz única)
         self.addCleanup(lambda: [os.kill(int(l.split()[0]), signal.SIGKILL) for l in vivos()])

@@ -1166,17 +1166,35 @@ class TestEstado(unittest.TestCase):
         self.assertEqual((filas["build"][0], filas["ios"][0]), ("atestada", "atestada"))
         self.assertEqual(filas[MACOS][0], "falta")
 
-    def test_release_con_cpp_tests_macos_sin_sf3_o_con_salteados_no_cuenta(self):
-        # AC-074.8. Bug: un release atestado con una suite que se salteó 16 tests por no tener el .sf3.
+    def test_release_con_cpp_tests_macos_sin_sf3_no_cuenta_y_con_salteados_si(self):
+        # AC-074.8. Bug: un release atestado con una suite corrida sin el .sf3 (D77: ya no se exigen 0 salteados).
         r = Repo(self)
         r.rama("f")
         r.escribir("gradle.properties", "version=1.1.0\n")
         r.commit()
-        for over in ({"sf3": None}, {"salteados_por_recurso": 3}):
-            r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS, **over)}})
-            filas, _ = r.estado()
-            self.assertEqual(filas[MACOS][0], "falta", over)
-            self.assertIn("release", filas[MACOS][1])
+        r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS, sf3=None)}})
+        filas, _ = r.estado()
+        self.assertEqual(filas[MACOS][0], "falta")
+        self.assertIn("release", filas[MACOS][1])
+        # AC-074.10. D77: los salteados por recurso se nombran y ya no bloquean; lo que bloquea es el .sf3 ausente.
+        r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS, salteados_por_recurso=28)}})
+        filas, _ = r.estado()
+        self.assertEqual(filas[MACOS][0], "atestada")
+        self.assertIn("salteados por recurso 28", filas[MACOS][1])
+
+    def test_release_las_de_linux_no_se_saben_y_nunca_figuran_probadas(self):
+        # AC-074.10. Bug (D77): en un release, `--estado` local dando por corridas las celdas que sólo el run del CI conoce.
+        r = Repo(self)
+        r.rama("f")
+        r.escribir("gradle.properties", "version=1.1.0\n")
+        r.commit()
+        r.doc(r.doc_valido())
+        filas, _ = r.estado()
+        for c in ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan"):
+            self.assertEqual(filas[c][0], "no-se-sabe", c)
+            self.assertIn("lo dice el run del CI", filas[c][1])
+        for c in LOCALES:
+            self.assertEqual(filas[c][0], "atestada", c)
 
     def test_arbol_sucio_lo_avisa(self):
         # AC-074.8. Bug: informar sobre el índice sin decir que el disco es otro.
@@ -1745,6 +1763,2408 @@ class TestCli(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         p = subprocess.run([sys.executable, SCRIPT, "digest"], cwd=tmp, env=_env(), capture_output=True, text=True)
         self.assertEqual(p.returncode, 3)
+
+
+# ============================================================================
+# REQ-074 S4: «probada para un release» (AC-074.10 y .11). Una sola función, `probada_para_release`, y su
+# subcomando `probada`. Los tests de la función son puros; los del subcomando arman repos git reales con las
+# refs `refs/remotes/origin/*` puestas a mano (la función nunca usa la red).
+# ============================================================================
+LINUX = ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan")
+ABSENTE = object()
+_MOD = None
+
+
+def mod():
+    global _MOD
+    if _MOD is None:
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("ga_bajo_prueba", SCRIPT)
+        _MOD = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_MOD)
+    return _MOD
+
+
+def pins_reales():
+    with open(os.path.join(RAIZ, ".github", "toolchain-pins.json"), encoding="utf-8") as f:
+        return {k: v for k, v in json.load(f).items() if not k.startswith("_")}
+
+
+PINS = pins_reales()
+DIG = {c: hashlib.sha256(("digest " + c).encode()).hexdigest() for c in LOCALES}
+
+
+def entrada_pura(celda, digest=None, pins=None, **over):
+    pins = pins or PINS
+    e = {"estado": "pass", "digest": digest or DIG[celda], "versiones": {k: pins[k] for k in sorted(MAPA[celda])},
+         "segundos": 10, "creada_utc": "2026-12-09T10:00:00Z", "head": "a" * 40}
+    if celda == MACOS:
+        e.update(tests=2481, salteados_por_recurso=0, salteados_otros=3, sf3={"sha256": "b" * 64, "origen": "../NoisyPad"})
+    sello = over.pop("sello", None)
+    e.update(over)
+    e["sello"] = sello or sellar(celda, e)
+    return e
+
+
+def doc_puro(celdas=LOCALES, **over):
+    return {"_comment": "c", "schema": 1, "celdas": {c: entrada_pura(c, **over.get(c, {})) for c in celdas}}
+
+
+def fuente(nombre, doc, estado="ok", motivo=None):
+    return (nombre, doc, estado, motivo)
+
+
+def jobs_ok(**cambios):
+    j = {c: "success" for c in OCHO}
+    for c, v in cambios.items():
+        c = c.replace("_", "-")
+        if v is ABSENTE:
+            j.pop(c, None)
+        else:
+            j[c] = v
+    return j
+
+
+def probada(fuentes, jobs, digests=None):
+    return mod().probada_para_release(digests or DIG, PINS, iter(fuentes), jobs)
+
+
+class TestProbadaFuncion(unittest.TestCase):
+    def todas_ok(self, res):
+        return all(res[c]["ok"] for c in OCHO)
+
+    def test_las_ocho_probadas_con_atestacion_vigente_y_linux_en_success(self):
+        # AC-074.10. Bug: una función que nunca da «probada» (o siempre): la fixture completa es el caso feliz.
+        res = probada([fuente("el árbol", doc_puro())], jobs_ok())
+        self.assertEqual(list(res), OCHO)
+        self.assertTrue(self.todas_ok(res), {c: r["motivo"] for c, r in res.items()})
+        self.assertEqual(res["build"]["fuente"], "el árbol")
+        self.assertEqual(res["lints"]["clase"], ("ok",))
+
+    def test_cpp_tests_macos_sin_sf3_no_esta_probada(self):
+        # AC-074.11. Bug (B1/D77): verificar no miraba el .sf3: una suite corrida sin él probaba lo que no probó.
+        res = probada([fuente("el árbol", doc_puro(**{MACOS: {"sf3": None}}))], jobs_ok())
+        self.assertFalse(res[MACOS]["ok"])
+        self.assertIn("sf3", res[MACOS]["motivo"])
+        self.assertIn("atestar", res[MACOS]["clase"])
+        for c in ("build", "ios", "windows-cross"):
+            self.assertTrue(res[c]["ok"], c)
+
+    def test_sf3_mal_formado_no_cuenta_como_presente(self):
+        # AC-074.11. Bug: «presente» = truthy: un sf3 sin origen o con una ruta absoluta pasaría.
+        for sf3 in ({"sha256": "b" * 64}, {"sha256": "b" * 64, "origen": "/Users/x/a.sf3"},
+                    {"sha256": "zz", "origen": "../NoisyPad"}, {"sha256": "b" * 64, "origen": "../NoisyPad", "x": 1},
+                    "presente", [], 1):
+            res = probada([fuente("el árbol", doc_puro(**{MACOS: {"sf3": sf3}}))], jobs_ok())
+            self.assertFalse(res[MACOS]["ok"], sf3)
+
+    def test_cpp_tests_macos_con_28_salteados_por_recurso_pasa_y_los_nombra(self):
+        # AC-074.11. Bug (B1): exigir 0 salteados: hay 28 que se saltean siempre y no saldría ningún release.
+        res = probada([fuente("el árbol", doc_puro(**{MACOS: {"salteados_por_recurso": 28}}))], jobs_ok())
+        self.assertTrue(res[MACOS]["ok"], res[MACOS]["motivo"])
+        self.assertIn("28", res[MACOS]["motivo"])
+
+    def test_digest_de_otro_arbol_no_prueba(self):
+        # AC-074.10. Bug: una entrada de otro contenido contada como prueba de este.
+        res = probada([fuente("el árbol", doc_puro(**{"build": {"digest": "0" * 64}}))], jobs_ok())
+        self.assertFalse(res["build"]["ok"])
+        self.assertIn("digest de otro árbol", res["build"]["motivo"])
+        self.assertTrue(res["ios"]["ok"])
+
+    def test_pins_viejos_no_prueban(self):
+        # AC-074.10. Bug: una entrada hecha con otro toolchain contada como vigente.
+        viejos = dict(PINS)
+        viejos["xcode"] = "0.0"
+        doc = {"schema": 1, "celdas": {c: entrada_pura(c, pins=viejos) for c in LOCALES}}
+        res = probada([fuente("el árbol", doc)], jobs_ok())
+        for c in LOCALES:
+            self.assertFalse(res[c]["ok"], c)
+            self.assertIn("pin", res[c]["motivo"])
+
+    def test_sello_roto_no_prueba(self):
+        # AC-074.10. Bug: un auto-merge que mezcla campos y se lee como prueba.
+        doc = doc_puro()
+        doc["celdas"]["ios"]["segundos"] = 11
+        res = probada([fuente("el árbol", doc)], jobs_ok())
+        self.assertFalse(res["ios"]["ok"])
+        self.assertIn("sello", res["ios"]["motivo"])
+
+    def test_celda_local_corrida_sin_atestar_no_esta_probada(self):
+        # AC-074.10. Bug: que `success` del runner reemplace a la atestación (D77: corrida no es atestada).
+        res = probada([fuente("el árbol", doc_puro(("ios", MACOS, "windows-cross")))], jobs_ok(build="success"))
+        self.assertFalse(res["build"]["ok"])
+        self.assertIn("atestar", res["build"]["clase"])
+        self.assertIn("sin entrada", res["build"]["motivo"])
+
+    def test_celda_local_en_failure_bloquea_aunque_este_atestada(self):
+        # AC-074.10. Bug: la atestación como escape de un rojo del runner.
+        res = probada([fuente("el árbol", doc_puro())], jobs_ok(build="failure"))
+        self.assertFalse(res["build"]["ok"])
+        self.assertIn("relanzar", res["build"]["clase"])
+        self.assertIn("failure", res["build"]["motivo"])
+
+    def test_cualquier_otra_conclusion_de_una_celda_local_bloquea(self):
+        # AC-074.10. Bug: una lista negra de conclusiones (sólo `failure`): timed_out o una desconocida pasarían.
+        for concl in ("timed_out", "startup_failure", "action_required", "stale", "neutral", "algo-nuevo", ""):
+            res = probada([fuente("el árbol", doc_puro())], jobs_ok(ios=concl))
+            self.assertFalse(res["ios"]["ok"], repr(concl))
+
+    def test_cancelled_skipped_o_ausente_de_una_celda_local_atestada_no_suma_ni_resta(self):
+        # AC-074.10. Bug: bloquear por un cancelled de falta de runner (PR 455): la atestación decide.
+        for concl in ("cancelled", "skipped", "success", None, ABSENTE):
+            res = probada([fuente("el árbol", doc_puro())], jobs_ok(cpp_tests_macos=concl))
+            self.assertTrue(res[MACOS]["ok"], repr(concl))
+        res = probada([fuente("el árbol", doc_puro(("ios", "build", "windows-cross")))], jobs_ok(cpp_tests_macos="cancelled"))
+        self.assertFalse(res[MACOS]["ok"])
+
+    def test_linux_sólo_success_prueba(self):
+        # AC-074.10. Bug: contar skipped o cancelled de Linux como verde (TSan skipped en el run de un tag).
+        for concl in ("skipped", "cancelled", "failure", "timed_out", "algo-nuevo", "", None, ABSENTE):
+            res = probada([fuente("el árbol", doc_puro())], jobs_ok(cpp_tests_tsan=concl))
+            self.assertFalse(res["cpp-tests-tsan"]["ok"], repr(concl))
+            self.assertIn("relanzar", res["cpp-tests-tsan"]["clase"], repr(concl))
+            for c in OCHO:
+                if c != "cpp-tests-tsan":
+                    self.assertTrue(res[c]["ok"], (concl, c))
+
+    def test_run_inexistente_deja_las_cuatro_de_linux_sin_probar(self):
+        # AC-074.10. Bug: sin run, la ausencia se lee como «nada falló».
+        res = probada([fuente("el árbol", doc_puro())], {})
+        for c in LINUX:
+            self.assertFalse(res[c]["ok"], c)
+        for c in LOCALES:
+            self.assertTrue(res[c]["ok"], c)
+
+    def test_sin_jobs_las_de_linux_no_se_saben_nunca_probadas(self):
+        # AC-074.10. Bug: el uso local de --estado dando por probadas las celdas que sólo el run del CI sabe.
+        res = probada([fuente("el árbol", doc_puro())], None)
+        for c in LINUX:
+            self.assertFalse(res[c]["ok"], c)
+            self.assertIn("no se sabe acá", res[c]["motivo"])
+            self.assertIn("no-se-sabe", res[c]["clase"])
+
+    def test_vale_la_primera_fuente_que_prueba_y_no_se_mezclan_campos(self):
+        # AC-074.10. Bug: armar una celda con el sf3 de una fuente y los pins de otra.
+        sin_sf3 = doc_puro(**{MACOS: {"sf3": None}})
+        con_sf3 = doc_puro()
+        con_sf3["celdas"][MACOS]["salteados_por_recurso"] = 5
+        con_sf3["celdas"][MACOS]["sello"] = sellar(MACOS, {k: v for k, v in con_sf3["celdas"][MACOS].items() if k != "sello"})
+        res = probada([fuente("el árbol", sin_sf3), fuente("origin/master", con_sf3), fuente("la rama", doc_puro())], jobs_ok())
+        self.assertEqual(res[MACOS]["fuente"], "origin/master")
+        self.assertEqual(res["build"]["fuente"], "el árbol")
+        self.assertIn("5", res[MACOS]["motivo"])
+
+    def test_las_fuentes_siguientes_se_consultan_sólo_si_a_la_primera_le_falta_algo(self):
+        # AC-074.10. Bug: leer la rama y master aunque el árbol ya pruebe todo (costo y superficie para nada).
+        consultadas = []
+
+        def gen(completa):
+            consultadas.append("el árbol")
+            yield fuente("el árbol", doc_puro() if completa else doc_puro(("build",)))
+            consultadas.append("origin/master")
+            yield fuente("origin/master", doc_puro(("ios", MACOS, "windows-cross")))
+            consultadas.append("la rama")
+            yield fuente("la rama", doc_puro())
+        res = probada(gen(True), jobs_ok())
+        self.assertEqual(consultadas, ["el árbol"])
+        self.assertTrue(self.todas_ok(res))
+        consultadas.clear()
+        res = probada(gen(False), jobs_ok())
+        self.assertEqual(consultadas, ["el árbol", "origin/master"])
+        self.assertTrue(self.todas_ok(res))
+
+    def test_fuente_ilegible_se_dice_distinto_de_inexistente(self):
+        # AC-074.10. Bug: «no existe la rama» y «no se puede leer» con el mismo mensaje y la misma salida.
+        res = probada([fuente("el árbol", doc_puro(("build",))), fuente("la rama", None, "ilegible", "JSON roto"),
+                       fuente("origin/master", None, "ausente", "no existe")], jobs_ok())
+        self.assertIn("ilegible", res["ios"]["clase"])
+        self.assertIn("no se puede leer", res["ios"]["motivo"])
+        res = probada([fuente("el árbol", doc_puro(("build",))), fuente("la rama", None, "ausente", "no existe")], jobs_ok())
+        self.assertIn("atestar", res["ios"]["clase"])
+        self.assertNotIn("ilegible", res["ios"]["clase"])
+
+    def test_toda_celda_sin_prueba_conserva_atestar_y_sólo_el_arbol_de_S_roto_pide_sacarlo(self):
+        # AC-074.11. Bug: una fuente ilegible dejaba la celda en sólo «ilegible»: sin comandos de atestar, aunque la salida
+        # por atestacion/<S> sigue existiendo (antes de este cambio sólo la conservaba el árbol de S).
+        res = probada([fuente(mod().FUENTE_ARBOL, None, "ilegible", "JSON roto")], jobs_ok())
+        self.assertEqual(sorted(res["ios"]["clase"]), ["arbol-roto", "atestar", "ilegible"])
+        self.assertIn("no se puede leer", res["ios"]["motivo"])
+        for nombre in ("origin/master", "la rama"):
+            res = probada([fuente(mod().FUENTE_ARBOL, None, "ausente", "no existe"), fuente(nombre, None, "ilegible", "roto")],
+                          jobs_ok())
+            self.assertEqual(sorted(res["ios"]["clase"]), ["atestar", "ilegible"], nombre)
+
+    def test_una_fuente_ilegible_no_tapa_lo_que_otra_prueba(self):
+        # AC-074.10. Bug: abortar todo por la primera fuente rota aunque la siguiente pruebe la celda.
+        res = probada([fuente("el árbol", None, "ilegible", "JSON roto"), fuente("la rama", doc_puro())], jobs_ok())
+        self.assertTrue(self.todas_ok(res))
+
+    def test_fuente_mal_formada_o_doc_que_no_es_objeto_no_prueba(self):
+        # AC-074.10. Bug: un doc que es lista o string rompe la función con un traceback.
+        for doc in ([], "x", 1, None, {"celdas": []}, {"celdas": {"build": 1}}):
+            res = probada([fuente("el árbol", doc)], jobs_ok())
+            for c in LOCALES:
+                self.assertFalse(res[c]["ok"], (doc, c))
+
+    def test_cada_resultado_trae_ok_motivo_fuente_y_clase(self):
+        # AC-074.10. Bug: un contrato implícito entre la función y quienes la consumen (corte, publish, gate-final).
+        res = probada([fuente("el árbol", doc_puro())], jobs_ok(lints="failure"))
+        for c in OCHO:
+            self.assertEqual(set(res[c]), {"ok", "motivo", "fuente", "clase"}, c)
+            self.assertIsInstance(res[c]["ok"], bool)
+            self.assertIsInstance(res[c]["clase"], tuple)
+        self.assertIsNone(res["lints"]["fuente"])
+
+
+# --- el subcomando `probada` sobre repos git reales ----------------------------------------------------------
+
+class RepoRel(Repo):
+    def __init__(self, test):
+        super().__init__(test)
+        self.test = test
+        self.n = 0
+
+    def sha(self, rev="HEAD"):
+        return self.git("rev-parse", rev).strip()
+
+    def suelto(self, rev="HEAD"):
+        self.git("checkout", "-q", "--detach", rev)
+
+    def poner_ref(self, nombre, rev):
+        self.git("update-ref", nombre, self.sha(rev))
+
+    def master(self, rev="HEAD"):
+        self.poner_ref("refs/remotes/origin/master", rev)
+
+    def rama_att(self, s, rev):
+        self.poner_ref("refs/remotes/origin/atestacion/" + s, rev)
+
+    def aparte(self, base, cambios, mensaje="aparte"):
+        """Un commit sobre `base` con `cambios` {ruta: texto | None (borrar)}; vuelve al HEAD de antes."""
+        origen = self.sha()
+        self.suelto(base)
+        for ruta, texto in cambios.items():
+            if texto is None:
+                self.git("rm", "-q", "-f", ruta)
+            else:
+                self.escribir(ruta, texto)
+        self.commit(mensaje)
+        nuevo = self.sha()
+        self.suelto(origen)
+        return nuevo
+
+    def doc_texto(self, doc=None):
+        return json.dumps(doc if doc is not None else self.doc_valido(), indent=2, ensure_ascii=False) + "\n"
+
+    def escenario(self, doc_en_arbol=True):
+        """S = HEAD suelto; con la atestación en su árbol o sin ella; origin/master = S."""
+        if doc_en_arbol:
+            self.doc(self.doc_valido())
+            self.commit("atestación en el árbol")
+        else:
+            self.commit("un commit")
+        self.suelto()
+        self.master()
+        return self.sha()
+
+    def archivo_jobs(self, sha=None, run_id=777, jobs=None, crudo=None, hay_fallido=None):
+        self.n += 1
+        ruta = os.path.join(self.raiz, "jobs-%d.json" % self.n)
+        doc = {"sha": sha or self.sha(), "run_id": run_id, "run_number": 5, "jobs": jobs or jobs_ok()}
+        if hay_fallido is not None:
+            doc["hay_fallido"] = hay_fallido
+        with open(ruta, "w", encoding="utf-8") as f:
+            f.write(crudo if crudo is not None else json.dumps(doc))
+        return ruta
+
+    def probada(self, *extra, sha=None, jobs=None, cwd=None, script=None, env=None):
+        args = ["probada", "--sha=" + (self.sha() if sha is None else sha), "--jobs", jobs or self.archivo_jobs()] + list(extra)
+        p = subprocess.run([sys.executable, "-I", script or os.path.join("scripts", "gate-attestation.py")] + args,
+                           cwd=cwd or self.d, env=_env(env), capture_output=True, text=True, timeout=300)
+        self.test.assertNotIn("Traceback", p.stderr)
+        self.test.assertNotIn("Traceback", p.stdout)
+        return p.returncode, p.stdout, p.stderr
+
+    def filas(self, out):
+        filas = {}
+        for l in out.splitlines():
+            p = l.split("\t")
+            if len(p) == 5:
+                filas[p[0]] = {"ok": p[1] == "ok", "clase": p[2], "fuente": p[3], "motivo": p[4]}
+        return filas
+
+
+def todas_las_ocho(test, filas):
+    test.assertEqual(sorted(filas), sorted(OCHO))
+
+
+class TestProbadaSubcomando(unittest.TestCase):
+    def verde(self, r, rc_out_err):
+        rc, out, err = rc_out_err
+        self.assertEqual(rc, 0, out + err)
+        filas = r.filas(out)
+        todas_las_ocho(self, filas)
+        for c in OCHO:
+            self.assertTrue(filas[c]["ok"], (c, filas[c]))
+        return filas
+
+    def negada(self, r, rc_out_err, celdas=None):
+        rc, out, err = rc_out_err
+        self.assertNotEqual(rc, 0, out + err)
+        filas = r.filas(out)
+        todas_las_ocho(self, filas)
+        for c in (celdas or OCHO):
+            self.assertFalse(filas[c]["ok"], (c, filas[c]))
+        return filas, err
+
+    def test_la_atestacion_del_arbol_de_S_prueba_las_ocho_con_rc_0(self):
+        # AC-074.10. Bug: el caso feliz que nunca sale (el publish de un commit bien atestado).
+        r = RepoRel(self)
+        r.escenario()
+        filas = self.verde(r, r.probada())
+        self.assertEqual(filas["build"]["fuente"], "el árbol de S")
+
+    def test_la_punta_de_origin_master_prueba_lo_que_el_arbol_no_trae(self):
+        # AC-074.10. Bug: ignorar que el commit de atestación llegó a master después de S.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        m = r.aparte(s, {ATESTACION: r.doc_texto()})
+        r.master(m)
+        filas = self.verde(r, r.probada())
+        self.assertEqual(filas["build"]["fuente"], "origin/master")
+
+    def test_la_rama_atestacion_S_prueba_si_desciende_y_toca_sólo_la_atestacion(self):
+        # AC-074.11. Bug: que la salida documentada de la negativa no salga (D79): la prueba subida a la rama.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto()}))
+        filas = self.verde(r, r.probada())
+        self.assertEqual(filas["ios"]["fuente"], "atestacion/" + s[:12])
+
+    def test_las_fuentes_se_completan_celda_por_celda(self):
+        # AC-074.10. Bug: exigir las cuatro en una sola fuente: la rama puede traer sólo lo que faltaba.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.master(r.aparte(s, {ATESTACION: r.doc_texto(r.doc_valido(("build", "ios")))}))
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(r.doc_valido((MACOS, "windows-cross")))}))
+        filas = self.verde(r, r.probada())
+        self.assertEqual((filas["build"]["fuente"], filas[MACOS]["fuente"]), ("origin/master", "atestacion/" + s[:12]))
+
+    def test_rama_que_no_desciende_de_S_no_prueba(self):
+        # AC-074.11. Bug: aceptar una rama con la atestación de otro commit (fork o historia ajena).
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s + "~1", {ATESTACION: r.doc_texto()}))
+        filas, err = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("no desciende", filas["build"]["motivo"])
+
+    def test_rama_que_toca_otro_archivo_no_prueba(self):
+        # AC-074.11. Bug: una rama con atestación válida y código distinto: lo probado no es lo tageado.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(), "docs/guia.md": "otra prosa\n"}))
+        filas, _ = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("toca", filas["build"]["motivo"])
+        # y también si el otro archivo entra en un commit intermedio y la atestación en el último
+        c1 = r.aparte(s, {"docs/guia.md": "otra prosa\n"})
+        r.rama_att(s, r.aparte(c1, {ATESTACION: r.doc_texto()}))
+        self.negada(r, r.probada(), LOCALES)
+
+    def test_rama_inexistente_se_dice_inexistente_y_trae_la_salida(self):
+        # AC-074.11. Bug: confundir «no existe la rama» con «no se puede leer» (cada una tiene otra salida).
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        filas, err = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("no existe", filas["build"]["motivo"])
+        self.assertEqual(filas["build"]["clase"], "atestar")
+        self.assertIn("atestacion/" + s, err)
+
+    def test_punta_igual_a_S_no_prueba(self):
+        # AC-074.11. Bug: «desciende» con >=: la rama apuntando a S mismo no agrega ninguna prueba.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, s)
+        filas, _ = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("no desciende", filas["build"]["motivo"])
+
+    def test_una_rama_sin_cambios_sobre_S_no_prueba(self):
+        # AC-074.11. Bug: el diff vacío cumple «sólo toca la atestación» por vacuidad.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s, {}, "vacío"))
+        filas, _ = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("toca", filas["build"]["motivo"])
+
+    def test_la_atestacion_de_la_rama_tiene_que_ser_un_archivo_regular(self):
+        # AC-074.11. Bug: un symlink o un modo raro en el único archivo permitido.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.suelto(s)
+        os.makedirs(os.path.join(r.d, ".github"), exist_ok=True)
+        os.symlink("toolchain-pins.json", os.path.join(r.d, ATESTACION))
+        r.commit("symlink")
+        punta = r.sha()
+        r.suelto(s)
+        r.rama_att(s, punta)
+        filas, _ = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("regular", filas["build"]["motivo"])
+
+    def test_una_entrada_falsa_que_sólo_esta_en_la_historia_de_la_rama_no_cuenta(self):
+        # AC-074.11. Bug (D79): buscar en la historia: un commit intermedio de un fork, agregado y revertido.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        c1 = r.aparte(s, {ATESTACION: r.doc_texto()})
+        c2 = r.aparte(c1, {ATESTACION: r.doc_texto({"schema": 1, "celdas": {}})}, "revierte")
+        r.rama_att(s, c2)
+        self.negada(r, r.probada(), LOCALES)
+
+    def test_una_entrada_falsa_que_sólo_esta_en_la_historia_de_master_no_cuenta(self):
+        # AC-074.10. Bug: lo mismo en master: sólo vale la punta.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        c1 = r.aparte(s, {ATESTACION: r.doc_texto()})
+        c2 = r.aparte(c1, {ATESTACION: r.doc_texto({"schema": 1, "celdas": {}})}, "revierte")
+        r.master(c2)
+        self.negada(r, r.probada(), LOCALES)
+
+    def test_una_rama_o_un_tag_local_con_el_mismo_nombre_no_cuentan(self):
+        # AC-074.11. Bug: resolver `origin/master` o `atestacion/<S>` por nombre corto: gana una rama local o un tag.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        buena = r.aparte(s, {ATESTACION: r.doc_texto()})
+        r.poner_ref("refs/heads/origin/master", buena)
+        r.poner_ref("refs/heads/atestacion/" + s, buena)
+        r.poner_ref("refs/tags/atestacion/" + s, buena)
+        r.poner_ref("refs/remotes/origin/atestacion-" + s, buena)
+        self.negada(r, r.probada(), LOCALES)
+
+    def test_json_roto_es_no_se_puede_leer_y_no_inexistente(self):
+        # AC-074.10. Bug: un JSON roto leído como «sin entradas»: la salida correcta es otra.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.rama_att(s, r.aparte(s, {ATESTACION: "{roto"}))
+        filas, err = self.negada(r, r.probada(), LOCALES)
+        self.assertIn("no se puede leer", filas["build"]["motivo"])
+        self.assertEqual(filas["build"]["clase"], "atestar+ilegible")
+        r2 = RepoRel(self)
+        s = r2.escenario(doc_en_arbol=False)
+        r2.master(r2.aparte(s, {ATESTACION: "[1, 2"}))
+        filas, _ = self.negada(r2, r2.probada(), LOCALES)
+        self.assertIn("no se puede leer", filas["build"]["motivo"])
+
+    def test_clon_shallow_se_niega_diciendo_que_no_se_puede_leer(self):
+        # AC-074.11. Bug: en un clon shallow `merge-base --is-ancestor` miente: la descendencia no se puede juzgar.
+        r = RepoRel(self)
+        s = r.escenario()
+        clon = os.path.join(r.raiz, "clon")
+        _git(r.raiz, "clone", "-q", "--depth", "1", "--branch", "master", "file://" + r.d, clon)
+        _git(clon, "checkout", "-q", "--detach", s)
+        sombra = RepoRel(self)
+        sombra.d = clon
+        filas, err = self.negada(sombra, sombra.probada(sha=s, jobs=r.archivo_jobs(sha=s)))
+        self.assertIn("shallow", err + "".join(f["motivo"] for f in filas.values()))
+
+    def test_sin_la_ref_de_master_se_niega_diciendo_que_no_se_puede_leer(self):
+        # AC-074.10. Bug: sin origin/master la comprobación de «S ya está en master» se saltea en silencio.
+        r = RepoRel(self)
+        r.escenario()
+        r.git("update-ref", "-d", "refs/remotes/origin/master")
+        filas, err = self.negada(r, r.probada())
+        self.assertIn("no se puede leer", err)
+        self.assertIn("origin/master", err)
+
+    def test_S_tiene_que_ser_ancestro_de_master(self):
+        # AC-074.10. Bug: publicar un commit que nunca llegó a master (de una rama o de un fork).
+        r = RepoRel(self)
+        s = r.escenario()
+        otro = r.aparte(s + "~1", {"docs/guia.md": "otro\n"})
+        r.master(otro)
+        _, err = self.negada(r, r.probada())
+        self.assertIn("origin/master", err)
+
+    def test_S_igual_a_la_punta_de_master_es_valido(self):
+        # AC-074.10. Bug: exigir ancestro estricto de master: el último commit de master no se podría publicar.
+        r = RepoRel(self)
+        r.escenario()
+        self.verde(r, r.probada())
+
+    def test_HEAD_distinto_de_S_se_niega(self):
+        # AC-074.11. Bug: el checkout es de otro commit: el digest y los pins serían de otro árbol.
+        r = RepoRel(self)
+        s = r.escenario()
+        r.commit("otro")
+        r.master()
+        _, err = self.negada(r, r.probada(sha=s, jobs=r.archivo_jobs(sha=s)))
+        self.assertIn("HEAD", err)
+
+    def test_S_que_no_son_40_hex_se_niega_nombrando_las_ocho(self):
+        # AC-074.11. Bug: aceptar una rama o un sha corto: `HEAD` o `v2.29.0` resuelven a lo que quiera quien dispara.
+        r = RepoRel(self)
+        s = r.escenario()
+        for malo in ("HEAD", s[:12], s.upper(), "v2.29.0", "--help", ""):
+            rc, out, err = r.probada(sha=malo)
+            self.assertNotEqual(rc, 0, malo)
+            todas_las_ocho(self, r.filas(out))
+
+    def test_indice_o_archivo_de_decision_tocados_se_niegan(self):
+        # AC-074.11. Bug: el digest sale del índice: un `git add` previo cambia lo que se verifica.
+        r = RepoRel(self)
+        r.escenario()
+        r.escribir(HARNESS, "otra cosa\n")
+        r.git("add", HARNESS)
+        _, err = self.negada(r, r.probada())
+        self.assertIn("índice", err)
+        r2 = RepoRel(self)
+        r2.escenario()
+        r2.escribir("scripts/affected-gates.py", r2.leer("scripts/affected-gates.py") + "\n# x\n")
+        self.negada(r2, r2.probada())
+
+    def test_el_archivo_de_jobs_de_otro_sha_se_niega(self):
+        # AC-074.11. Bug: el run de otro commit (el anterior, el siguiente) leído como el de S.
+        r = RepoRel(self)
+        s = r.escenario()
+        _, err = self.negada(r, r.probada(jobs=r.archivo_jobs(sha="f" * 40)))
+        self.assertIn("jobs", err)
+
+    def test_run_inexistente_o_archivo_de_jobs_roto_se_niega_nombrando_las_ocho(self):
+        # AC-074.10. Bug: sin archivo de jobs, Linux «no falló» y salen las ocho.
+        r = RepoRel(self)
+        r.escenario()
+        for jobs in (os.path.join(r.raiz, "no-existe.json"), r.archivo_jobs(crudo="{roto"),
+                     r.archivo_jobs(crudo="[]"), r.archivo_jobs(jobs={"lints": "success"}),
+                     r.archivo_jobs(crudo=json.dumps({"sha": r.sha(), "jobs": []}))):
+            rc, out, err = r.probada(jobs=jobs)
+            self.assertNotEqual(rc, 0, jobs)
+            filas = r.filas(out)
+            todas_las_ocho(self, filas)
+            for c in ("cpp-tests", "cpp-tests-asan", "cpp-tests-tsan"):
+                self.assertFalse(filas[c]["ok"], (jobs, c))
+
+    def test_un_commit_sin_el_gate_por_celda_se_niega_sin_traceback_y_sin_salida(self):
+        # AC-074.11. Bug: 2.28.0 y todo commit anterior a REQ-074 revientan con un traceback o pasan por vacío.
+        r = RepoRel(self)
+        r.commit("x")
+        r.git("rm", "-q", "-f", "scripts/affected-gates.py", "scripts/gate-attestation.py")
+        r.commit("commit viejo: sin el filtro ni el script")
+        r.suelto()
+        r.master()
+        copia = os.path.join(r.raiz, "confiable")
+        os.makedirs(copia)
+        shutil.copy(SCRIPT, os.path.join(copia, "gate-attestation.py"))
+        rc, out, err = r.probada(script=os.path.join(copia, "gate-attestation.py"))
+        self.assertNotEqual(rc, 0)
+        filas = r.filas(out)
+        todas_las_ocho(self, filas)
+        for c in OCHO:
+            self.assertFalse(filas[c]["ok"], c)
+        self.assertIn("otra versión", err)
+        self.assertIn("filtro", err)
+
+    def test_el_script_puede_venir_de_otro_checkout(self):
+        # AC-074.11. Bug: exigir que el script sea el del árbol de S: el workflow corre el de master, no el del tag.
+        r = RepoRel(self)
+        r.escenario()
+        copia = os.path.join(r.raiz, "confiable")
+        os.makedirs(copia)
+        shutil.copy(SCRIPT, os.path.join(copia, "gate-attestation.py"))
+        self.verde(r, r.probada(script=os.path.join(copia, "gate-attestation.py")))
+
+    def test_rc_0_sólo_si_las_ocho_estan_probadas(self):
+        # AC-074.10. Bug: un rc 0 con una celda sin probar (cada una, una por una).
+        for c in OCHO:
+            r = RepoRel(self)
+            r.escenario()
+            if c in LINUX:
+                jobs = r.archivo_jobs(jobs=jobs_ok(**{c: "skipped"}))
+            else:
+                r.git("rm", "-q", "-f", ATESTACION)
+                d = r.doc_valido(tuple(x for x in LOCALES if x != c))
+                r.escribir(ATESTACION, r.doc_texto(d))
+                r.commit("sin " + c)
+                r.suelto()
+                r.master()
+                jobs = r.archivo_jobs()
+            rc, out, err = r.probada(jobs=jobs)
+            self.assertNotEqual(rc, 0, c)
+            filas = r.filas(out)
+            self.assertFalse(filas[c]["ok"], c)
+            self.assertEqual([x for x in OCHO if not filas[x]["ok"]], [c])
+            self.assertIn(c, err)
+
+    def test_un_failure_de_una_celda_local_atestada_se_niega_con_el_job_relanzable(self):
+        # AC-074.10. Bug: la atestación como escape de un rojo del runner (D77).
+        r = RepoRel(self)
+        r.escenario()
+        filas, err = self.negada(r, r.probada(jobs=r.archivo_jobs(jobs=jobs_ok(ios="failure"))), ["ios"])
+        self.assertEqual(filas["ios"]["clase"], "relanzar")
+        self.assertTrue(filas["build"]["ok"])
+
+
+# ============================================================================
+# REQ-074 S4, la lectura de la API (4.4 y 4.5): `jobs-del-run`, `pr-de-release`, `tag-apunta` y `wait-for-ci.sh`.
+# Un `gh` de mentira en el PATH sirve respuestas grabadas: ningún test toca la red. El fake sólo conoce GET.
+# ============================================================================
+REPO_API = "mati-araujo/watermelon-audio"
+ESPERA = os.environ.get("WAIT_FOR_CI") or os.path.join(AQUI, "wait-for-ci.sh")
+RC_REINTENTAR, RC_DEFINITIVA = 10, 11
+
+# Respuestas reales de la API de GitHub (GET), recortadas a los campos que lee el script.
+JOBS_2_28_0 = [
+    {'id': 124424117593, 'name': 'changes', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158444, 'name': 'cpp-tests-tsan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158452, 'name': 'build', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158533, 'name': 'cpp-tests-macos', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158548, 'name': 'cpp-tests', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158590, 'name': 'cpp-tests-asan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+    {'id': 124424158598, 'name': 'ios', 'status': 'completed', 'conclusion': 'success', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'run_id': 41162893826},
+]
+JOBS_CANCELADO = [
+    {'id': 149585047680, 'name': 'changes', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114426, 'name': 'cpp-tests', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114431, 'name': 'ios', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114464, 'name': 'cpp-tests-asan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114480, 'name': 'build', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114521, 'name': 'cpp-tests-tsan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+    {'id': 149585114564, 'name': 'cpp-tests-macos', 'status': 'completed', 'conclusion': 'cancelled', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'run_id': 48667669045},
+]
+JOBS_COMPLETO = [
+    {'id': 150029864724, 'name': 'lints', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029865509, 'name': 'changes', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982864, 'name': 'cpp-tests-asan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982935, 'name': 'ios', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982960, 'name': 'cpp-tests', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982968, 'name': 'build', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029982985, 'name': 'windows-cross', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029983034, 'name': 'cpp-tests-macos', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150029983990, 'name': 'cpp-tests-tsan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+    {'id': 150043231240, 'name': 'gate-final', 'status': 'completed', 'conclusion': 'success', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'run_id': 48798479593},
+]
+JOBS_RELANZADO = [
+    {'id': 123565000958, 'name': 'cpp-tests-macos', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565001180, 'name': 'ios', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565001915, 'name': 'changes', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565003041, 'name': 'build', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565004336, 'name': 'cpp-tests', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565059768, 'name': 'cpp-tests-tsan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+    {'id': 123565076761, 'name': 'cpp-tests-asan', 'status': 'completed', 'conclusion': 'success', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'run_id': 40902822699, 'steps': []},
+]
+RUN_2_28_0 = {'id': 41162893826, 'run_number': 891, 'run_attempt': 1, 'event': 'push', 'head_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'head_branch': 'master', 'status': 'completed', 'conclusion': 'success'}
+RUN_CANCELADO = {'id': 48667669045, 'run_number': 979, 'run_attempt': 1, 'event': 'push', 'head_sha': '84489519d19d224e029197fe9af82550196e16ac', 'head_branch': 'master', 'status': 'completed', 'conclusion': 'failure'}
+RUN_COMPLETO = {'id': 48798479593, 'run_number': 981, 'run_attempt': 1, 'event': 'push', 'head_sha': '3f36d5b532f045471f07601904b92b2f54e93242', 'head_branch': 'master', 'status': 'completed', 'conclusion': 'success'}
+RUN_RELANZADO = {'id': 40902822699, 'run_number': 885, 'run_attempt': 3, 'event': 'pull_request', 'head_sha': '0a191909751780a553ae19fcfa27f722761965ca', 'head_branch': 'release-please--branches--master', 'status': 'completed', 'conclusion': 'success'}
+PULL_416 = {'number': 416, 'merged_at': '2026-10-29T16:10:06Z', 'merge_commit_sha': '314519667fff8c5a8a121b20ca91fa7af855f564', 'base': {'ref': 'master'}, 'head': {'ref': 'release-please--branches--master', 'repo': {'full_name': 'mati-araujo/watermelon-audio'}}, 'labels': [{'name': 'autorelease: tagged'}]}
+PULL_418 = {'number': 418, 'merged_at': '2026-10-31T03:06:16Z', 'merge_commit_sha': '830bd13a13b52701b4f18412dce37d2ffac9c291', 'base': {'ref': 'master'}, 'head': {'ref': 'release-please--branches--master', 'repo': {'full_name': 'mati-araujo/watermelon-audio'}}, 'labels': [{'name': 'autorelease: tagged'}]}
+
+
+FAKE_GH = r'''#!%s
+import json, os, sys, urllib.parse
+args = sys.argv[1:]
+ruta = os.environ["FAKE_GH"]
+with open(ruta + ".log", "a") as f:
+    f.write(json.dumps(args) + "\n")
+u = urllib.parse.urlsplit(args[-1])
+clave = u.path + ("?" + "&".join(sorted(u.query.split("&"))) if u.query else "")
+with open(ruta) as f:
+    tabla = json.load(f)
+r = tabla.get(clave)
+if r is None:
+    sys.stderr.write("gh: Not Found (HTTP 404)\n")
+    sys.exit(1)
+if isinstance(r, list):
+    est = ruta + ".estado"
+    try:
+        with open(est) as f:
+            n = json.load(f)
+    except OSError:
+        n = {}
+    i = n.get(clave, 0)
+    n[clave] = i + 1
+    with open(est, "w") as f:
+        json.dump(n, f)
+    r = r[min(i, len(r) - 1)]
+if r.get("rc", 0) != 0:
+    sys.stderr.write(r.get("stderr", "gh: error\n"))
+    sys.exit(r["rc"])
+sys.stdout.write(r["crudo"] if "crudo" in r else json.dumps(r["cuerpo"]))
+''' % sys.executable
+
+
+def clave_api(endpoint):
+    import urllib.parse
+    u = urllib.parse.urlsplit(endpoint)
+    return u.path + ("?" + "&".join(sorted(u.query.split("&"))) if u.query else "")
+
+
+def ep_runs(s, pagina=1):
+    return "repos/%s/actions/workflows/ci.yml/runs?head_sha=%s&event=push&per_page=100&page=%d" % (REPO_API, s, pagina)
+
+
+def ep_jobs(run_id, pagina=1):
+    return "repos/%s/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d" % (REPO_API, run_id, pagina)
+
+
+def ep_pulls(pagina=1):
+    return "repos/%s/pulls?state=closed&base=master&sort=created&direction=asc&per_page=100&page=%d" % (REPO_API, pagina)
+
+
+def ep_tag(tag):
+    return "repos/%s/git/ref/tags/%s" % (REPO_API, tag)
+
+
+def ep_tag_obj(sha):
+    return "repos/%s/git/tags/%s" % (REPO_API, sha)
+
+
+class Api:
+    """Un directorio con un `gh` de mentira, su tabla de respuestas y el registro de sus llamadas."""
+
+    def __init__(self, test):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="wma-gate-api."))
+        test.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        gh = os.path.join(self.bin, "gh")
+        with open(gh, "w") as f:
+            f.write(FAKE_GH)
+        os.chmod(gh, 0o755)
+        self.ruta = os.path.join(self.tmp, "tabla.json")
+        self.tabla = {}
+
+    def poner(self, endpoint, cuerpo=None, **kw):
+        self.tabla[clave_api(endpoint)] = kw if cuerpo is None else {"cuerpo": cuerpo}
+
+    def secuencia(self, endpoint, *respuestas):
+        self.tabla[clave_api(endpoint)] = [kw if "rc" in kw or "crudo" in kw else {"cuerpo": kw} for kw in respuestas]
+
+    def env(self, **extra):
+        with open(self.ruta, "w") as f:
+            json.dump(self.tabla, f)
+        e = {"PATH": self.bin + os.pathsep + os.environ.get("PATH", ""), "FAKE_GH": self.ruta,
+             "GITHUB_REPOSITORY": REPO_API}
+        e.update(extra)
+        return _env(e)
+
+    def llamadas(self):
+        try:
+            with open(self.ruta + ".log") as f:
+                return [json.loads(l) for l in f if l.strip()]
+        except OSError:
+            return []
+
+    def solo_get(self, test):
+        for args in self.llamadas():
+            test.assertEqual(args[:3], ["api", "--method", "GET"], args)
+            for malo in ("-X", "-f", "-F", "--field", "--raw-field", "--input", "POST", "PUT", "PATCH", "DELETE"):
+                test.assertNotIn(malo, args)
+
+
+def cli_api(api, *args, cwd=None, env=None):
+    p = subprocess.run([sys.executable, "-I", SCRIPT, *args], cwd=cwd or api.tmp, env=api.env(**(env or {})),
+                       capture_output=True, text=True, timeout=120)
+    return p.returncode, p.stdout, p.stderr
+
+
+SHA_A = "ab" * 20
+SHA_B = "cd" * 20
+
+
+def run_d(id=900, numero=1, sha=SHA_A, rama="master", evento="push", status="completed", conclusion="success"):
+    return {"id": id, "run_number": numero, "run_attempt": 1, "event": evento, "head_sha": sha, "head_branch": rama,
+            "status": status, "conclusion": conclusion}
+
+
+def job_d(nombre, concl="success", status="completed", sha=SHA_A, id=None, run_id=900):
+    return {"id": id or (abs(hash(nombre)) % 10**9), "name": nombre, "status": status, "conclusion": concl,
+            "head_sha": sha, "run_id": run_id}
+
+
+def ocho_jobs(sha=SHA_A, run_id=900, **concl):
+    js = []
+    for c in OCHO:
+        k = c.replace("-", "_")
+        v = concl.get(k, "success")
+        js.append(job_d(c, v, "completed" if v is not None else "in_progress", sha, run_id=run_id))
+    return js
+
+
+def servir_run(api, run, jobs, total=None):
+    api.poner(ep_runs(run["head_sha"]), {"total_count": 1, "workflow_runs": [run]})
+    api.poner(ep_jobs(run["id"]), {"total_count": len(jobs) if total is None else total, "jobs": jobs})
+
+
+class TestJobsDelRun(unittest.TestCase):
+    def setUp(self):
+        self.api = Api(self)
+        self.salida = os.path.join(self.api.tmp, "jobs.json")
+
+    def correr(self, sha=SHA_A, env=None):
+        return cli_api(self.api, "jobs-del-run", "--sha=" + sha, "--salida", self.salida, env=env)
+
+    def escrito(self):
+        with open(self.salida, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_2_28_0_con_su_run_real_no_trae_lints_ni_windows_cross(self):
+        # AC-074.11. Bug: dar por presentes celdas que un commit anterior a REQ-074 nunca corrió (run 41162893826).
+        servir_run(self.api, RUN_2_28_0, JOBS_2_28_0)
+        rc, out, err = self.correr(RUN_2_28_0["head_sha"])
+        self.assertEqual(rc, 0, err)
+        d = self.escrito()
+        self.assertEqual((d["sha"], d["run_id"], d["run_number"]), (RUN_2_28_0["head_sha"], 41162893826, 891))
+        self.assertEqual(sorted(d["jobs"]), sorted(c for c in OCHO if c not in ("lints", "windows-cross")))
+        self.assertEqual(set(d["jobs"].values()), {"success"})
+        self.api.solo_get(self)
+
+    def test_un_cancelled_de_runner_se_informa_tal_cual(self):
+        # AC-074.11. Bug: normalizar cancelled a otra cosa: la función decide qué hacer con él (run 48667669045).
+        servir_run(self.api, RUN_CANCELADO, JOBS_CANCELADO)
+        rc, _, err = self.correr(RUN_CANCELADO["head_sha"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.escrito()["jobs"]["cpp-tests-macos"], "cancelled")
+
+    def test_un_run_completo_de_las_ocho_celdas(self):
+        # AC-074.11. Bug: perder una celda al traducir los nombres de job (run 48798479593).
+        servir_run(self.api, RUN_COMPLETO, JOBS_COMPLETO)
+        rc, _, err = self.correr(RUN_COMPLETO["head_sha"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(self.escrito()["jobs"]), sorted(OCHO))
+
+    def test_un_run_relanzado_con_steps_vacios_se_lee_igual(self):
+        # AC-074.11. Bug (D71): usar `steps` para saber qué corrió: en un relanzado vienen vacíos (intento 3 del run 885).
+        run = dict(RUN_RELANZADO, event="push", head_branch="master")
+        servir_run(self.api, run, JOBS_RELANZADO)
+        rc, _, err = self.correr(run["head_sha"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.escrito()["jobs"]["ios"], "success")
+
+    def test_no_mira_la_conclusion_del_run_entero(self):
+        # AC-074.11. Bug (D71): un run en `failure` por la sombra (gate-final) bloquea aunque las ocho celdas estén verdes.
+        servir_run(self.api, run_d(conclusion="failure"), ocho_jobs() + [job_d("gate-final", "failure")])
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        # y al revés: un run en success con una celda de Linux roja no sale
+        self.api = Api(self)
+        servir_run(self.api, run_d(conclusion="success"), ocho_jobs(cpp_tests_asan="failure"))
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+
+    def test_toma_el_run_de_mayor_run_number_de_push_en_master(self):
+        # AC-074.11. Bug: tomar el primero de la lista (un relanzamiento viejo) o un run de otra rama/evento.
+        viejo, nuevo = run_d(id=901, numero=3), run_d(id=902, numero=7)
+        otra_rama, otro_evento, otro_sha = (run_d(id=903, numero=9, rama="x"), run_d(id=904, numero=10, evento="pull_request"),
+                                            run_d(id=905, numero=11, sha=SHA_B))
+        self.api.poner(ep_runs(SHA_A), {"total_count": 5, "workflow_runs": [viejo, otra_rama, nuevo, otro_evento, otro_sha]})
+        self.api.poner(ep_jobs(901), {"total_count": 8, "jobs": ocho_jobs(run_id=901, lints="failure")})
+        self.api.poner(ep_jobs(902), {"total_count": 8, "jobs": ocho_jobs(run_id=902)})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.escrito()["run_id"], 902)
+
+    def test_sin_run_todavia_es_reintentar(self):
+        # AC-074.11. Bug: «no hay run» leído como negativa definitiva: el CI recién arranca cuando el tag aparece.
+        self.api.poner(ep_runs(SHA_A), {"total_count": 0, "workflow_runs": []})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertFalse(os.path.exists(self.salida))
+
+    def test_api_que_no_contesta_es_reintentar_y_nunca_un_archivo(self):
+        # AC-074.11. Bug: 403, JSON roto o paginado incompleto tomados por «terminó»: se publicaría con el run a medias.
+        casos = {
+            "403": lambda a: a.poner(ep_runs(SHA_A), rc=1, stderr="gh: Forbidden (HTTP 403)\n"),
+            "json roto": lambda a: a.poner(ep_runs(SHA_A), crudo="{roto"),
+            "no es objeto": lambda a: a.poner(ep_runs(SHA_A), crudo="[]"),
+            "sin workflow_runs": lambda a: a.poner(ep_runs(SHA_A), {"total_count": 1}),
+            "jobs 403": lambda a: (a.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]}),
+                                   a.poner(ep_jobs(900), rc=1, stderr="gh: Forbidden (HTTP 403)\n")),
+            "jobs json roto": lambda a: (a.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]}),
+                                         a.poner(ep_jobs(900), crudo="{roto")),
+            "total_count menor que lo leído": lambda a: (a.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]}),
+                                                        a.poner(ep_jobs(900), {"total_count": 5, "jobs": ocho_jobs()})),
+            "total_count de otro tipo": lambda a: (a.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]}),
+                                                   a.poner(ep_jobs(900), {"total_count": "8", "jobs": ocho_jobs()})),
+        }
+        for nombre, armar in casos.items():
+            self.api = Api(self)
+            armar(self.api)
+            rc, _, err = self.correr()
+            self.assertEqual(rc, RC_REINTENTAR, (nombre, err))
+            self.assertNotIn("Traceback", err)
+            self.assertFalse(os.path.exists(self.salida), nombre)
+
+    def test_mas_items_que_el_total_count_se_dice_y_es_reintentar(self):
+        # AC-074.11. Bug: aceptar una lectura que contradice su propio total_count (la API cambió entre páginas).
+        servir_run(self.api, run_d(), ocho_jobs(), total=5)
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertIn("más items", err)
+        self.assertFalse(os.path.exists(self.salida))
+
+    def test_paginado_incompleto_es_reintentar_aunque_la_primera_pagina_traiga_las_ocho(self):
+        # AC-074.11. Bug: ignorar total_count: 100 jobs de 101 leídos, y justo el que falta es la celda roja.
+        filler = [job_d("x%d" % i, id=1000 + i) for i in range(92)]
+        pagina1 = ocho_jobs() + filler
+        self.api.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d()]})
+        self.api.poner(ep_jobs(900, 1), {"total_count": 101, "jobs": pagina1})
+        self.api.poner(ep_jobs(900, 2), {"total_count": 101, "jobs": []})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertFalse(os.path.exists(self.salida))
+        self.api.poner(ep_jobs(900, 2), {"total_count": 101, "jobs": [job_d("x93", id=2000)]})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+
+    def test_lee_todas_las_paginas_y_la_celda_en_la_segunda_cuenta(self):
+        # AC-074.11. Bug: leer sólo la primera página: una celda que cae en la segunda figura ausente.
+        filler = [job_d("x%d" % i, id=1000 + i) for i in range(96)]
+        js = ocho_jobs()
+        self.api.poner(ep_runs(SHA_A), {"total_count": 1, "workflow_runs": [run_d(status="in_progress", conclusion=None)]})
+        self.api.poner(ep_jobs(900, 1), {"total_count": 104, "jobs": filler + js[:4]})
+        self.api.poner(ep_jobs(900, 2), {"total_count": 104, "jobs": js[4:]})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(self.escrito()["jobs"]), sorted(OCHO))
+
+    def test_jobs_de_otro_sha_duplicados_o_sin_campos_son_negativa_definitiva(self):
+        # AC-074.11. Bug: aceptar un job de otro commit (un relanzado mezclado), dos «build» o un job sin nombre.
+        base = ocho_jobs()
+        casos = {
+            "otro sha": base[:-1] + [job_d("ios", sha=SHA_B)],
+            "duplicado": base + [job_d("build", id=77)],
+            "sin nombre": base + [{"id": 5, "status": "completed", "conclusion": "success", "head_sha": SHA_A}],
+            "sin head_sha": base + [{"id": 5, "name": "changes", "status": "completed", "conclusion": "success"}],
+            "sin status": base + [{"id": 5, "name": "changes", "conclusion": "success", "head_sha": SHA_A}],
+            "completado sin conclusion": base[:-1] + [{"id": 5, "name": "ios", "status": "completed", "head_sha": SHA_A}],
+        }
+        for nombre, jobs in casos.items():
+            self.api = Api(self)
+            servir_run(self.api, run_d(), jobs)
+            rc, _, err = self.correr()
+            self.assertEqual(rc, RC_DEFINITIVA, (nombre, err))
+            self.assertFalse(os.path.exists(self.salida), nombre)
+
+    def test_termina_con_las_ocho_completas_aunque_el_run_siga_corriendo(self):
+        # AC-074.11. Bug: esperar a gate-final (en sombra, no es celda): el publish esperaría por un job que no decide.
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs() + [job_d("gate-final", None, "in_progress")])
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+
+    def test_una_celda_que_no_termino_con_el_run_en_curso_es_reintentar_y_se_nombra(self):
+        # AC-074.11. Bug: dar por terminado lo que no terminó (una ausencia sólo es definitiva con el run completed).
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(ios=None)[:7])
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertIn("ios", err)
+        self.assertFalse(os.path.exists(self.salida))
+        self.api = Api(self)
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(ios=None))
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertIn("ios", err)
+
+    def test_una_celda_ausente_con_el_run_completo_es_definitiva_y_se_escribe(self):
+        # AC-074.11. Bug: esperar para siempre una celda que el run ya no va a correr: es lo que pasa con 2.28.0.
+        servir_run(self.api, run_d(), [j for j in ocho_jobs() if j["name"] != "lints"])
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("lints", self.escrito()["jobs"])
+
+    def test_corta_antes_si_una_de_linux_termino_en_algo_distinto_de_success(self):
+        # AC-074.11. Bug: esperar 45 min a que termine un run que ya no puede salir verde.
+        for concl in ("failure", "cancelled", "skipped", "timed_out"):
+            self.api = Api(self)
+            js = ocho_jobs(cpp_tests_tsan=concl)
+            js = [j for j in js if j["name"] != "ios"] + [job_d("ios", None, "in_progress")]
+            servir_run(self.api, run_d(status="in_progress", conclusion=None), js)
+            rc, _, err = self.correr()
+            self.assertEqual(rc, RC_DEFINITIVA, (concl, err))
+            self.assertIn("cpp-tests-tsan", err)
+            if concl == "skipped":
+                # AC-074.11. Bug: prometer un `--failed` que GitHub rechaza (no hay jobs fallidos) para un skipped.
+                self.assertNotIn("--failed", err)
+                self.assertIn("commit nuevo", err)
+            else:
+                self.assertIn("gh run rerun 900 --failed", err)
+
+    def test_changes_fallido_deja_las_de_linux_skipped_y_la_salida_es_el_rerun_de_lo_fallido(self):
+        # AC-074.11. Bug: «otra versión» para tres Linux skipped por `needs: changes` cuando `changes` falló: el rerun
+        # de lo fallido sí los relanza.
+        self.servir_changes("failure")
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+        self.assertIn("gh run rerun 900 --failed", err)
+        self.assertNotIn("commit nuevo", err)
+        self.assertFalse(os.path.exists(self.salida))
+
+    def test_sin_ningun_job_fallido_los_skipped_siguen_siendo_otra_version(self):
+        # AC-074.11. Bug: prometer un rerun cuando nada falló y el skip es del filtro `changes`.
+        self.servir_changes("success")
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+        self.assertNotIn("--failed", err)
+        self.assertIn("commit nuevo", err)
+
+    def test_un_run_en_curso_no_promete_un_rerun_inmediato(self):
+        # AC-074.11. Bug: GitHub rechaza `--failed` con el run en curso; el consejo es esperar o cancelar primero.
+        self.servir_changes("failure", status="in_progress")
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+        self.assertIn("esperá a que el run termine", err)
+        self.assertIn("gh run cancel 900", err)
+
+    def test_el_json_registra_si_algun_job_fallo_celda_o_no(self):
+        # AC-074.11. Bug: que `probada` no sepa de un job fallido que no es una celda (`changes`).
+        servir_run(self.api, run_d(), ocho_jobs() + [job_d("changes", "failure")])
+        self.assertEqual(self.correr()[0], 0)
+        self.assertIs(self.escrito()["hay_fallido"], True)
+        self.api = Api(self)
+        servir_run(self.api, run_d(), ocho_jobs() + [job_d("changes", "skipped")])
+        self.assertEqual(self.correr()[0], 0)
+        self.assertIs(self.escrito()["hay_fallido"], False)
+
+    def test_la_espera_no_aconseja_un_rerun_con_el_run_en_curso(self):
+        # AC-074.11. Bug: el «todavía no» proponía `--failed`, que GitHub rechaza con el run sin terminar.
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(ios=None))
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+        self.assertIn("Esperá a que el run termine", err)
+        self.assertIn("lo rechaza con el run en curso", err)
+
+    def servir_changes(self, changes, status="completed"):
+        js = ocho_jobs(cpp_tests="skipped", cpp_tests_asan="skipped", cpp_tests_tsan="skipped") + [job_d("changes", changes)]
+        if status != "completed":
+            js = [j for j in js if j["name"] != "ios"] + [job_d("ios", None, "in_progress")]
+            servir_run(self.api, run_d(status=status, conclusion=None), js)
+        else:
+            servir_run(self.api, run_d(), js)
+
+    def test_corta_antes_si_una_celda_local_dio_failure_pero_no_por_un_cancelled(self):
+        # AC-074.11. Bug: cortar por un cancelled de falta de runner (PR 455): la atestación puede cubrirlo.
+        js = [j for j in ocho_jobs(build="failure") if j["name"] != "ios"] + [job_d("ios", None, "in_progress")]
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), js)
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_DEFINITIVA, err)
+        self.assertIn("build", err)
+        self.api = Api(self)
+        js = [j for j in ocho_jobs(cpp_tests_macos="cancelled") if j["name"] != "ios"] + [job_d("ios", None, "in_progress")]
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), js)
+        rc, _, err = self.correr()
+        self.assertEqual(rc, RC_REINTENTAR, err)
+
+    def test_el_workflow_es_una_constante_sin_variable_de_entorno(self):
+        # AC-074.11. Bug (D73): CI_WORKFLOW_FILE redirigía la espera a otro workflow que dé verde.
+        servir_run(self.api, run_d(), ocho_jobs())
+        rc, _, err = self.correr(env={"CI_WORKFLOW_FILE": "otro.yml", "CI_WORKFLOW": "otro.yml"})
+        self.assertEqual(rc, 0, err)
+        listados = [args[-1] for args in self.api.llamadas() if "/workflows/" in args[-1]]
+        self.assertTrue(listados)
+        for ep in listados:
+            self.assertIn("/workflows/ci.yml/", ep)
+
+    def test_los_rc_de_reintento_y_de_negativa_no_se_confunden_con_traceback_ni_uso(self):
+        # AC-074.11. Bug: el reintento con el rc 1 de un traceback o el 2 de argparse: wait-for-ci.sh no podría distinguirlos.
+        self.assertNotIn(RC_REINTENTAR, (0, 1, 2, 3))
+        self.assertNotIn(RC_DEFINITIVA, (0, 1, 2, 3, RC_REINTENTAR))
+        rc, _, _ = cli_api(self.api, "jobs-del-run", "--sha=" + SHA_A)
+        self.assertEqual(rc, 2)
+        rc, _, _ = cli_api(self.api, "jobs-del-run", "--sha=HEAD", "--salida", self.salida)
+        self.assertEqual(rc, 2)
+
+    def test_la_salida_se_escribe_entera_o_no_se_escribe(self):
+        # AC-074.11. Bug: un archivo a medias que el lector toma por válido.
+        with open(self.salida, "w") as f:
+            f.write("viejo")
+        self.api.poner(ep_runs(SHA_A), {"total_count": 0, "workflow_runs": []})
+        self.correr()
+        with open(self.salida) as f:
+            self.assertEqual(f.read(), "viejo")
+        servir_run(self.api, run_d(), ocho_jobs())
+        self.assertEqual(self.correr()[0], 0)
+        self.assertEqual(self.escrito()["sha"], SHA_A)
+
+
+def pr_d(numero, merged="2026-12-01T10:00:00Z", label="autorelease: pending", sha=SHA_A, base="master",
+         head="release-please--branches--master", repo=REPO_API):
+    return {"number": numero, "merged_at": merged, "merge_commit_sha": sha, "base": {"ref": base},
+            "head": {"ref": head, "repo": {"full_name": repo} if repo else None}, "labels": [{"name": label}] if label else []}
+
+
+class TestPrDeRelease(unittest.TestCase):
+    def setUp(self):
+        self.api = Api(self)
+
+    def correr(self):
+        return cli_api(self.api, "pr-de-release")
+
+    def servir(self, *prs, pagina=1):
+        self.api.poner(ep_pulls(pagina), list(prs))
+
+    def salida(self, out):
+        d = dict(l.split("=", 1) for l in out.splitlines())
+        return d
+
+    def test_sin_ningun_pr_pending_es_sin_corte_con_rc_0(self):
+        # AC-074.10. Bug: «sin corte» tomado por error (el workflow seguiría con un sha vacío) o por un tag a crear.
+        self.servir(PULL_416, PULL_418)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.salida(out), {"corte": "false"})
+        self.api.solo_get(self)
+
+    def test_un_pr_pending_mergeado_da_su_merge_commit_sha(self):
+        # AC-074.10. Bug: tomar el head del PR o el HEAD de master en vez del commit de merge.
+        self.servir(PULL_416, pr_d(500, sha=SHA_B), PULL_418)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.salida(out), {"corte": "true", "sha": SHA_B, "pr": "500"})
+
+    def test_pr_cerrado_sin_mergear_con_la_label_no_cuenta(self):
+        # AC-074.10. Bug: contar los PR 139, 200 y 203 (cerrados sin mergear, con `autorelease: pending`): 0 cortes y no 3.
+        self.servir(pr_d(139, merged=None), pr_d(200, merged=None), pr_d(203, merged=None), pr_d(500, sha=SHA_B))
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.salida(out)["pr"], "500")
+        self.servir(pr_d(139, merged=None), pr_d(203, merged=None))
+        rc, out, err = self.correr()
+        self.assertEqual((rc, self.salida(out)), (0, {"corte": "false"}))
+
+    def test_dos_pr_pending_mergeados_son_negativa_con_sus_numeros(self):
+        # AC-074.10. Bug: tomar el último: dos cortes pendientes son una ambigüedad que decide un humano.
+        self.servir(pr_d(500, sha=SHA_A), pr_d(501, sha=SHA_B))
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 1)
+        self.assertIn("500", err)
+        self.assertIn("501", err)
+        self.assertNotIn("corte=true", out)
+        self.assertNotIn("sha=", out)
+
+    def test_la_label_es_exacta(self):
+        # AC-074.10. Bug: un contains: «autorelease: pending-algo» o con otra capitalización dispara un corte.
+        for label in ("autorelease: pending ", "Autorelease: pending", "autorelease:pending", "autorelease: tagged",
+                      "autorelease: pending-x", "pending"):
+            self.servir(pr_d(500, label=label))
+            rc, out, err = self.correr()
+            self.assertEqual((rc, self.salida(out)), (0, {"corte": "false"}), label)
+
+    def test_lee_todas_las_paginas_hasta_una_de_menos_de_100(self):
+        # AC-074.10. Bug: leer sólo la primera página: con más de 100 PR cerrados el pending de la segunda no aparece.
+        self.servir(*[pr_d(i, merged=None, label=None) for i in range(100)])
+        self.servir(pr_d(500, sha=SHA_B), pagina=2)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.salida(out)["pr"], "500")
+        self.assertEqual(len([a for a in self.api.llamadas() if "pulls" in a[-1]]), 2)
+
+    def test_un_pending_en_la_primera_pagina_y_otro_en_la_segunda_son_dos(self):
+        # AC-074.10. Bug: cortar la lectura al primer encontrado.
+        self.servir(pr_d(500, sha=SHA_A), *[pr_d(i, merged=None, label=None) for i in range(99)])
+        self.servir(pr_d(501, sha=SHA_B), pagina=2)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 1)
+        self.assertIn("501", err)
+
+    def test_un_pr_con_datos_que_no_son_de_este_repo_o_de_release_please_es_negativa(self):
+        # AC-074.10. Bug: tagear el commit de un PR de un fork o de otra base con la label puesta a mano.
+        for malo in (pr_d(500, sha="no-es-un-sha"), pr_d(500, sha=None), pr_d(500, sha=SHA_A.upper()), pr_d(500, base="otra"),
+                     pr_d(500, head="mi-rama"), pr_d(500, repo="otro/repo"), pr_d(500, repo=None)):
+            self.servir(malo)
+            rc, out, err = self.correr()
+            self.assertEqual(rc, 1, malo)
+            self.assertNotIn("corte=true", out)
+
+    def test_cualquier_lectura_rota_es_negativa_sin_salida(self):
+        # AC-074.10. Bug: una lectura rota tomada por «sin corte»: el release del día no se corta y nadie lo sabe.
+        casos = [dict(rc=1, stderr="gh: Forbidden (HTTP 403)\n"), dict(crudo="{roto"), dict(crudo="{}"),
+                 {"cuerpo": [{"number": 1}]}, {"cuerpo": ["x"]}, {"cuerpo": [dict(pr_d(5), labels=None)]},
+                 {"cuerpo": [dict(pr_d(5), merged_at=5)]}, {"cuerpo": [{"number": "x", "merged_at": None, "labels": []}]}]
+        for caso in casos:
+            self.api = Api(self)
+            self.api.tabla[clave_api(ep_pulls(1))] = caso
+            rc, out, err = self.correr()
+            self.assertEqual(rc, 1, caso)
+            self.assertEqual(out, "", caso)
+            self.assertNotIn("Traceback", err)
+
+    def test_la_segunda_pagina_que_falla_es_negativa(self):
+        # AC-074.10. Bug: un paginado a medias tomado por completo.
+        self.servir(*[pr_d(i, merged=None, label=None) for i in range(100)])
+        self.api.poner(ep_pulls(2), rc=1, stderr="gh: Forbidden (HTTP 403)\n")
+        rc, out, _ = self.correr()
+        self.assertEqual((rc, out), (1, ""))
+
+    def test_sin_el_repo_en_el_entorno_es_negativa(self):
+        # AC-074.10. Bug: adivinar el repo (de un remoto o de `gh repo view`) y consultar otro.
+        self.servir()
+        for malo in ("no es un repo", "", "a/b/c", "../x", "dueño/repo con espacio"):
+            rc, out, _ = cli_api(self.api, "pr-de-release", env={"GITHUB_REPOSITORY": malo})
+            self.assertEqual((rc, out), (1, ""), malo)
+        self.assertEqual(self.api.llamadas(), [])
+
+    def test_la_salida_es_apta_para_github_output(self):
+        # AC-074.10. Bug: un valor con salto de línea inyecta otra clave en $GITHUB_OUTPUT.
+        self.servir(pr_d(500, sha=SHA_B))
+        _, out, _ = self.correr()
+        for l in out.splitlines():
+            self.assertRegex(l, r"^(corte=(true|false)|sha=[0-9a-f]{40}|pr=[0-9]+)$")
+
+
+class TestTagApunta(unittest.TestCase):
+    def setUp(self):
+        self.api = Api(self)
+        self.r = Repo(self)
+        self.r.escribir("gradle.properties", "group=x\nversion=2.29.0\n")
+        self.r.commit("version")
+        self.s = self.r.git("rev-parse", "HEAD").strip()
+
+    def correr(self, tag="v2.29.0", sha=None):
+        return cli_api(self.api, "tag-apunta", "--tag=" + tag, "--sha=" + (sha or self.s), cwd=self.r.d)
+
+    def ref_liviana(self, tag, sha):
+        self.api.poner(ep_tag(tag), {"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": sha}})
+
+    def test_un_tag_liviano_sobre_S_con_la_version_del_gradle_pasa(self):
+        # AC-074.10. Bug: el caso feliz del corte: sin él nunca se llega al PR.
+        self.ref_liviana("v2.29.0", self.s)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.api.solo_get(self)
+
+    def test_un_tag_anotado_se_dereferencia_hasta_el_commit(self):
+        # AC-074.10. Bug: comparar el sha del objeto tag con S: un tag anotado correcto sería «otro sha».
+        obj = "ef" * 20
+        self.api.poner(ep_tag("v2.29.0"), {"ref": "refs/tags/v2.29.0", "object": {"type": "tag", "sha": obj}})
+        self.api.poner(ep_tag_obj(obj), {"sha": obj, "object": {"type": "commit", "sha": self.s}})
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+        self.api.poner(ep_tag_obj(obj), {"sha": obj, "object": {"type": "commit", "sha": SHA_B}})
+        self.assertEqual(self.correr()[0], 1)
+
+    def test_un_tag_en_otro_sha_es_negativa_con_los_comandos_para_borrarlo(self):
+        # AC-074.10. Bug: no comparar el sha: se publicaría lo que otro commit probó. La salida es borrar tag y release.
+        self.ref_liviana("v2.29.0", SHA_B)
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 1)
+        self.assertIn("gh release delete v2.29.0", err)
+        self.assertIn("git push origin :refs/tags/v2.29.0", err)
+        self.assertIn(self.s[:12], err)
+
+    def test_el_tag_tiene_que_ser_v_mas_la_version_del_gradle_de_S(self):
+        # AC-074.10. Bug: tagear 2.30.0 sobre un commit que dice 2.29.0.
+        self.ref_liviana("v2.30.0", self.s)
+        rc, _, err = self.correr(tag="v2.30.0")
+        self.assertEqual(rc, 1)
+        self.assertIn("2.29.0", err)
+
+    def test_la_version_sale_de_S_aunque_el_checkout_sea_otro_commit(self):
+        # AC-074.10. Bug: leer el gradle.properties del disco cuando el cwd no es S.
+        self.r.escribir("gradle.properties", "version=9.9.9\n")
+        self.r.commit("otra version")
+        self.ref_liviana("v2.29.0", self.s)
+        rc, _, err = self.correr()
+        self.assertEqual(rc, 0, err)
+
+    def test_una_respuesta_por_prefijo_o_de_otro_ref_no_vale(self):
+        # AC-074.10. Bug: la API puede devolver una lista por prefijo (v2.29 -> v2.29.0, v2.29.1): se toma el primero.
+        self.api.poner(ep_tag("v2.29.0"), [{"ref": "refs/tags/v2.29.0", "object": {"type": "commit", "sha": self.s}}])
+        self.assertEqual(self.correr()[0], 1)
+        self.api.poner(ep_tag("v2.29.0"), {"ref": "refs/tags/v2.29.0-rc1", "object": {"type": "commit", "sha": self.s}})
+        self.assertEqual(self.correr()[0], 1)
+
+    def test_api_rota_o_tag_inexistente_es_negativa(self):
+        # AC-074.10. Bug: un 404 o un 403 leídos como «no hay nada que comparar».
+        for caso in (dict(rc=1, stderr="gh: Not Found (HTTP 404)\n"), dict(crudo="{roto"), {"cuerpo": {"object": 1}},
+                     {"cuerpo": {"ref": "refs/tags/v2.29.0", "object": {"type": "blob", "sha": self.s}}},
+                     {"cuerpo": {"ref": "refs/tags/v2.29.0", "object": {"type": "commit", "sha": "x"}}}):
+            self.api = Api(self)
+            self.api.tabla[clave_api(ep_tag("v2.29.0"))] = caso
+            rc, _, err = self.correr()
+            self.assertEqual(rc, 1, caso)
+            self.assertNotIn("Traceback", err)
+
+    def test_un_nombre_de_tag_que_no_es_v_version_es_uso_incorrecto(self):
+        # AC-074.10. Bug: un tag con `..`, espacios o un guion inicial llega a la URL de la API.
+        for malo in ("2.29.0", "v", "v2.29.0/../x", "v2 29", "--help", "refs/tags/v2.29.0", ""):
+            rc, _, err = self.correr(tag=malo)
+            self.assertEqual(rc, 2, malo)
+            self.assertEqual(self.api.llamadas(), [])
+
+
+class TestEsperaCi(unittest.TestCase):
+    def setUp(self):
+        self.api = Api(self)
+        self.dir = os.path.join(self.api.tmp, "scripts")
+        os.makedirs(self.dir)
+        shutil.copy(ESPERA, os.path.join(self.dir, "wait-for-ci.sh"))
+        shutil.copy(SCRIPT, os.path.join(self.dir, "gate-attestation.py"))
+        self.salida = os.path.join(self.api.tmp, "jobs.json")
+
+    def correr(self, techo="60", env=None, args=None):
+        e = self.api.env(WAIT_CEILING_SECONDS=techo, WAIT_INTERVAL_SECONDS="0", **(env or {}))
+        a = args if args is not None else [SHA_A, self.salida]
+        p = subprocess.run(["bash", os.path.join(self.dir, "wait-for-ci.sh")] + a, env=e, capture_output=True, text=True,
+                           timeout=40, cwd=self.api.tmp)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_espera_y_sale_0_cuando_el_run_termina_dejando_el_json(self):
+        # AC-074.11. Bug: el bucle no reintenta un «todavía no» o no deja el archivo que lee `probada`.
+        self.api.secuencia(ep_runs(SHA_A), {"total_count": 0, "workflow_runs": []},
+                           {"total_count": 1, "workflow_runs": [run_d()]})
+        self.api.poner(ep_jobs(900), {"total_count": 8, "jobs": ocho_jobs()})
+        rc, out, err = self.correr()
+        self.assertEqual(rc, 0, out + err)
+        with open(self.salida, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["sha"], SHA_A)
+        self.api.solo_get(self)
+
+    def test_techo_vencido_es_negativa_que_nombra_la_celda_y_la_salida(self):
+        # AC-074.11. Bug: un techo que vence sin decir qué faltaba ni cómo salir (cancelar o relanzar el job).
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(cpp_tests_macos=None))
+        rc, out, err = self.correr(techo="0")
+        self.assertEqual(rc, 1)
+        self.assertIn("cpp-tests-macos", err)
+        self.assertIn("gh run cancel 900", err)
+        self.assertIn("gh run rerun 900", err)
+        self.assertFalse(os.path.exists(self.salida))
+
+    def test_una_negativa_definitiva_sale_1_sin_seguir_esperando(self):
+        # AC-074.11. Bug: reintentar hasta el techo con una celda de Linux ya en failure.
+        servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs(cpp_tests_asan="failure"))
+        rc, out, err = self.correr(techo="5")
+        self.assertEqual(rc, 1)
+        self.assertIn("cpp-tests-asan", err)
+        self.assertEqual(len([a for a in self.api.llamadas() if "/jobs" in a[-1]]), 1)
+
+    def test_un_rc_desconocido_es_negativa_y_no_reintento(self):
+        # AC-074.11. Bug: `*) sleep` ante un traceback (rc 3) o un 1: se espera 45 min un script roto.
+        for rc_falso in ("1", "2", "3", "7", "139"):
+            marca = os.path.join(self.api.tmp, "n-" + rc_falso)
+            with open(os.path.join(self.dir, "gate-attestation.py"), "w") as f:
+                f.write("import sys\nopen(%r, 'a').write('x')\nsys.exit(%s)\n" % (marca, rc_falso))
+            rc, out, err = self.correr(techo="5")
+            self.assertEqual(rc, 1, rc_falso)
+            with open(marca) as f:
+                self.assertEqual(f.read(), "x", rc_falso)
+
+    def test_el_workflow_no_se_cambia_por_variable_de_entorno(self):
+        # AC-074.11. Bug (D73): CI_WORKFLOW_FILE apunta la espera a otro workflow.
+        servir_run(self.api, run_d(), ocho_jobs())
+        rc, out, err = self.correr(env={"CI_WORKFLOW_FILE": "otro.yml"})
+        self.assertEqual(rc, 0, out + err)
+        for args in self.api.llamadas():
+            self.assertNotIn("otro.yml", args[-1])
+
+    def test_sin_argumentos_es_uso_incorrecto(self):
+        # AC-074.11. Bug: esperar sin saber qué sha ni dónde dejar el JSON.
+        self.assertNotEqual(self.correr(args=[])[0], 0)
+        self.assertNotEqual(self.correr(args=[SHA_A])[0], 0)
+        self.assertEqual(self.api.llamadas(), [])
+
+
+# ============================================================================
+# REQ-074 S4, 4.7 y 4.8: las negativas con sus comandos, la fixture de release completa, el ensayo sobre 2.28.0
+# y la salida de punta a punta contra un remoto bare (los comandos que imprime la negativa se EJECUTAN).
+# ============================================================================
+GATE_STUB = r'''#!/usr/bin/env bash
+# gate.sh de mentira: escribe una atestacion valida con `registrar`, como lo haria el real tras un verde.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python3 - <<'PY'
+import json, os, subprocess, sys, tempfile
+def run(*a):
+    return subprocess.run(a, check=True, capture_output=True, text=True).stdout
+digs = dict(l.split("\t") for l in run("python3", "scripts/gate-attestation.py", "digest").splitlines())
+legado = run("python3", "scripts/gate-digest.py").strip()
+pins = {k: v for k, v in json.load(open(".github/toolchain-pins.json")).items() if not k.startswith("_")}
+sf3 = json.loads(run("python3", "scripts/gate-attestation.py", "sf3"))
+celdas = {c: {"resultado": "verde", "segundos": 1, "versiones": pins} for c in digs}
+celdas["cpp-tests-macos"]["extra"] = {"tests": 10, "salteados_por_recurso": 2, "salteados_otros": 0, "sf3": sf3}
+corrida = {"arranque": {"digests": digs, "legado": legado}, "guardrails": "verde", "total_seconds": 1, "celdas": celdas}
+fd, ruta = tempfile.mkstemp()
+with os.fdopen(fd, "w") as f:
+    json.dump(corrida, f)
+doc = run("python3", "scripts/gate-attestation.py", "registrar", "--corrida", ruta)
+os.unlink(ruta)
+with open(".github/local-gate.json", "w") as f:
+    f.write(doc)
+PY
+'''
+GH_LOG = r'''#!/bin/sh
+printf '%s\n' "$*" >> "$GH_LOG"
+'''
+
+
+def con_sha(jobs, s, run_id=900):
+    return [dict(j, head_sha=s, run_id=run_id) for j in jobs]
+
+
+def comandos_de(err):
+    """Los comandos del bloque «Para atestar» de la negativa, tal cual salieron (sin el sangrado)."""
+    out, dentro = [], False
+    for l in err.splitlines():
+        if l.startswith("Para atestar"):
+            dentro = True
+        elif dentro and not l.strip():
+            break
+        elif dentro and l.startswith("    "):
+            out.append(l[4:])
+    return out
+
+
+class TestNegativas(unittest.TestCase):
+    def sin_prueba(self, **kw):
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        return r, s
+
+    def test_celda_local_sin_prueba_trae_celda_motivo_y_los_comandos_exactos(self):
+        # AC-074.11. Bug: una negativa que dice «falta algo» sin celda ni comandos: nadie sabe cómo salir (D79).
+        r, s = self.sin_prueba()
+        rc, out, err = r.probada("--tag=v2.29.0")
+        self.assertEqual(rc, 1)
+        for c in LOCALES:
+            self.assertIn("- %s: " % c, err)
+        cmds = comandos_de(err)
+        s12 = s[:12]
+        self.assertEqual(cmds, [
+            "git fetch origin",
+            'git worktree add --detach "../atestacion-%s" %s' % (s12, s),
+            'cd "../atestacion-%s"' % s12,
+            'cp "$(git rev-parse --git-common-dir)/../local.properties" .',
+            "WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend",
+            "git add .github/local-gate.json",
+            'git commit -m "ci: atestacion de %s"' % s12,
+            "git push origin HEAD:refs/heads/atestacion/%s" % s,
+            "gh workflow run publish.yml --ref v2.29.0"])
+        self.assertIn("local.properties", err)
+
+    def test_el_local_gate_de_S_ilegible_trae_los_comandos_y_saca_el_archivo_antes_del_gate(self):
+        # AC-074.11. Bug: «arreglá la lectura» de un commit inmutable, sin comandos de atestar.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        s = r.aparte(s, {ATESTACION: "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> x\n"})
+        r.suelto(s)
+        r.master(s)
+        rc, out, err = r.probada("--tag=v2.29.0", sha=s, jobs=r.archivo_jobs(sha=s))
+        self.assertEqual(rc, 1)
+        cmds = comandos_de(err)
+        self.assertTrue(cmds, err)
+        i = cmds.index("git rm -q .github/local-gate.json")
+        self.assertEqual(cmds[i + 1], 'git commit -m "ci: saca la atestacion ilegible de %s"' % s[:12])
+        self.assertEqual(cmds[i + 2], "WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend")
+        self.assertNotIn("arreglá la lectura", err)
+
+    def test_master_ilegible_con_S_sin_prueba_trae_los_comandos_sin_sacar_nada_y_dice_que_se_arregla_aparte(self):
+        # AC-074.11. Bug: la celda quedaba en sólo «ilegible»: la negativa remitía a comandos «de arriba» que no existían.
+        r, s = self.sin_prueba()
+        r.master(r.aparte(s, {ATESTACION: "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> x\n"}))
+        rc, out, err = r.probada("--tag=v2.29.0")
+        self.assertEqual(rc, 1)
+        cmds = comandos_de(err)
+        self.assertIn("WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend", cmds)
+        self.assertEqual(cmds[-1], "gh workflow run publish.yml --ref v2.29.0")
+        self.assertNotIn("git rm -q .github/local-gate.json", cmds)
+        self.assertNotIn("git push origin --delete atestacion/%s" % s, cmds)
+        self.assertIn("se arregla en master, aparte", err)
+        self.assertNotIn("--unshallow", err)
+        for c in LOCALES:
+            self.assertEqual(r.filas(out)[c]["clase"], "atestar+ilegible")
+
+    def test_rama_ilegible_con_S_sin_prueba_empieza_por_borrarla_y_el_pie_remite_a_esos_comandos(self):
+        # AC-074.11. Bug: «se borra y se rehace (arriba)» sin comandos arriba.
+        r, s = self.sin_prueba()
+        r.rama_att(s, r.aparte(s, {ATESTACION: "{roto"}))
+        _, _, err = r.probada()
+        cmds = comandos_de(err)
+        self.assertEqual(cmds[0], "git push origin --delete atestacion/%s" % s)
+        self.assertIn("bash scripts/gate.sh --no-amend", "\n".join(cmds))
+        self.assertIn("el primero la borra", err)
+
+    def test_con_la_rama_valida_no_se_saca_nada_aunque_el_arbol_de_S_este_roto(self):
+        # AC-074.11. Bug: borrar de la punta de la rama lo que ya sirve (el gate corre desde su punta).
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        s = r.aparte(s, {ATESTACION: "{roto"})
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(r.doc_valido(("build",)))}))
+        r.suelto(s)
+        r.master(s)
+        _, _, err = r.probada(sha=s, jobs=r.archivo_jobs(sha=s))
+        self.assertNotIn("git rm -q .github/local-gate.json", comandos_de(err))
+
+    def test_sin_el_de_S_roto_no_hay_git_rm(self):
+        # AC-074.11. Bug: sacar un archivo que no existe y hacer fallar los comandos.
+        r, s = self.sin_prueba()
+        _, _, err = r.probada()
+        self.assertNotIn("git rm -q .github/local-gate.json", comandos_de(err))
+
+    def test_sin_tag_el_redisparo_es_el_corte(self):
+        # AC-074.10. Bug: mandar a publicar un tag que todavía no existe (el corte no crea el tag si no está probado).
+        r, s = self.sin_prueba()
+        _, _, err = r.probada()
+        self.assertEqual(comandos_de(err)[-1], "gh workflow run release-please.yml")
+
+    def test_rama_valida_pero_incompleta_el_worktree_parte_de_su_punta(self):
+        # AC-074.11. Bug: empezar de cero y pisar con un push lo que otro ya atestó (el push no sería fast-forward).
+        r, s = self.sin_prueba()
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(r.doc_valido(("build",)))}))
+        _, _, err = r.probada()
+        cmds = comandos_de(err)
+        self.assertIn('git worktree add --detach "../atestacion-%s" origin/atestacion/%s' % (s[:12], s), cmds)
+        self.assertNotIn("git push origin --delete atestacion/%s" % s, cmds)
+
+    def test_rama_que_existe_y_no_es_valida_empieza_por_borrarla(self):
+        # AC-074.11. Bug: un push a una rama inválida que no la arregla: seguiría negando con otro motivo.
+        r, s = self.sin_prueba()
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(), "docs/guia.md": "otra\n"}))
+        _, _, err = r.probada()
+        cmds = comandos_de(err)
+        self.assertEqual(cmds[0], "git push origin --delete atestacion/%s" % s)
+        self.assertIn('git worktree add --detach "../atestacion-%s" %s' % (s[:12], s), cmds)
+
+    def test_linux_skipped_o_ausente_no_promete_rerun_y_dice_que_la_salida_es_otra_version(self):
+        # AC-074.11. Bug: `--failed` sobre un job skipped lo rechaza GitHub (no hay fallidos) y relanzar el run entero no
+        # sirve si el skip viene de `changes` con code=false: la salida es un commit nuevo, no un rerun.
+        r = RepoRel(self)
+        r.escenario()
+        jobs = jobs_ok(cpp_tests="failure", cpp_tests_tsan="skipped", cpp_tests_asan=ABSENTE)
+        rc, out, err = r.probada(jobs=r.archivo_jobs(run_id=4242, jobs=jobs))
+        self.assertEqual(rc, 1)
+        self.assertIn("    gh run rerun 4242 --failed", err.splitlines())
+        self.assertNotIn("    gh run rerun 4242", err.splitlines())
+        self.assertEqual(err.count("rerun"), 1, err)
+        self.assertIn("los que fallaron o se cancelaron (cpp-tests):", err)
+        self.assertIn("cpp-tests-asan, cpp-tests-tsan: ese commit no corrió esa celda en el CI", err)
+        self.assertIn("la salida es un commit nuevo, otra versión", err)
+        for c in ("cpp-tests", "cpp-tests-tsan", "cpp-tests-asan"):
+            self.assertIn("- %s: " % c, err)
+        self.assertEqual(comandos_de(err), [])
+
+    def test_linux_skipped_con_un_job_fallido_en_el_run_propone_el_rerun_de_lo_fallido(self):
+        # AC-074.11. Bug: `needs: changes` con `changes` en failure deja las tres de Linux skipped y «otra versión» las condena.
+        r = RepoRel(self)
+        r.escenario()
+        jobs = jobs_ok(cpp_tests="skipped", cpp_tests_tsan="skipped", cpp_tests_asan="skipped")
+        rc, out, err = r.probada(jobs=r.archivo_jobs(run_id=4242, jobs=jobs, hay_fallido=True))
+        self.assertEqual(rc, 1)
+        self.assertIn("    gh run rerun 4242 --failed", err.splitlines())
+        self.assertEqual(err.count("rerun"), 1, err)
+        self.assertNotIn("otra versión", err)
+        self.assertIn("y después volvé a disparar el workflow.", err)
+        self.assertEqual(comandos_de(err), [])
+        self.assertTrue(all(not f["ok"] for c, f in r.filas(out).items() if c in ("cpp-tests", "cpp-tests-asan", "cpp-tests-tsan")))
+        # Con una celda propia en failure y las otras skipped, un solo rerun las cubre a todas.
+        jobs = jobs_ok(cpp_tests="failure", cpp_tests_tsan="skipped", cpp_tests_asan="skipped")
+        rc, out, err = r.probada(jobs=r.archivo_jobs(run_id=4242, jobs=jobs, hay_fallido=True))
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.count("rerun"), 1, err)
+        self.assertIn("el mismo comando los relanza", err)
+
+    def test_hay_fallido_no_booleano_es_una_entrada_invalida_y_no_cambia_el_rc(self):
+        # AC-074.11. Bug: aceptar cualquier cosa en el campo nuevo del JSON de jobs.
+        r = RepoRel(self)
+        r.escenario()
+        for malo in ("true", 1, [], None):
+            rc, out, err = r.probada(jobs=r.archivo_jobs(
+                crudo=json.dumps({"sha": r.sha(), "run_id": 1, "jobs": jobs_ok(), "hay_fallido": malo})))
+            self.assertEqual(rc, 1, malo)
+            self.assertIn("hay_fallido", err)
+        rc, out, err = r.probada(jobs=r.archivo_jobs(hay_fallido=True))
+        self.assertEqual(rc, 0, err)
+
+    def test_linux_sin_ningun_fallido_no_trae_rerun_ni_el_redisparo(self):
+        # AC-074.11. Bug: «volvé a disparar el workflow» tras una salida que no es un rerun.
+        r = RepoRel(self)
+        r.escenario()
+        jobs = jobs_ok(cpp_tests_tsan="skipped", cpp_tests_asan=ABSENTE)
+        rc, out, err = r.probada(jobs=r.archivo_jobs(run_id=4242, jobs=jobs))
+        self.assertEqual(rc, 1)
+        self.assertNotIn("rerun", err)
+        self.assertNotIn("volvé a disparar el workflow", err)
+        self.assertIn("commit nuevo", err)
+
+    def test_un_commit_sin_el_gate_por_celda_no_tiene_salida(self):
+        # AC-074.11. Bug: prometer comandos que no pueden funcionar sobre un commit anterior a REQ-074.
+        r = RepoRel(self)
+        r.commit("x")
+        r.git("rm", "-q", "-f", "scripts/affected-gates.py")
+        r.commit("viejo")
+        r.suelto()
+        r.master()
+        copia = os.path.join(r.raiz, "confiable")
+        os.makedirs(copia)
+        shutil.copy(SCRIPT, os.path.join(copia, "gate-attestation.py"))
+        _, _, err = r.probada(script=os.path.join(copia, "gate-attestation.py"))
+        self.assertEqual(comandos_de(err), [])
+        self.assertIn("no tiene salida", err)
+        self.assertNotIn("gate.sh", err)
+
+    def test_nada_ajeno_sin_sanear_en_la_salida_ni_en_el_resumen(self):
+        # AC-074.11. Bug: el contenido de la rama es dato: una versión con `@usuario`, HTML o un salto de línea llegaría al log y al resumen.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        malo = "x\n@evil <b>hola</b> `rm -rf` ::error::"
+        e = r.entrada("ios")
+        v = dict(e["versiones"], xcode=malo)
+        d = r.doc_valido(("build", "windows-cross", MACOS))
+        d["celdas"]["ios"] = r.entrada("ios", versiones=v)
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(d)}))
+        resumen = os.path.join(r.raiz, "resumen.md")
+        rc, out, err = r.probada("--resumen", resumen)
+        self.assertEqual(rc, 1)
+        with open(resumen, encoding="utf-8") as f:
+            md = f.read()
+        for texto in (out, err, md):
+            for veneno in ("@evil", "<b>", "`rm", "::"):
+                self.assertNotIn(veneno, texto)
+        for l in out.splitlines():
+            self.assertEqual(l.count("\t"), 4, l)
+        self.assertIn("| ios | NO |", md)
+        self.assertIn("```", md)
+
+    def test_el_resumen_trae_las_ocho_filas_y_los_comandos(self):
+        # AC-074.11. Bug: negar sólo en el log: quien mira el run de Actions no ve qué hacer.
+        r, s = self.sin_prueba()
+        resumen = os.path.join(r.raiz, "resumen.md")
+        r.probada("--tag=v2.29.0", "--resumen", resumen)
+        with open(resumen, encoding="utf-8") as f:
+            md = f.read()
+        for c in OCHO:
+            self.assertIn("| %s |" % c, md)
+        self.assertIn("git push origin HEAD:refs/heads/atestacion/%s" % s, md)
+        self.assertIn("gh workflow run publish.yml --ref v2.29.0", md)
+
+    def test_un_tag_que_no_es_v_version_es_uso_incorrecto_y_no_llega_a_los_comandos(self):
+        # AC-074.11. Bug: un tag con comillas o `;` interpolado en los comandos que el usuario va a copiar.
+        r, s = self.sin_prueba()
+        for malo in ("v1; rm -rf ~", "v1$(x)", "main", "v1 2", ""):
+            rc, out, err = r.probada("--tag=" + malo)
+            self.assertEqual(rc, 2, malo)
+
+
+class TestEnsayoDeRelease(unittest.TestCase):
+    """4.8: cadena entera jobs-del-run -> probada sobre respuestas grabadas, sin red."""
+
+    def encadenar(self, r, jobs_api, run, s, tag=None, rc_esperado=None):
+        api = Api(self)
+        run = dict(run, head_sha=s)
+        servir_run(api, run, con_sha(jobs_api, s, run["id"]))
+        salida = os.path.join(api.tmp, "jobs.json")
+        rc, _, err = cli_api(api, "jobs-del-run", "--sha=" + s, "--salida", salida)
+        self.assertEqual(rc, 0, err)
+        with open(salida, encoding="utf-8") as f:
+            return r.probada(jobs=salida)
+
+    def release(self, doc_celdas=LOCALES):
+        r = RepoRel(self)
+        r.escribir("gradle.properties", "version=2.29.0\n")
+        r.git("add", "-A")
+        r.doc(r.doc_valido(doc_celdas))
+        r.commit("release 2.29.0")
+        r.suelto()
+        r.master()
+        return r, r.sha()
+
+    def test_una_release_completa_pasa(self):
+        # AC-074.10. Bug: el caso feliz de punta a punta (run grabado de 8 celdas + atestación del árbol): sin él nunca hay release.
+        r, s = self.release()
+        rc, out, err = self.encadenar(r, JOBS_COMPLETO, RUN_COMPLETO, s)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(r.filas(out)), sorted(OCHO))
+
+    def test_falta_cada_una_de_las_ocho_y_se_niega_nombrandola(self):
+        # AC-074.10. Bug: una celda que no se mira: el release sale con una sin probar (una fixture por celda).
+        for c in OCHO:
+            if c in LINUX:
+                r, s = self.release()
+                jobs = [j for j in JOBS_COMPLETO if j["name"] != c]
+            else:
+                r, s = self.release(tuple(x for x in LOCALES if x != c))
+                jobs = JOBS_COMPLETO
+            rc, out, err = self.encadenar(r, jobs, RUN_COMPLETO, s)
+            self.assertEqual(rc, 1, c)
+            self.assertEqual([x for x, f in r.filas(out).items() if not f["ok"]], [c])
+            self.assertIn("- %s: " % c, err)
+
+    def test_2_28_0_se_niega_nombrando_lo_que_le_falta(self):
+        # AC-074.11. Bug (D76): el ensayo sobre el último release real: sin lints ni windows-cross y sin gate por celda.
+        r = RepoRel(self)
+        r.commit("x")
+        r.git("rm", "-q", "-f", "scripts/affected-gates.py", "scripts/gate-attestation.py")
+        r.commit("2.28.0: un árbol sin el gate por celda")
+        r.suelto()
+        r.master()
+        s = r.sha()
+        copia = os.path.join(r.raiz, "confiable")
+        os.makedirs(copia)
+        shutil.copy(SCRIPT, os.path.join(copia, "gate-attestation.py"))
+        api = Api(self)
+        servir_run(api, RUN_2_28_0, JOBS_2_28_0)
+        salida = os.path.join(api.tmp, "jobs.json")
+        rc, _, err = cli_api(api, "jobs-del-run", "--sha=" + RUN_2_28_0["head_sha"], "--salida", salida)
+        self.assertEqual(rc, 0, err)
+        with open(salida, encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual(sorted(doc["jobs"]), sorted(c for c in OCHO if c not in ("lints", "windows-cross")))
+        doc["sha"] = s  # el árbol de la fixture es sintético: lo real es el contenido del run
+        with open(salida, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        rc, out, err = r.probada(jobs=salida, script=os.path.join(copia, "gate-attestation.py"))
+        self.assertEqual(rc, 1)
+        filas = r.filas(out)
+        self.assertEqual(sorted(filas), sorted(OCHO))
+        self.assertTrue(all(not f["ok"] for f in filas.values()))
+        self.assertIn("otra versión", err)
+
+    def test_2_28_0_con_el_gate_por_celda_nombraria_las_dos_de_linux_ausentes(self):
+        # AC-074.11. Bug: que lints y windows-cross ausentes del run figuren como «nada falló» en un árbol que sí tiene el gate.
+        r, s = self.release()
+        api = Api(self)
+        servir_run(api, RUN_2_28_0, JOBS_2_28_0)
+        salida = os.path.join(api.tmp, "jobs.json")
+        self.assertEqual(cli_api(api, "jobs-del-run", "--sha=" + RUN_2_28_0["head_sha"], "--salida", salida)[0], 0)
+        with open(salida, encoding="utf-8") as f:
+            doc = json.load(f)
+        doc["sha"] = s
+        with open(salida, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        rc, out, err = r.probada(jobs=salida)
+        self.assertEqual(rc, 1)
+        self.assertEqual([c for c, f in r.filas(out).items() if not f["ok"]], ["lints"])
+
+
+class TestSalidaDePuntaAPunta(unittest.TestCase):
+    """4.7: tag sin prueba -> negativa -> ejecutar LITERALMENTE los comandos impresos -> vuelve a correr y pasa."""
+
+    def montar(self, local_gate_roto=False):
+        r = RepoRel(self)
+        r.escribir("gradle.properties", "version=2.29.0\n")
+        if local_gate_roto:
+            r.escribir(ATESTACION, "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> otra\n")
+        r.escribir(".gitignore", "local.properties\n")
+        r.escribir("scripts/gate.sh", GATE_STUB)
+        os.chmod(os.path.join(r.d, "scripts", "gate.sh"), 0o755)
+        r.commit("release 2.29.0")
+        s = r.sha()
+        remoto = os.path.join(r.raiz, "remoto.git")
+        _git(r.raiz, "clone", "-q", "--bare", r.d, remoto)
+        clon = os.path.join(r.raiz, "clon")
+        _git(r.raiz, "clone", "-q", remoto, clon)
+        for k, v in (("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false")):
+            _git(clon, "config", k, v)
+        _git(clon, "checkout", "-q", "--detach", s)
+        with open(os.path.join(clon, "local.properties"), "w") as f:
+            f.write("sdk.dir=/nada\n")
+        bin = os.path.join(r.raiz, "bin")
+        os.makedirs(bin)
+        self.gh_log = os.path.join(r.raiz, "gh.log")
+        with open(os.path.join(bin, "gh"), "w") as f:
+            f.write(GH_LOG)
+        os.chmod(os.path.join(bin, "gh"), 0o755)
+        sf3 = os.path.join(r.raiz, "GeneralUser_GS.sf3")
+        with open(sf3, "wb") as f:
+            f.write(b"un sf3 de mentira")
+        self.bin, self.sf3 = bin, sf3
+        sombra = RepoRel(self)
+        sombra.d = clon
+        sombra.raiz = r.raiz
+        return r, sombra, clon, s
+
+    def probar(self, sombra, clon, s, esperado):
+        rc, out, err = sombra.probada("--tag=v2.29.0", sha=s, jobs=sombra.archivo_jobs(sha=s))
+        self.assertEqual(rc, esperado, out + err)
+        return out, err
+
+    def seguir_los_comandos(self, clon, err):
+        cmds = comandos_de(err)
+        self.assertTrue(cmds, err)
+        script = "\n".join(cmds).replace("<ruta al .sf3>", self.sf3)
+        env = _env({"PATH": self.bin + os.pathsep + os.environ["PATH"], "GH_LOG": self.gh_log})
+        p = subprocess.run(["bash", "-ec", script], cwd=clon, env=env, capture_output=True, text=True, timeout=300)
+        self.assertEqual(p.returncode, 0, "los comandos impresos fallaron:\n%s\n%s\n%s" % (script, p.stdout, p.stderr))
+
+    def test_tag_sin_prueba_negativa_comandos_y_vuelve_a_pasar(self):
+        # AC-074.11. Bug (4.7): comandos que se ven bien y no funcionan: la salida documentada tiene que andar tal cual.
+        r, sombra, clon, s = self.montar()
+        _, err = self.probar(sombra, clon, s, 1)
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "origin")
+        with open(self.gh_log) as f:
+            self.assertIn("workflow run publish.yml --ref v2.29.0", f.read())
+        out, err = self.probar(sombra, clon, s, 0)
+        self.assertIn("atestacion/" + s[:12], out)
+        self.assertEqual(_git(clon, "rev-parse", "--verify", "refs/remotes/origin/atestacion/" + s).strip(),
+                         _git(os.path.join(clon, "..", "atestacion-" + s[:12]), "rev-parse", "HEAD").strip())
+
+    def test_local_gate_de_S_ilegible_se_saca_con_los_comandos_impresos_y_pasa(self):
+        # AC-074.11. Bug: la negativa pedía «arreglar la lectura» de un commit inmutable y, además, `registrar` (que el
+        # gate llama) se negaba con el archivo roto: seguir los comandos no habría funcionado.
+        r, sombra, clon, s = self.montar(local_gate_roto=True)
+        _, err = self.probar(sombra, clon, s, 1)
+        env = _env({"PATH": self.bin + os.pathsep + os.environ["PATH"], "GH_LOG": self.gh_log})
+        previo = subprocess.run(["bash", "scripts/gate.sh", "--no-amend"], cwd=clon, env=env, capture_output=True, text=True)
+        self.assertNotEqual(previo.returncode, 0, "el stub no pasa por `registrar`: no prueba nada")
+        self.assertIn("registrar", previo.stderr)
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "origin")
+        self.probar(sombra, clon, s, 0)
+
+    def test_master_ilegible_y_S_sin_archivo_ni_rama_se_atesta_con_los_comandos_impresos_y_pasa(self):
+        # AC-074.11. Bug: con el local-gate.json de origin/master roto la negativa no traía comandos de atestar: sin salida.
+        r, sombra, clon, s = self.montar()
+        _git(clon, "checkout", "-q", "-b", "rota")
+        with open(os.path.join(clon, ATESTACION), "w") as f:
+            f.write("<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> otra\n")
+        _git(clon, "add", ATESTACION)
+        _git(clon, "commit", "-q", "-m", "master con el local-gate roto")
+        _git(clon, "push", "-q", "origin", "HEAD:refs/heads/master")
+        _git(clon, "checkout", "-q", "--detach", s)
+        _git(clon, "fetch", "-q", "origin")
+        out, err = self.probar(sombra, clon, s, 1)
+        self.assertNotIn("git rm -q .github/local-gate.json", comandos_de(err))
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "origin")
+        self.probar(sombra, clon, s, 0)
+
+    def test_rama_invalida_en_el_remoto_se_borra_con_los_comandos_impresos_y_pasa(self):
+        # AC-074.11. Bug: una rama atestacion/<S> inválida que nadie sabe cómo sacar del camino.
+        r, sombra, clon, s = self.montar()
+        _git(clon, "checkout", "-q", "-b", "mala")
+        with open(os.path.join(clon, "docs", "guia.md"), "a") as f:
+            f.write("otra\n")
+        _git(clon, "commit", "-q", "-am", "toca otro archivo")
+        _git(clon, "push", "-q", "origin", "HEAD:refs/heads/atestacion/" + s)
+        _git(clon, "checkout", "-q", "--detach", s)
+        _git(clon, "fetch", "-q", "origin")
+        out, err = self.probar(sombra, clon, s, 1)
+        self.assertEqual(comandos_de(err)[0], "git push origin --delete atestacion/%s" % s)
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "--prune", "origin")
+        self.probar(sombra, clon, s, 0)
+
+    def test_rama_valida_e_incompleta_el_worktree_sigue_desde_su_punta_y_pasa(self):
+        # AC-074.11. Bug: el push desde cero a una rama existente es rechazado por no ser fast-forward.
+        r, sombra, clon, s = self.montar()
+        _git(clon, "checkout", "-q", "-b", "parcial")
+        d = r.doc_valido(("build",))
+        with open(os.path.join(clon, ATESTACION), "w") as f:
+            json.dump(d, f)
+        _git(clon, "add", ATESTACION)
+        _git(clon, "commit", "-q", "-m", "ci: parcial")
+        _git(clon, "push", "-q", "origin", "HEAD:refs/heads/atestacion/" + s)
+        _git(clon, "checkout", "-q", "--detach", s)
+        _git(clon, "fetch", "-q", "origin")
+        out, err = self.probar(sombra, clon, s, 1)
+        self.assertIn("origin/atestacion/%s" % s, "\n".join(comandos_de(err)))
+        self.seguir_los_comandos(clon, err)
+        _git(clon, "fetch", "-q", "origin")
+        self.probar(sombra, clon, s, 0)
+
+
+class TestProbadaPr(unittest.TestCase):
+    """El modo del PR de release (`gate-final`): la misma función, una sola fuente (el árbol) y jobs de `needs`."""
+
+    def correr(self, r, jobs, *extra):
+        ruta = os.path.join(r.raiz, "jobs-pr.json")
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump({"jobs": jobs}, f)
+        p = subprocess.run([sys.executable, "-I", os.path.join("scripts", "gate-attestation.py"), "probada-pr", "--jobs", ruta, *extra],
+                           cwd=r.d, env=_env(), capture_output=True, text=True, timeout=300)
+        self.assertNotIn("Traceback", p.stderr)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_con_la_atestacion_en_el_arbol_y_los_jobs_en_success_pasa_AC_074_10(self):
+        # AC-074.10. Bug: el modo del PR con otra regla que el del corte: dos definiciones de «probada».
+        r = RepoRel(self)
+        r.doc(r.doc_valido())
+        r.commit("atestación")
+        rc, out, err = self.correr(r, jobs_ok())
+        self.assertEqual(rc, 0, err)
+        filas = r.filas(out)
+        todas_las_ocho(self, filas)
+        self.assertTrue(all(f["ok"] for f in filas.values()))
+
+    def test_la_unica_fuente_es_el_arbol_y_no_origin_master_AC_074_10(self):
+        # AC-074.10. Bug: que el PR de release se apoye en la prueba de master o de una rama: el PR prueba su propio árbol.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.master(r.aparte(s, {ATESTACION: r.doc_texto()}))
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto()}))
+        rc, out, err = self.correr(r, jobs_ok())
+        self.assertEqual(rc, 1)
+        filas = r.filas(out)
+        for c in LOCALES:
+            self.assertFalse(filas[c]["ok"], c)
+
+    def test_los_jobs_de_needs_deciden_las_de_linux_y_un_failure_local_AC_074_10(self):
+        # AC-074.10. Bug: no pasar los resultados del PR a la función (skipped de TSan, failure de ios con atestación).
+        r = RepoRel(self)
+        r.doc(r.doc_valido())
+        r.commit("atestación")
+        rc, out, _ = self.correr(r, jobs_ok(cpp_tests_tsan="skipped", ios="failure"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(sorted(c for c, f in r.filas(out).items() if not f["ok"]), ["cpp-tests-tsan", "ios"])
+
+    def test_no_hay_flag_que_relaje_el_modo_AC_074_11(self):
+        # AC-074.11. Bug: un `--sha` o `--sin-linux` en el modo del PR que reabre el escape que D73 cerró.
+        r = RepoRel(self)
+        r.doc(r.doc_valido())
+        r.commit("atestación")
+        for extra in (["--sha", r.sha()], ["--sin-linux"], ["--relajar"], ["--tag", "v1.0.0"]):
+            rc, out, err = self.correr(r, jobs_ok(), *extra)
+            self.assertEqual(rc, 2, extra)
+            self.assertEqual(out, "")
+
+
+# ---------------------------------------------------------------------------------------------------
+# Los workflows del release (S4: AC-074.10 el corte, AC-074.11 el publish). No hay parser de YAML: se
+# lee el texto, como TestCiSombra de test-gate-final.py. Lo que se puede EJECUTAR (la guarda, el chequeo
+# de `release_created`, el cálculo del resultado para ops) se ejecuta con bash; el resto se mide en el texto.
+# RELEASE_PLEASE_YML y PUBLISH_YML apuntan a una copia mutada (mutate-gate-attestation.py).
+# ---------------------------------------------------------------------------------------------------
+RP_YML = os.environ.get("RELEASE_PLEASE_YML") or os.path.join(RAIZ, ".github", "workflows", "release-please.yml")
+PB_YML = os.environ.get("PUBLISH_YML") or os.path.join(RAIZ, ".github", "workflows", "publish.yml")
+RX_ACCION_FIJADA = re.compile(r"^[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
+CHECKOUT_FIJADO = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+RELEASE_PLEASE_FIJADA = "googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0"
+
+
+def wf_leer(ruta):
+    with open(ruta, encoding="utf-8") as f:
+        return f.read()
+
+
+def wf_activo(texto):
+    return "\n".join(l for l in texto.split("\n") if not l.lstrip().startswith("#"))
+
+
+def wf_jobs(texto):
+    jobs, cur, en = {}, None, False
+    for l in texto.split("\n"):
+        if l == "jobs:":
+            en = True
+            continue
+        if not en or l.lstrip().startswith("#"):
+            continue
+        m = re.match(r"^  ([\w-]+):\s*$", l)
+        if m:
+            cur = jobs.setdefault(m.group(1), [])
+        elif l.strip() and not l.startswith(" "):
+            cur = None
+        if cur is not None:
+            cur.append(l)
+    return jobs
+
+
+def wf_cabeza(job):
+    out = []
+    for l in job:
+        if re.match(r"^    steps:\s*$", l):
+            break
+        out.append(l)
+    return out
+
+
+def wf_pasos(job):
+    pasos, cur, en = [], None, False
+    for l in job:
+        if re.match(r"^    steps:\s*$", l):
+            en = True
+        elif en and re.match(r"^      - ", l):
+            cur = [l]
+            pasos.append(cur)
+        elif en and cur is not None:
+            cur.append(l)
+    return pasos
+
+
+def wf_val(lineas, clave, sang):
+    pat = re.compile(r"^(?: {%d}| {%d}- )%s:\s*(.*?)\s*$" % (sang, sang - 2, re.escape(clave)))
+    for l in lineas:
+        m = pat.match(l)
+        if m:
+            return m.group(1)
+    return None
+
+
+def wf_hijos(lineas, clave, sang):
+    """dict de los hijos escalares de `clave:` (o el texto, si la clave lleva su valor en la línea: `{}`)."""
+    for i, l in enumerate(lineas):
+        m = re.match(r"^ {%d}(?:- )?%s:\s*(.*?)\s*$" % (sang, re.escape(clave)), l)
+        if not m:
+            continue
+        if m.group(1):
+            return {} if m.group(1) == "{}" else m.group(1)
+        hijos = {}
+        for n in lineas[i + 1:]:
+            if not n.strip() or n.lstrip().startswith("#"):
+                continue
+            if len(n) - len(n.lstrip(" ")) <= sang:
+                break
+            h = re.match(r"^ {%d}([\w-]+):\s*(.*?)\s*$" % (sang + 2), n)
+            if h:
+                hijos[h.group(1)] = h.group(2)
+        return hijos
+    return None
+
+
+def wf_paso(paso, clave):
+    v = wf_val(paso, clave, 8)
+    return None if v is None else re.sub(r"\s+#.*$", "", v)
+
+
+def wf_nombrado(pasos, nombre):
+    for p in pasos:
+        if wf_paso(p, "name") == nombre:
+            return p
+    raise AssertionError("no hay un paso con name %r" % nombre)
+
+
+def wf_run(paso):
+    for i, l in enumerate(paso):
+        m = re.match(r"^(?: {8}| {6}- )run:\s*(.*?)\s*$", l)
+        if not m:
+            continue
+        if not re.match(r"^[|>][+-]?$", m.group(1)):
+            return m.group(1)
+        cuerpo = []
+        for n in paso[i + 1:]:
+            if n.strip() and len(n) - len(n.lstrip(" ")) < 10:
+                break
+            cuerpo.append(n[10:] if n.strip() else "")
+        return "\n".join(cuerpo).rstrip("\n") + "\n"
+    return None
+
+
+def wf_correr_bash(texto, env, cwd=None, path_extra=None):
+    e = {"PATH": (path_extra + os.pathsep if path_extra else "") + os.environ["PATH"], "HOME": os.environ.get("HOME", "/")}
+    e.update(env)
+    p = subprocess.run(["bash", "-e", "-c", texto], env=e, cwd=cwd, capture_output=True, text=True, timeout=60)
+    return p.returncode, p.stdout, p.stdout + p.stderr
+
+
+class WorkflowsBase:
+    RUTA = None
+
+    def setUp(self):
+        self.texto = wf_leer(self.RUTA)
+        self.activo = wf_activo(self.texto)
+        self.top = [l for l in self.texto.split("\n")[:self.texto.split("\n").index("jobs:")]]
+        self.jobs = wf_jobs(self.texto)
+
+    def cabeza(self, j):
+        return wf_cabeza(self.jobs[j])
+
+    def pasos(self, j):
+        return wf_pasos(self.jobs[j])
+
+    def permisos(self, j):
+        return wf_hijos(self.cabeza(j), "permissions", 4)
+
+    def test_los_permisos_de_arriba_estan_cerrados_y_cada_job_declara_los_suyos(self):
+        # AC-074.10 / AC-074.11. Bug: un `permissions:` de workflow con escritura que hereda un job nuevo, o un job
+        # sin bloque propio que recibe el default del repo.
+        self.assertEqual(wf_hijos(self.top, "permissions", 0), {})
+        for j in self.jobs:
+            self.assertIsInstance(self.permisos(j), dict, j)
+            self.assertTrue(self.permisos(j), j)
+
+    def test_las_actions_van_por_sha_y_nada_de_expresiones_en_un_run(self):
+        # AC-074.10 / AC-074.11. Bug: una action por tag movible; un tag, rama o cuerpo de PR interpolado dentro de un
+        # `run:` (inyección de shell): entran sólo por `env:`.
+        for j in self.jobs:
+            for p in self.pasos(j):
+                u = wf_val(p, "uses", 8)
+                if u is not None:
+                    self.assertRegex(u, RX_ACCION_FIJADA, "%s: %s" % (j, u))
+                run = wf_run(p)
+                if run is not None:
+                    self.assertNotIn("${{", run, "%s: %s" % (j, wf_paso(p, "name")))
+
+    def test_cada_job_de_verificar_tiene_techo_y_ninguno_lo_relaja_con_if(self):
+        # AC-074.10 / AC-074.11. Bug: un job colgado para siempre; un `if:` de job con always()/failure()/cancelled()
+        # que lo deja correr aunque `verificar` no haya dado verde.
+        self.assertRegex(wf_val(self.cabeza("verificar"), "timeout-minutes", 4) or "", r"^\d+$")
+        for j in self.jobs:
+            if j != "registrar":
+                self.assertIsNone(wf_val(self.cabeza(j), "if", 4), j)
+        for j, ls in self.jobs.items():
+            if j != "registrar":
+                for l in wf_activo("\n".join(ls)).split("\n"):
+                    if re.search(r"\bif:", l):
+                        for f in ("always()", "failure()", "cancelled()"):
+                            self.assertNotIn(f, l, j)
+
+    def test_el_checkout_va_por_sha_con_historia_y_sin_credenciales(self):
+        # AC-074.10 / AC-074.11. Bug: `probada` exige un clon no shallow (S ancestro de origin/master); un token
+        # persistido en .git/config de un job que luego corre código del árbol.
+        for j in self.jobs:
+            for p in self.pasos(j):
+                if "actions/checkout" in (wf_val(p, "uses", 8) or ""):
+                    self.assertEqual(wf_val(p, "uses", 8), CHECKOUT_FIJADO)
+                    w = wf_hijos(p, "with", 8)
+                    self.assertEqual(w.get("persist-credentials"), "false", j)
+                    if j != "publish":
+                        self.assertEqual(w.get("fetch-depth"), "0", j)
+
+    def test_ningun_input_ni_nombre_de_escape(self):
+        # AC-074.10 / AC-074.11 (D8, D73). Bug: un input, variable o secreto que reabra el atajo que se sacó.
+        self.assertNotIn("saltear_espera_ci", self.texto)
+        self.assertNotIn("inputs", self.activo)
+        self.assertIsNone(re.search(r"(?i)\bsaltear\b|\bskip[_-]?ci\b|\bforce\b", self.activo))
+
+
+class TestWorkflowCorte(WorkflowsBase, unittest.TestCase):
+    RUTA = RP_YML
+
+    def test_solo_disparo_manual_y_la_cola_no_cancela_un_corte_en_curso_AC_074_10(self):
+        # AC-074.10. Bug: volver a `push: master` (un PR de release por merge); dos cortes que se pisan o un corte
+        # cancelado a medias entre el tag y el PR.
+        on = wf_hijos(self.texto.split("\n"), "on", 0)
+        self.assertEqual(list(on), ["workflow_dispatch"])
+        c = wf_hijos(self.texto.split("\n"), "concurrency", 0)
+        self.assertEqual(c, {"group": "release-please", "cancel-in-progress": "false"})
+
+    def test_permisos_verificar_sin_escritura_cortar_los_de_hoy_AC_074_10(self):
+        # AC-074.10 (S4: único permiso nuevo, `actions: read`). Bug: `verificar` con escritura; `cortar` con `actions`
+        # o con más que lo de hoy.
+        self.assertEqual(self.permisos("verificar"), {"contents": "read", "actions": "read", "pull-requests": "read"})
+        self.assertEqual(self.permisos("cortar"), {"contents": "write", "pull-requests": "write"})
+        self.assertEqual(set(self.jobs), {"verificar", "cortar"})
+
+    def test_cortar_depende_de_verificar_sin_relajarlo_y_publica_sus_salidas_AC_074_10(self):
+        # AC-074.10. Bug: `cortar` sin `needs` (taguea sin que nadie haya verificado) o con un `if` que lo deja
+        # correr con `verificar` en rojo.
+        self.assertEqual(wf_val(self.cabeza("cortar"), "needs", 4), "verificar")
+        self.assertIsNone(wf_val(self.cabeza("cortar"), "if", 4))
+        o = wf_hijos(self.cabeza("verificar"), "outputs", 4)
+        self.assertEqual(o, {"corte": "${{ steps.pr.outputs.corte }}", "sha": "${{ steps.pr.outputs.sha }}"})
+
+    def test_se_niega_fuera_de_master_AC_074_10(self):
+        # AC-074.10. Bug: cortar desde una rama (el checkout, los tags y la action leerían otra historia).
+        p = self.pasos("verificar")[0]
+        self.assertEqual(wf_hijos(p, "env", 8), {"REF": "${{ github.ref }}"})
+        run = wf_run(p)
+        for ref, rc in (("refs/heads/master", 0), ("refs/heads/otra", 1), ("refs/tags/v2.29.0", 1), ("refs/heads/master2", 1), ("", 1)):
+            r, _, err = wf_correr_bash(run, {"REF": ref})
+            self.assertEqual(r, rc, ref)
+            if rc:
+                self.assertIn("master", err)
+
+    def test_el_pr_de_release_sale_de_la_cli_y_una_lectura_rota_corta_AC_074_10(self):
+        # AC-074.10. Bug: `|| true` o un pipe que traga el rc 1 de «dos PR pending»: el corte seguiría con `corte` vacío
+        # y la action tagearía igual.
+        paso = wf_nombrado(self.pasos("verificar"), "El PR de release mergeado")
+        self.assertEqual(wf_paso(paso, "id"), "pr")
+        run = wf_run(paso)
+        self.assertIn("python3 -I scripts/gate-attestation.py pr-de-release", run)
+        with tempfile.TemporaryDirectory() as d:
+            for cuerpo, rc, esperado in (("corte=true\nsha=%s\npr=7" % SHA_A, 0, "corte=true\nsha=%s\npr=7\n" % SHA_A),
+                                         ("corte=false", 0, "corte=false\n"), ("", 1, "")):
+                os.makedirs(os.path.join(d, "bin"), exist_ok=True)
+                py = os.path.join(d, "bin", "python3")
+                with open(py, "w") as f:
+                    f.write("#!/bin/sh\n" + ("cat <<'FIN'\n%s\nFIN\n" % cuerpo if rc == 0 else "exit 1\n"))
+                os.chmod(py, 0o755)
+                salida = os.path.join(d, "out")
+                open(salida, "w").close()
+                r, _, _ = wf_correr_bash(run, {"GITHUB_OUTPUT": salida}, cwd=d, path_extra=os.path.join(d, "bin"))
+                self.assertEqual(r, rc, cuerpo)
+                self.assertEqual(open(salida).read(), esperado, cuerpo)
+
+    def test_la_verificacion_corre_sobre_el_sha_del_pr_desde_un_worktree_con_el_script_del_workflow_AC_074_10(self):
+        # AC-074.10. Bug: probar `github.sha` (la punta de master, no el commit a tagear); correr el script del árbol de S
+        # (código que viene de un PR) o desde el checkout equivocado; hacerlo sin el modo aislado -I.
+        paso = wf_nombrado(self.pasos("verificar"), "Las ocho celdas probadas para un release")
+        self.assertEqual(wf_paso(paso, "if"), "steps.pr.outputs.corte == 'true'")
+        self.assertEqual(wf_hijos(paso, "env", 8), {"GH_TOKEN": "${{ github.token }}", "SHA": "${{ steps.pr.outputs.sha }}"})
+        run = wf_run(paso)
+        self.assertIn('git worktree add --detach "$RUNNER_TEMP/s" "$SHA"', run)
+        self.assertLess(run.index("git worktree add"), run.index('cd "$RUNNER_TEMP/s"'))
+        self.assertLess(run.index('cd "$RUNNER_TEMP/s"'), run.index("wait-for-ci.sh"))
+        self.assertLess(run.index("wait-for-ci.sh"), run.index("probada"))
+        self.assertIn('bash "$GITHUB_WORKSPACE/scripts/wait-for-ci.sh" "$SHA" "$RUNNER_TEMP/jobs.json"', run)
+        self.assertIn('python3 -I "$GITHUB_WORKSPACE/scripts/gate-attestation.py" probada', run)
+        self.assertIn('--sha "$SHA" --jobs "$RUNNER_TEMP/jobs.json" --resumen "$GITHUB_STEP_SUMMARY"', run)
+        self.assertNotIn("github.sha", self.activo)
+
+    def test_dos_invocaciones_el_tag_antes_que_el_pr_y_cada_una_sin_la_otra_AC_074_10(self):
+        # AC-074.10. Bug: el PR del próximo release antes del tag (o sin él); una invocación sin su `skip-*` que hace las
+        # dos cosas con el tag aún sin verificar.
+        ps = self.pasos("cortar")
+        acc = [i for i, p in enumerate(ps) if wf_val(p, "uses", 8) == RELEASE_PLEASE_FIJADA]
+        self.assertEqual(len(acc), 2)
+        tag, pr = ps[acc[0]], ps[acc[1]]
+        self.assertEqual(wf_paso(tag, "id"), "tag")
+        w = wf_hijos(tag, "with", 8)
+        self.assertEqual(w.get("skip-github-pull-request"), "true")
+        self.assertNotIn("skip-github-release", w)
+        w2 = wf_hijos(pr, "with", 8)
+        self.assertEqual(w2.get("skip-github-release"), "true")
+        self.assertNotIn("skip-github-pull-request", w2)
+        for w_ in (w, w2):
+            self.assertEqual(w_.get("config-file"), "release-please-config.json")
+            self.assertEqual(w_.get("manifest-file"), ".release-please-manifest.json")
+        exigir = ps.index(wf_nombrado(ps, "Exigir que la action creo el release"))
+        apunta = ps.index(wf_nombrado(ps, "El tag apunta al commit verificado"))
+        self.assertTrue(acc[0] < exigir < apunta < acc[1])
+
+    def test_sin_corte_corre_solo_la_del_pr_y_con_corte_los_pasos_del_tag_se_encadenan_AC_074_10(self):
+        # AC-074.10. Bug: crear el tag cuando `verificar` no encontró PR (corte=false); que el PR del próximo release
+        # tenga un `if` que lo saltee en el caso sin corte, o que corra con el tag comprobado en rojo.
+        ps = self.pasos("cortar")
+        for n in ("Exigir que la action creo el release", "El tag apunta al commit verificado"):
+            self.assertEqual(wf_paso(wf_nombrado(ps, n), "if"), "needs.verificar.outputs.corte == 'true'", n)
+        self.assertEqual(wf_paso(ps[1], "if"), "needs.verificar.outputs.corte == 'true'")
+        self.assertIsNone(wf_paso(ps[-1], "if"))
+        self.assertEqual(wf_val(ps[-1], "uses", 8), RELEASE_PLEASE_FIJADA)
+
+    def test_release_created_se_exige_con_el_valor_exacto_AC_074_10(self):
+        # AC-074.10. Bug: la action sale verde sin crear nada si el PR no parsea; sin esta exigencia el corte «pasa» sin tag.
+        p = wf_nombrado(self.pasos("cortar"), "Exigir que la action creo el release")
+        self.assertEqual(wf_hijos(p, "env", 8), {"CREATED": "${{ steps.tag.outputs.release_created }}"})
+        run = wf_run(p)
+        for v, rc in (("true", 0), ("", 1), ("false", 1), ("True", 1), ("yes", 1)):
+            r, _, err = wf_correr_bash(run, {"CREATED": v})
+            self.assertEqual(r, rc, repr(v))
+            if rc:
+                self.assertIn("no creo el release", err)
+
+    def test_tag_apunta_recibe_el_tag_de_la_action_y_el_sha_de_verificar_AC_074_10(self):
+        # AC-074.10 («el sha verificado es el sha tageado»). Bug: comparar contra `github.sha`, o no comparar.
+        p = wf_nombrado(self.pasos("cortar"), "El tag apunta al commit verificado")
+        self.assertEqual(wf_hijos(p, "env", 8), {"GH_TOKEN": "${{ github.token }}", "TAG": "${{ steps.tag.outputs.tag_name }}",
+                                                 "SHA": "${{ needs.verificar.outputs.sha }}"})
+        self.assertEqual(wf_run(p).strip(), 'python3 -I scripts/gate-attestation.py tag-apunta --tag "$TAG" --sha "$SHA"')
+
+
+class TestWorkflowPublish(WorkflowsBase, unittest.TestCase):
+    RUTA = PB_YML
+
+    def test_triggers_tag_y_dispatch_sin_inputs_AC_074_11(self):
+        # AC-074.11. Bug: el input `saltear_espera_ci` (o cualquiera) que vuelve; un trigger nuevo.
+        on = wf_hijos(self.texto.split("\n"), "on", 0)
+        self.assertEqual(sorted(on), ["push", "workflow_dispatch"])
+        self.assertRegex(self.texto, r'\n  push:\n    tags: \["v\*"\]\n  workflow_dispatch:\n\n')
+
+    def test_se_niega_si_no_es_un_tag_antes_de_todo_AC_074_11(self):
+        # AC-074.11. Bug: una rama llamada `v2.29.0` dispara el workflow con `ref_type: branch` y se publica.
+        p = self.pasos("verificar")[0]
+        self.assertEqual(wf_hijos(p, "env", 8), {"REF_TYPE": "${{ github.ref_type }}"})
+        for t, rc in (("tag", 0), ("branch", 1), ("", 1), ("tags", 1)):
+            r, _, err = wf_correr_bash(wf_run(p), {"REF_TYPE": t})
+            self.assertEqual(r, rc, t)
+            if rc:
+                self.assertIn("tag", err)
+
+    def test_permisos_packages_write_solo_en_publish_AC_074_11(self):
+        # AC-074.11. Bug: `packages: write` en el job que decide (o heredado de arriba); `publish` con más de lo que usa.
+        self.assertEqual(self.permisos("verificar"), {"contents": "read", "actions": "read"})
+        self.assertEqual(self.permisos("publish"), {"packages": "write", "contents": "read"})
+        self.assertEqual(self.permisos("registrar"), {"actions": "read"})
+        self.assertEqual(self.activo.count("packages: write"), 1)
+        self.assertNotIn(": write", self.activo.replace("packages: write", ""))
+
+    def test_publish_depende_de_verificar_sin_if_en_macos_AC_074_11(self):
+        # AC-074.11. Bug: `if: always()` o `!cancelled()` que lo deja correr con `verificar` en rojo, cancelado o salteado;
+        # volver el decisor a macOS (10x el minutaje) o publicar desde ubuntu (no compila iOS).
+        self.assertEqual(wf_val(self.cabeza("publish"), "needs", 4), "verificar")
+        self.assertIsNone(wf_val(self.cabeza("publish"), "if", 4))
+        self.assertEqual(wf_val(self.cabeza("publish"), "runs-on", 4), "macos-latest")
+        self.assertEqual(wf_val(self.cabeza("verificar"), "runs-on", 4), "ubuntu-latest")
+        self.assertEqual(wf_hijos(self.cabeza("verificar"), "outputs", 4), {"sha": "${{ github.sha }}"})
+
+    def test_verificar_espera_prueba_y_comprueba_el_tag_en_ese_orden_sobre_github_sha_AC_074_11(self):
+        # AC-074.11. Bug: publicar sin esperar al CI; probar otro sha; no pasar el tag (la negativa no sabría qué relanzar);
+        # no comprobar que el tag es la versión de gradle.properties; usar un archivo de jobs distinto al de la espera.
+        ps = self.pasos("verificar")
+        self.assertEqual(wf_hijos(ps[1], "with", 8).get("ref"), "${{ github.sha }}")
+        esp = wf_nombrado(ps, "Esperar a que el CI de este tag termine")
+        pro = wf_nombrado(ps, "Las ocho celdas probadas para un release")
+        tag = wf_nombrado(ps, "El tag apunta a este commit y es la version de gradle.properties")
+        self.assertTrue(ps.index(esp) < ps.index(pro) < ps.index(tag))
+        for p in (esp, pro, tag):
+            self.assertEqual(wf_hijos(p, "env", 8)["SHA"], "${{ github.sha }}")
+        self.assertEqual(wf_run(esp).strip(), 'bash scripts/wait-for-ci.sh "$SHA" "$RUNNER_TEMP/jobs.json"')
+        r = wf_run(pro)
+        self.assertIn('python3 -I scripts/gate-attestation.py probada --sha "$SHA" --jobs "$RUNNER_TEMP/jobs.json"', r)
+        self.assertIn('--tag "$GITHUB_REF_NAME" --resumen "$GITHUB_STEP_SUMMARY"', r)
+        self.assertEqual(wf_run(tag).strip(), 'python3 -I scripts/gate-attestation.py tag-apunta --tag "$GITHUB_REF_NAME" --sha "$SHA"')
+
+    def test_publish_compila_el_sha_verificado_y_lo_comprueba_antes_de_compilar_AC_074_11(self):
+        # AC-074.11 («el sha verificado es el publicado»). Bug: el checkout del tag (movible entre verificar y publish);
+        # un checkout que no es el sha y se compila igual.
+        ps = self.pasos("publish")
+        self.assertEqual(wf_hijos(ps[0], "with", 8).get("ref"), "${{ needs.verificar.outputs.sha }}")
+        c = wf_nombrado(ps, "Comprobar que el checkout es el commit verificado")
+        self.assertEqual(ps.index(c), 1)
+        self.assertEqual(wf_hijos(c, "env", 8), {"VERIFICADO": "${{ needs.verificar.outputs.sha }}"})
+        with tempfile.TemporaryDirectory() as d:
+            _git(d, "init", "-q")
+            _git(d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a")
+            cabeza = _git(d, "rev-parse", "HEAD").strip()
+            self.assertEqual(wf_correr_bash(wf_run(c), {"VERIFICADO": cabeza}, cwd=d)[0], 0)
+            for otro in (SHA_A, "", cabeza[:12]):
+                self.assertEqual(wf_correr_bash(wf_run(c), {"VERIFICADO": otro}, cwd=d)[0], 1, otro)
+
+    def test_publish_ya_no_espera_y_conserva_sus_pasos_AC_074_11(self):
+        # AC-074.11. Bug: la espera repetida en el job caro; haber perdido un paso del build al mover cosas.
+        nombres = [wf_paso(p, "name") or wf_paso(p, "uses") for p in self.pasos("publish")]
+        self.assertFalse([n for n in nombres if n and "Esperar" in n])
+        self.assertNotIn("wait-for-ci", "\n".join(wf_run(p) or "" for p in self.pasos("publish")))
+        for n in ("Extract version from tag", "Verify tag matches Gradle version", "Build release", "Publish to GitHub Packages",
+                  "Flags del release nativo — MINI-036"):
+            self.assertIn(n, nombres)
+        v = wf_nombrado(self.pasos("publish"), "Verify tag matches Gradle version")
+        self.assertEqual(wf_hijos(v, "env", 8), {"TAG_VERSION": "${{ steps.version.outputs.VERSION }}"})
+
+    def test_registrar_corre_siempre_con_la_semantica_de_hoy_AC_074_11(self):
+        # AC-074.11 (4.6). Bug: el registro dentro de `publish` (no corre si `verificar` falla); que bloquee o no tenga techo;
+        # que pierda los secretos o cambie el sha registrado.
+        h = self.cabeza("registrar")
+        self.assertEqual(wf_val(h, "needs", 4), "[verificar, publish]")
+        self.assertEqual(wf_val(h, "if", 4), "always()")
+        self.assertEqual(wf_val(h, "runs-on", 4), "ubuntu-latest")
+        p = wf_nombrado(self.pasos("registrar"), "Registrar el deploy en ops")
+        self.assertEqual(len(self.pasos("registrar")), 1)
+        self.assertEqual(wf_paso(p, "continue-on-error"), "true")
+        self.assertEqual(wf_paso(p, "timeout-minutes"), "2")
+        self.assertEqual(wf_hijos(p, "env", 8), {
+            "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}", "OPS_DEPLOY_URL": "${{ secrets.OPS_DEPLOY_URL }}",
+            "OPS_DEPLOY_SECRETO": "${{ secrets.OPS_DEPLOY_SECRETO }}", "VERIFICAR_RESULT": "${{ needs.verificar.result }}",
+            "PUBLISH_RESULT": "${{ needs.publish.result }}", "DEPLOY_SHA": "${{ github.sha }}", "DEPLOY_RAMA": "${{ github.ref_name }}"})
+        self.assertNotIn("registrar", "\n".join(wf_run(q) or "" for j in ("verificar", "publish") for q in self.pasos(j)))
+        self.assertNotIn("Registrar", "\n".join(wf_paso(q, "name") or "" for j in ("verificar", "publish") for q in self.pasos(j)))
+
+    def test_la_concurrencia_por_tag_se_conserva_AC_074_11(self):
+        # AC-074.11. Bug: dos publicaciones del mismo tag a la vez, o una cancelada a mitad de subir el AAR.
+        c = wf_hijos(self.texto.split("\n"), "concurrency", 0)
+        self.assertEqual(c, {"group": "publish-${{ github.ref_name }}", "cancel-in-progress": "false"})
+
+
+class TestResultadoParaOps(unittest.TestCase):
+    """AC-074.11 (4.6): el resultado que se registra, derivado de needs.*.result, ejecutando el `case` del workflow."""
+
+    def bloque(self):
+        p = wf_nombrado(wf_pasos(wf_jobs(wf_leer(PB_YML))["registrar"]), "Registrar el deploy en ops")
+        run = wf_run(p)
+        ini = run.index('case "$PUBLISH_RESULT:$VERIFICAR_RESULT" in')
+        fin = run.index("esac", ini) + len("esac")
+        return run[ini:fin]
+
+    def resultado(self, publish, verificar):
+        rc, out, _ = wf_correr_bash('ESTADO_JOB=\n%s\necho "ESTADO=$ESTADO_JOB"\n' % self.bloque(),
+                                    {"PUBLISH_RESULT": publish, "VERIFICAR_RESULT": verificar})
+        self.assertEqual(rc, 0)
+        m = re.search(r"^ESTADO=(.*)$", out, re.M)
+        return m.group(1) if m else None
+
+    def test_tabla_de_resultados_AC_074_11(self):
+        # AC-074.11. Bug: un deploy fallido por una negativa de `verificar` que no se registra; una cancelación registrada
+        # como fallo; un publish exitoso registrado por un estado ajeno.
+        tabla = [("success", "success", "success"), ("failure", "success", "failure"), ("skipped", "failure", "failure"),
+                 ("cancelled", "failure", "failure"), ("cancelled", "success", None), ("skipped", "cancelled", None),
+                 ("skipped", "skipped", None), ("cancelled", "cancelled", None), ("skipped", "success", None),
+                 ("failure", "cancelled", "failure"), ("", "", None), ("raro", "raro", None)]
+        for publish, verificar, esperado in tabla:
+            self.assertEqual(self.resultado(publish, verificar), esperado, "publish=%s verificar=%s" % (publish, verificar))
 
 
 if __name__ == "__main__":

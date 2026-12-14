@@ -81,6 +81,14 @@ log = os.environ.get("FAKE_LOG")
 if log:
     with open(log, "a") as f:
         f.write(" ".join(sys.argv[1:]) + "\\n")
+if sys.argv[1] == "probada-pr":
+    jl = os.environ.get("FAKE_JOBS_LOG")
+    if jl:
+        with open(jl, "w") as f, open(sys.argv[3]) as g:
+            f.write(g.read())
+    rc, out = json.loads(os.environ.get("FAKE_PR", "[3, \"\"]"))
+    sys.stdout.write(out)
+    sys.exit(rc)
 rc, out = json.loads(os.environ.get("FAKE_ATT", "{}")).get(sys.argv[2], [3, ""])
 print(out)
 sys.exit(rc)
@@ -1900,6 +1908,98 @@ class TestCiGateFinal(unittest.TestCase):
         # AC-074.7: gate-final lee needs[<celda>]; una celda sin job del mismo nombre es siempre «no figura».
         self.assertTrue(set(GF.CELDAS) <= set(self.jobs))
         self.assertEqual(set(self.jobs), set(GF.CELDAS) | {"changes", "gate-final"})
+
+
+# --- el PR de release informa «probada para un release» (REQ-074 S4; en sombra: informa y no bloquea) -----------------
+
+def tsv_release(no=(), motivo="atestada en el árbol de S", extra=None):
+    """La salida de `gate-attestation.py probada-pr`: una fila por celda, `celda<TAB>ok|no<TAB>clase<TAB>fuente<TAB>motivo`."""
+    filas = []
+    for c in OCHO:
+        ok = c not in no
+        filas.append("\t".join([c, "ok" if ok else "no", "ok" if ok else "atestar", "el árbol de S" if ok else "-",
+                                motivo if ok else (extra or {}).get(c, "sin entrada para %s" % c)]))
+    return "\n".join(filas) + "\n"
+
+
+class TestVeredictoRelease(Entorno):
+    needs = TestVeredictoCli.needs
+
+    def veredicto(self, needs, pr=None, evento="pull_request"):
+        env = {"EVENTO": evento, "FAKE_ATT": "{}", "NEEDS_JSON": needs,
+               "FAKE_JOBS_LOG": os.path.join(self.tmp, "jobs-pr.json")}
+        if pr is not None:
+            env["FAKE_PR"] = json.dumps(pr)
+        r = os.path.join(self.tmp, "resumen.md")
+        if os.path.exists(r):
+            os.remove(r)
+        rc, out, err = self.correr(["veredicto", "--resumen", r], env)
+        return rc, out, err, (leer(r) if os.path.exists(r) else "")
+
+    def test_en_un_release_decidido_informa_con_la_funcion_y_sigue_en_sombra_AC_074_10(self):
+        # AC-074.10. Bug: que `gate-final` reimplemente «probada» (D77: una sola función) o que bloquee antes de S5.
+        rc, out, err, md = self.veredicto(self.needs(release="true"), pr=[1, tsv_release(no=["ios", "lints"])])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("probada-pr", "\n".join(self.llamadas()))
+        self.assertRegex(md, r"(?i)probada para un release")
+        self.assertRegex(md, r"(?m)^\| *ios *\| *NO ")
+        self.assertRegex(md, r"(?m)^\| *build *\| *ok ")
+        self.assertRegex(md, r"(?i)informativo")
+        self.assertIn("habría pasado", md)
+
+    def test_le_pasa_a_la_funcion_los_resultados_de_los_jobs_del_pr_AC_074_10(self):
+        # AC-074.10. Bug: pasarle los jobs de otro run o inventar los que faltan.
+        n = self.needs(release="true", res={"cpp-tests-tsan": "skipped", "ios": "failure", "lints": None})
+        self.veredicto(n, pr=[0, tsv_release()])
+        with open(os.path.join(self.tmp, "jobs-pr.json"), encoding="utf-8") as f:
+            jobs = json.load(f)["jobs"]
+        esperado = {c: "success" for c in OCHO if c != "lints"}
+        esperado.update({"cpp-tests-tsan": "skipped", "ios": "failure"})
+        self.assertEqual(jobs, esperado)
+
+    def test_sin_release_o_sin_filtro_decidido_no_llama_a_la_funcion_AC_074_10(self):
+        # AC-074.10. Bug: informar en un PR normal o cuando el filtro no decidió: cambiaría la salida de hoy.
+        for kw in ({"release": "false"}, {"release": "true", "filtro": "indeterminado"},
+                   {"release": "true", "filtro": "invalido"}, {"release": "true", "filtro": "guarda"}):
+            self.setUp()
+            rc, out, err, md = self.veredicto(self.needs(**kw), pr=[0, tsv_release()])
+            self.assertEqual(rc, 0, (kw, err))
+            self.assertNotIn("probada-pr", "\n".join(self.llamadas()), kw)
+            self.assertNotRegex(md, r"(?i)probada para un release", kw)
+
+    def test_el_rc_no_cambia_con_lo_que_diga_la_funcion_AC_074_10(self):
+        # AC-074.10. Bug: bloquear en S4 lo que S5 va a bloquear: un rc 1 de la función no es un rc 1 del veredicto.
+        for pr in ([1, tsv_release(no=OCHO)], [0, tsv_release()], [3, ""], [2, "uso"], [1, "basura"], [0, tsv_release()[:-40]]):
+            rc, out, err, md = self.veredicto(self.needs(release="true"), pr=pr)
+            self.assertEqual(rc, 0, pr)
+        rc, *_ = self.veredicto(self.needs(release="true", res={"windows-cross": "failure"}, afectadas=["build"]), pr=[1, tsv_release()])
+        self.assertEqual(rc, 1)
+
+    def test_si_la_funcion_no_se_puede_leer_lo_dice_y_no_inventa_un_veredicto_AC_074_10(self):
+        # AC-074.10. Bug: una salida rota leída como «las ocho probadas».
+        for pr in ([3, ""], [0, ""], [0, tsv_release()[:-40]], [0, "x\ty\n"], [2, tsv_release()]):
+            rc, out, err, md = self.veredicto(self.needs(release="true"), pr=pr)
+            self.assertRegex(md, r"(?i)no se pudo leer", pr)
+            self.assertNotRegex(md, r"(?m)^\| *build *\| *ok ")
+
+    def test_en_push_tambien_informa_AC_074_10(self):
+        # AC-074.10. Bug: el commit de release que llega a master sin informe.
+        self.veredicto(self.needs(release="true"), pr=[0, tsv_release()], evento="push")
+        self.assertIn("probada-pr", "\n".join(self.llamadas()))
+
+    def test_lo_ajeno_se_sanea_en_el_resumen_AC_074_10(self):
+        # AC-074.10. Bug: el motivo viene de la atestación de una rama: `@usuario`, HTML o `::` llegan al resumen de Actions.
+        malo = "x @evil <b>hola</b> `rm -rf` ::error::boom | otra celda"
+        _, out, _, md = self.veredicto(self.needs(release="true"), pr=[1, tsv_release(no=["ios"], extra={"ios": malo})])
+        for veneno in ("@evil", "<b>", "`rm", "::", "| otra celda"):
+            self.assertNotIn(veneno, md)
+            self.assertNotIn(veneno, out)
+
+    def test_el_motivo_conserva_la_puntuacion_legible_AC_074_10(self):
+        # AC-074.10. Bug: sanear tanto que el motivo quede ilegible («?» por cada dos puntos).
+        _, _, _, md = self.veredicto(self.needs(release="true"),
+                                     pr=[1, tsv_release(no=["ios"], extra={"ios": "el árbol de S: sin entrada para ios; origin/master: no existe"})])
+        self.assertIn("sin entrada para ios; origin/master: no existe", md)
 
 
 if __name__ == "__main__":

@@ -14,42 +14,137 @@ name: Release Please
 # acumulados desde el ultimo tag, asi que no se pierde nada del changelog — solo se
 # elige CUANDO mirarlo.
 #
-# Y publicar es un segundo gesto aparte: ver la nota del job `publish`, mas abajo.
+# 🔴 COMO SE CORTA (REQ-074 S4, AC-074.10): ningun tag se crea sin las ocho celdas
+# «probadas para un release» sobre el commit que se va a tagear, y no hay escape.
+# Dos jobs:
+#   - `verificar` (sin escritura): se niega fuera de master, busca el PR de release
+#     mergeado (`autorelease: pending`; con dos o mas, se niega), espera al CI de su
+#     commit y corre `gate-attestation.py probada` desde un worktree de ESE commit,
+#     con el script del checkout del workflow. Si nada esta pendiente, no hay corte.
+#   - `cortar`: dos invocaciones de la action, primero el TAG (sin PR), despues
+#     se exige que lo haya creado y que apunte al commit verificado, y recien
+#     entonces el PR del proximo release (sin tag). Si el tag no se puede crear o
+#     no apunta donde debe, el PR no se toca.
+# Un PR de release sin mergear no se corta: lo que decide es el merge, y este
+# workflow solo verifica y tagea lo que ya se mergeo.
+#
+# Y publicar es un segundo gesto aparte: ver la nota del final.
 on:
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
 
 jobs:
-  release-please:
+  verificar:
     runs-on: ubuntu-latest
-    # Sin `outputs:`. Los tenia —`release_created`, `tag_name`— para el job
-    # `publish` que vivia aca abajo; sin ese job no los lee nadie, y un output que
-    # nadie consume es la clase de superficie que este repo ya saco otras veces.
-    # Si algun dia se encadena algo, vuelven junto con su consumidor.
+    # El techo de la espera al CI (`wait-for-ci.sh`) es de 45 min; el resto del job son segundos.
+    timeout-minutes: 60
+    # Sin escritura: este job lee el estado de los PR y de las corridas del CI y nada mas.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      corte: ${{ steps.pr.outputs.corte }}
+      sha: ${{ steps.pr.outputs.sha }}
     steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        id: release
+      - name: Negarse fuera de master
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/heads/master" ]; then
+            echo "::error::el corte se dispara sobre master, no sobre $REF: se corta lo que ya esta mergeado"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: El PR de release mergeado
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          salida="$(python3 -I scripts/gate-attestation.py pr-de-release)"
+          printf '%s\n' "$salida" >> "$GITHUB_OUTPUT"
+
+      # Corre el script de ESTE checkout, pero lee el arbol de S (el worktree) y carga de
+      # ahi el filtro `scripts/affected-gates.py` para calcular los digests: algo de S SE
+      # EJECUTA. Por eso `probada` exige antes que S sea ancestro de origin/master, es
+      # decir, codigo que ya paso por master.
+      - name: Las ocho celdas probadas para un release
+        if: steps.pr.outputs.corte == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.pr.outputs.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/s" "$SHA"
+          cd "$RUNNER_TEMP/s"
+          bash "$GITHUB_WORKSPACE/scripts/wait-for-ci.sh" "$SHA" "$RUNNER_TEMP/jobs.json"
+          python3 -I "$GITHUB_WORKSPACE/scripts/gate-attestation.py" probada \
+            --sha "$SHA" --jobs "$RUNNER_TEMP/jobs.json" --resumen "$GITHUB_STEP_SUMMARY"
+
+  cortar:
+    needs: verificar
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Crear el tag y el release (sin PR)
+        if: needs.verificar.outputs.corte == 'true'
+        id: tag
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-pull-request: true
+
+      # La action no falla si el titulo, la rama o el cuerpo del PR no parsean: sale
+      # verde sin crear nada. Sin esto, el corte pasaria sin tag.
+      - name: Exigir que la action creo el release
+        if: needs.verificar.outputs.corte == 'true'
+        env:
+          CREATED: ${{ steps.tag.outputs.release_created }}
+        run: |
+          if [ "$CREATED" != "true" ]; then
+            echo "::error::la action no creo el release (release_created='$CREATED'): puede ser que el titulo, la rama o el cuerpo del PR de release no parseen, o que ya hubiera un tag"
+            exit 1
+          fi
+
+      - name: El tag apunta al commit verificado
+        if: needs.verificar.outputs.corte == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag_name }}
+          SHA: ${{ needs.verificar.outputs.sha }}
+        run: python3 -I scripts/gate-attestation.py tag-apunta --tag "$TAG" --sha "$SHA"
+
+      # Sin `if`: corre cuando no habia corte (solo el PR) y cuando el tag salio bien.
+      - name: Abrir o actualizar el PR de release (sin tag)
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true
 
 # ======================================================================
-# EL JOB `publish` YA NO VIVE ACA (2026-08-25)
+# EL JOB `publish` NO VIVE ACA (2026-08-25)
 # ======================================================================
 #
-# Antes, mergear el PR de release publicaba a GitHub Packages en el mismo tiron.
-# Ahora publicar es un gesto propio: `.github/workflows/publish.yml`, disparado a
-# mano sobre el tag.
-#
-# 🔴 LO QUE HABIA QUE NO PERDER. Ese job era el UNICO que esperaba a que el CI del
-# commit estuviera verde antes de publicar (`scripts/wait-for-ci.sh`), y esa espera
-# es fail-closed: si el CI no cierra verde, no se publica. `publish.yml` NO esperaba
-# a proposito, porque era el override de emergencia con el que se rescato v1.8.0.
-#
-# Al mover la publicacion alla, esa garantia se habria perdido en silencio. Por eso
-# `publish.yml` ahora TAMBIEN espera al CI por defecto, con un input explicito para
-# saltearla cuando de verdad haga falta un rescate. El default es el seguro; el
-# atajo hay que pedirlo.
+# Publicar es un gesto propio: `.github/workflows/publish.yml`, que corre sobre el
+# tag. Desde REQ-074 S4 tambien exige las ocho celdas probadas y no tiene escape.
+# El tag lo crea el GITHUB_TOKEN de este workflow y GitHub no encadena workflows:
+# se dispara a mano sobre el tag.

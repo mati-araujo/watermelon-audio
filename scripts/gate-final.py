@@ -8,7 +8,8 @@
 # `salidas` traduce la respuesta de affected-gates.py (--formato json) a líneas clave=valor para
 # $GITHUB_OUTPUT: una por celda, `filtro` y `release`. Cualquier duda da las ocho celdas en true.
 # `veredicto` junta el resultado de cada job con la atestación por celda y dice si el CI habría
-# bloqueado; en sombra sale 0 aunque habría bloqueado.
+# bloqueado; en sombra sale 0 aunque habría bloqueado. Si el filtro decidió y dice release=true, agrega al resumen
+# lo que dice `gate-attestation.py probada-pr` (la única función de «probada para un release»): informa, no decide.
 #
 # Códigos de salida: 0 hecho · 1 contradicción (una celda que el filtro dio por no afectada
 # falló) · 2 uso · 3 error propio. Un error propio nunca es verde.
@@ -18,8 +19,10 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import traceback
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -38,20 +41,21 @@ CONOCIDOS = ("success", "failure", "cancelled", "skipped")
 BLOQUEAN = ("fallo", "cancelada", "falta", "no se sabe")
 NO_CORRIDA = "otro run: no se sabe"
 PERMITIDOS = " -_./,+="
+PERMITIDOS_TEXTO = PERMITIDOS + ":;()'"
 
 
 class ErrorPropio(Exception):
     pass
 
 
-def sanear(valor, largo=LARGO_TEXTO):
+def sanear(valor, largo=LARGO_TEXTO, permitidos=PERMITIDOS):
     """Una línea sin nada activo (tabla, HTML, markdown, enlaces, menciones, comandos de workflow).
     Lista blanca: letras, dígitos y unos signos; el resto es «?», también los controles y surrogates."""
     if isinstance(valor, bytes):
         valor = valor.decode("utf-8", "replace")
     elif not isinstance(valor, str):
         valor = repr(valor)
-    s = "".join(c if (c.isalnum() or c in PERMITIDOS) else "?" for c in valor)
+    s = "".join(c if (c.isalnum() or c in permitidos) else "?" for c in valor)
     s = " ".join(s.split())
     return s if len(s) <= largo else s[:largo - 3] + "..."
 
@@ -127,6 +131,11 @@ def resumen_salidas(t):
     if len(t["rutas"]) > TOPE_FILAS:
         out += ["", "y %d más" % (len(t["rutas"]) - TOPE_FILAS)]
     return "\n".join(out) + "\n"
+
+
+def sanear_texto(valor, largo=220):
+    """Un motivo legible (con `:` y `;`) que ya pasó por el saneo de `gate-attestation.py`; `::` al inicio es un comando del runner."""
+    return re.sub(r":{2,}", ":", sanear(valor, largo, PERMITIDOS_TEXTO))
 
 
 def agregar(ruta, texto):
@@ -281,6 +290,35 @@ def consultar_atestacion(celda, script=VECINO, techo=TECHO_ATESTACION):
     return "no-se-sabe"
 
 
+def consultar_release(resultados, script=VECINO, techo=TECHO_ATESTACION):
+    """[(celda, ok, fuente, motivo)] de `gate-attestation.py probada-pr` (la única función de «probada para un release»,
+    D77), o el texto de por qué no se pudo leer. Informa: nada de lo que dé cambia el rc del veredicto."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="wma-gate-final.") as d:
+            ruta = os.path.join(d, "jobs.json")
+            with open(ruta, "w", encoding="utf-8") as f:
+                json.dump({"jobs": {c: r for c, r in resultados.items() if c in CELDAS}}, f)
+            p = subprocess.run([sys.executable, "-I", script, "probada-pr", "--jobs", ruta], capture_output=True,
+                               stdin=subprocess.DEVNULL, timeout=techo)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "No se pudo leer: %s." % sanear(type(e).__name__)
+    if p.returncode not in (0, 1):
+        return "No se pudo leer: la función salió con rc %s." % sanear(p.returncode)
+    filas = [l.split("\t") for l in p.stdout.decode("utf-8", "replace").splitlines()]
+    if [f[0] for f in filas] != list(CELDAS) or any(len(f) != 5 or f[1] not in ("ok", "no") for f in filas):
+        return "No se pudo leer: la salida de la función no trae las ocho celdas."
+    return [(f[0], f[1] == "ok", f[3], f[4]) for f in filas]
+
+
+def resumen_release(r):
+    out = ["", "### Probada para un release (informativo, no decide)", ""]
+    if isinstance(r, str):
+        return "\n".join(out + [r]) + "\n"
+    out += ["| celda | probada | fuente | motivo |", "|---|---|---|---|"]
+    out += ["| %s | %s | %s | %s |" % (c, "ok" if ok else "NO", sanear_texto(f, 60), sanear_texto(m)) for c, ok, f, m in r]
+    return "\n".join(out) + "\n"
+
+
 def leer_needs(texto):
     try:
         doc = json.loads(texto)
@@ -315,6 +353,8 @@ def cmd_veredicto(a):
         atestacion = {c: consultar_atestacion(c) for c in LOCALES}
     ev = evaluar(changes, salidas, resultados, viejos, atestacion, evento, ajenas)
     md = resumen(ev, evento)
+    if salidas.get("filtro") == "decidido" and salidas.get("release") == "true":
+        md += resumen_release(consultar_release(resultados))
     if a.resumen:
         agregar(a.resumen, md)
     emitir(md)

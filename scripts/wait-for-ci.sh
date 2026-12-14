@@ -1,87 +1,61 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Bloquea hasta que la corrida de CI (ci.yml, evento `push`) para UN commit
-# termine en `success`, y sale 0 sólo en ese caso.
+# Espera a que terminen las ocho celdas del run `push` del CI para UN commit y deja
+# el JSON de sus jobs, para que `gate-attestation.py probada` decida.
 #
-#   scripts/wait-for-ci.sh <commit-sha>
+#   scripts/wait-for-ci.sh <commit-sha> <archivo-de-jobs>
 #
-# Existe para cerrar un agujero real: hasta el 2026-07-29 el job `publish` de
-# release-please.yml corría en PARALELO con el CI sobre el mismo push, sin
-# depender de él. Un CI rojo —o un flake de red como el handshake de CMake que
-# se vio ese mismo dia— no impedia que el artefacto se publicara. Este script
-# es lo que hace que "el CI paga su costo entero antes de un release" pase de
-# coincidencia temporal a garantia.
+# Es un bucle fino: toda la lectura de la API (el run de mayor run_number, sus jobs
+# en la ultima ejecucion, el paginado completo, el total_count) vive en
+# `gate-attestation.py jobs-del-run`, que se prueba con respuestas grabadas. Nada de
+# `steps` ni de la conclusion del run entero (D71: lints, windows-cross y gate-final
+# estan en sombra y no deciden). El workflow no se elige: es una constante del script.
 #
-# CONTRATO — fail-closed, sin ambiguedad:
-#   exit 0  SOLO si la corrida de CI (push) para este SHA terminó en `success`.
-#   exit 1  para TODO lo demas: terminó en fail/cancelled, no aparece a tiempo,
-#           la API no contesta, el JSON viene roto, o se vence el techo. Ante la
-#           duda NO se publica — no publicar es el default seguro; se re-dispara.
-#
-# En master el CI no honra atestaciones (el evento es push, no pull_request),
-# asi que `success` de esa corrida significa los 7 jobs verdes de verdad. Y un
-# commit de release toca gradle.properties (no-prosa), asi que el job `changes`
-# siempre dispara el gate completo: siempre hay una corrida que esperar.
+# CONTRATO — fail-closed:
+#   exit 0  el run termino, el archivo quedo escrito.
+#   exit 1  TODO lo demas: negativa definitiva (una de Linux sin success, una celda
+#           en failure), techo vencido, un rc que no conozco. Ante la duda NO se
+#           publica: se arregla la causa (lo que dice la negativa) y se vuelve a disparar.
+# rc de `jobs-del-run`: 0 listo · 10 todavia no o API ilegible (reintentar) · 11 negativa.
 # ============================================================================
 set -uo pipefail
 
-SHA="${1:?uso: scripts/wait-for-ci.sh <commit-sha>}"
-REPO="${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)}"
-WORKFLOW="${CI_WORKFLOW_FILE:-ci.yml}"
+SHA="${1:?uso: scripts/wait-for-ci.sh <commit-sha> <archivo-de-jobs>}"
+SALIDA="${2:?uso: scripts/wait-for-ci.sh <commit-sha> <archivo-de-jobs>}"
+AQUI="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CEILING="${WAIT_CEILING_SECONDS:-2700}"   # 45 min: el CI tarda ~17, con margen
 INTERVAL="${WAIT_INTERVAL_SECONDS:-30}"    # 30 s: la API de Actions tiene rate limit
 
-[ -n "$REPO" ] || { echo "no se pudo determinar el repo (GITHUB_REPOSITORY)" >&2; exit 1; }
-
-echo "esperando a que CI ($WORKFLOW, push) termine verde sobre $SHA en $REPO"
+echo "esperando a que terminen las celdas del CI (push) sobre $SHA"
 deadline=$(( $(date +%s) + CEILING ))
 
 while :; do
-    # La corrida `push` de ci.yml para este SHA exacto. Puede no existir todavia
-    # (el CI y release-please arrancan juntos; publish empieza a esperar mientras
-    # el CI recien corre) — eso NO es un fallo, es "seguir esperando".
-    json="$(gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?head_sha=$SHA&event=push&per_page=20" 2>/dev/null)" || json=""
-
-    # Un token "STATUS CONCLUSION". Se parsea con expansiones de shell, sin
-    # heredoc anidado: la version anterior usaba un f-string con comillas
-    # escapadas dentro de un `read <<EOF` y se rompia en silencio, cayendo
-    # siempre al caso "esperando" — un falso "todavia corriendo" sobre un CI ya
-    # verde. Se descubrio probando el script, no leyendolo.
-    parsed="$(printf '%s' "$json" | python3 -c '
-import json, sys
-try:
-    runs = (json.load(sys.stdin) or {}).get("workflow_runs") or []
-except Exception:
-    print("BADJSON"); sys.exit()
-if not runs:
-    print("NORUN"); sys.exit()
-r = sorted(runs, key=lambda x: x.get("run_number", 0))[-1]
-print((r.get("status") or "UNKNOWN") + " " + (r.get("conclusion") or "none"))
-' 2>/dev/null)"
-    st="${parsed%% *}"
-    conc="${parsed#* }"
-    [ "$conc" = "$parsed" ] && conc=""   # sin espacio (NORUN/BADJSON): no hay conclusion
-
-    case "$st" in
-        completed)
-            if [ "$conc" = "success" ]; then
-                echo "CI verde sobre $SHA — se puede publicar"
-                exit 0
-            fi
-            echo "CI terminó en '${conc:-?}' sobre $SHA — NO se publica" >&2
+    ultimo="$(python3 -I "$AQUI/gate-attestation.py" jobs-del-run --sha="$SHA" --salida "$SALIDA" 2>&1 >/dev/null)"
+    rc=$?
+    case "$rc" in
+        0)
+            echo "CI terminado sobre $SHA: jobs en $SALIDA"
+            exit 0
+            ;;
+        10)
+            ;;
+        11)
+            echo "$ultimo" >&2
+            echo "negativa definitiva sobre $SHA — NO se publica" >&2
             exit 1
             ;;
-        NORUN|BADJSON|"")
-            echo "  ... todavia no hay corrida de CI legible para $SHA; esperando"
-            ;;
         *)
-            echo "  ... CI en estado '$st'; esperando"
+            echo "jobs-del-run salió con $rc, que no es un rc que conozca — NO se publica: $ultimo" >&2
+            exit 1
             ;;
     esac
 
     if [ "$(date +%s)" -ge "$deadline" ]; then
         echo "venció el techo de ${CEILING}s esperando al CI de $SHA — NO se publica" >&2
+        echo "último estado: $ultimo" >&2
+        echo "sale así: esperá a que el run termine, o cancelalo (gh run cancel <run>) y relanzá lo fallido después; volvé a disparar" >&2
         exit 1
     fi
+    echo "  ... $ultimo"
     sleep "$INTERVAL"
 done
