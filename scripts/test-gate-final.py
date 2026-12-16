@@ -984,7 +984,7 @@ ATESTABLES = ["build", "cpp-tests-macos", "ios"]
 SIETE = ["changes", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "cpp-tests-macos", "ios", "build"]
 NUEVOS = ["lints", "windows-cross", "gate-final"]
 CHECKOUT_USO = re.compile(r"actions/checkout@([0-9a-f]{40}) # (v\d[\w.]*)\s*$")
-HASH_FILTER = "f7fd85745075398dbac0338b5fee87818fbbdda371b7a06b96bb263686abdecb"
+HASH_FILTER = "e57bc0b1dfb718e70d8de34d3c03b2b9e895d78c621ea9b041df8e8c2760c398"
 SALIDAS_CELDAS = OCHO + ["filtro", "release"]
 
 
@@ -2153,6 +2153,60 @@ class TestCiFiltroNombresHostiles(unittest.TestCase):
         self.assertEqual(comandos_del_runner(p.stdout + p.stderr), [], p.stdout)
         self.assertIn("add-mask", p.stdout)
         self.assertEqual(leer(salida), "code=true\n")
+
+    def correr_filter(self, extension, cuantos=5000):
+        # `cuantos` archivos nuevos con un nombre largo (>= 280 KB de lista) y la misma extensión.
+        _, _, pasos = ci_cargar()
+        run = run_de(paso_por(pasos["changes"], id="filter"))
+        tmp = tempfile.mkdtemp(prefix="wma-test-filtro-grande.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def git(*a):
+            return subprocess.run(["git"] + list(a), cwd=tmp, capture_output=True, text=True, check=True,
+                                  env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        git("config", "commit.gpgsign", "false")
+        with open(os.path.join(tmp, "README.md"), "w") as f:
+            f.write("x\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        base = git("rev-parse", "HEAD")
+        os.makedirs(os.path.join(tmp, "audio", "src"))
+        for n in range(cuantos):
+            with open(os.path.join(tmp, "audio", "src", "archivo-con-un-nombre-bastante-largo-%05d.%s" % (n, extension)), "w") as f:
+                f.write("x\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "muchos")
+        head = git("rev-parse", "HEAD")
+        run = (run.replace("${{ github.event_name }}", "pull_request")
+                  .replace("${{ github.event.pull_request.base.sha }}", base)
+                  .replace("${{ github.event.pull_request.head.sha }}", head)
+                  .replace("${{ github.event.before }}", base).replace("${{ github.sha }}", head))
+        sh = os.path.join(tmp, "..", os.path.basename(tmp) + ".sh")
+        with open(sh, "w") as f:
+            f.write(run)
+        self.addCleanup(os.remove, sh)
+        salida = os.path.join(tmp, "..", os.path.basename(tmp) + ".out")
+        open(salida, "w").close()
+        self.addCleanup(os.remove, salida)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))}
+        env["GITHUB_OUTPUT"] = salida
+        p = subprocess.run(["bash", "--noprofile", "--norc", sh], cwd=tmp, env=env, capture_output=True, text=True,
+                           timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return leer(salida)
+
+    def test_una_lista_enorme_de_codigo_da_code_true_AC_074_1(self):
+        # AC-074.1: con pipefail, `printf | grep -q` moría por SIGPIPE con una lista grande y daba code=false:
+        # un PR con miles de .cpp salteaba los seis jobs.
+        self.assertEqual(self.correr_filter("cpp"), "code=true\n")
+
+    def test_una_lista_enorme_de_prosa_da_code_false_AC_074_1(self):
+        # AC-074.1: la misma cantidad de .md sigue siendo sólo prosa.
+        self.assertEqual(self.correr_filter("md"), "code=false\n")
+
 
 
 class TestCiSaltoPorAtestacion(unittest.TestCase):

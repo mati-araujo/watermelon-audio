@@ -150,7 +150,9 @@ jobs:
           # `grep -v` acá contesta "¿hay ALGUNA línea que NO sea prosa?". Con que
           # haya una, corre todo — igual que el `paths-ignore` de antes, que sólo
           # salteaba si TODOS los archivos macheaban.
-          if printf '%s\n' "$CHANGED" | grep -qvE '(\.md$|^docs/|^\.gitignore$|^LICENSE$)'; then
+          # Sin tubería: con pipefail, `grep -q` sale al primer hallazgo, printf muere por SIGPIPE con una lista
+          # grande (~110 KB) y el `if` cae en el else: un PR con miles de archivos saltearía los seis jobs.
+          if grep -qvE '(\.md$|^docs/|^\.gitignore$|^LICENSE$)' <<< "$CHANGED"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "sólo prosa: se saltean los cinco jobs de build"
