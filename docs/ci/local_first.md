@@ -269,19 +269,24 @@ Los pins **nunca restringen al CI**: sin atestación válida, el CI corre con el
 tenga, como siempre. Bumpear el archivo cambia el digest y fuerza una corrida completa, que es
 el comportamiento correcto ante un cambio de toolchain.
 
-### 7.5 El verificador vive DENTRO de cada job
+### 7.5 El verificador vive en `changes`
 
-Los jobs `ios`, `build` y `cpp-tests-macos` conservan su nombre y ganan un paso justo después
-del checkout. Si valida, los pasos siguientes se saltean por `if:` y el job termina en
-**`success`** en segundos. **Cero cambios en la protección de rama**, así que la trampa de
-§4.2 no aplica.
+Hasta REQ-074 el verificador era un paso adentro de `ios`, `build` y `cpp-tests-macos`: el job
+tomaba su runner (en macOS, hasta 10 min de espera, o cancelado por GitHub) sólo para saltear
+sus pasos. Hoy lo corre el job `changes`, de ubuntu: el paso `atestadas` llama a
+`verify-attestation.sh` por cada gate y publica `atestada-build`, `atestada-cpp-tests-macos` y
+`atestada-ios`, `true` sólo si el script escribió exactamente `valid=true`. El `if:` de cada
+uno de los tres jobs lee el suyo y, si es `true`, el job queda **`skipped`** sin pedir runner.
+`skipped` lo acepta la protección de rama, así que no cambia nada de ella y la trampa de §4.2
+no aplica.
 
-> **Lo que se descartó:** un job `attest` separado que saltee a los tres. Ahorraba la
-> asignación del runner de macOS, pero pone la lógica fail-closed en expresiones `if:` con
-> `always()` y `needs.*.result` — y **un fallo del job verificador saltearía los tres jobs**,
-> que es un falso verde. Adentro del job, cualquier cosa inesperada hace que el gate CORRA, y
-> si el código está mal el gate lo pone rojo. El rojo lo pone el trabajo real, no el
-> verificador.
+> **Por qué es seguro:** el paso lleva `continue-on-error` y un techo de 1 min (los pasos de `changes` suman menos que el del job), así que no
+> puede poner rojo a `changes`, y un output ausente (paso caído, vencido o que no llegó) es
+> «el job corre». Cada gate usa su propio `GITHUB_OUTPUT` temporal: las claves `valid` no se
+> mezclan. Cualquier cosa inesperada hace que el gate CORRA, y si el código está mal el gate lo
+> pone rojo. Si falla el JOB `changes` (no el paso), los tres jobs quedan `skipped` sin que nadie los haya atestado; lo
+> que lo frena es que `changes` es un check requerido, y por eso no se puede sacar de la protección de rama. Que el job ya atestado figure `skipped` y no `success` lo explica `gate-final`
+> (`atestada-<celda>` más la atestación por celda vigente): un `success` siempre corrió de verdad.
 
 El contrato de `verify-attestation.sh` es corto y no se negocia: **siempre sale 0**, y emite
 `valid=true` únicamente si todo cerró. Hay **una sola escritura** del output, hecha por un trap

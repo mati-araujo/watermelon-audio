@@ -30,7 +30,7 @@ OCHO = ["lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan",
         "build", "windows-cross", "cpp-tests-macos", "ios"]
 LOCALES = ["build", "ios", "cpp-tests-macos", "windows-cross"]
 PENDIBLES = ["ios", "cpp-tests-macos"]
-CON_VIEJO = ["build", "ios", "cpp-tests-macos"]
+SALTEABLES = ["build", "ios", "cpp-tests-macos"]
 BLOQUEAN = ("fallo", "cancelada", "falta", "no se sabe")
 
 
@@ -53,7 +53,7 @@ def _afectadas_de(afectadas):
     return set(OCHO) if afectadas is None else set(afectadas) | {"lints"}
 
 
-def caso(res=None, afectadas=None, viejos=(), att=None, evento="pull_request", changes="success",
+def caso(res=None, afectadas=None, atestadas=(), att=None, evento="pull_request", changes="success",
          filtro="decidido", release="false", code="true", ajenas=(), **por_celda):
     """Corre el núcleo con todo en success y todas afectadas, salvo lo que se pida."""
     resultados = {c: "success" for c in OCHO}
@@ -62,8 +62,8 @@ def caso(res=None, afectadas=None, viejos=(), att=None, evento="pull_request", c
     afect = _afectadas_de(afectadas)
     salidas = {c: ("true" if c in afect else "false") for c in OCHO}
     salidas.update(filtro=filtro, release=release, code=code)
-    viejos_d = {c: True for c in viejos}
-    return GF.evaluar(changes, salidas, resultados, viejos_d, att or {}, evento, ajenas)
+    salidas.update({"atestada-" + c: "true" for c in atestadas})
+    return GF.evaluar(changes, salidas, resultados, att or {}, evento, ajenas)
 
 
 def celda(ev, nombre):
@@ -560,46 +560,60 @@ class TestNucleo(unittest.TestCase):
             with self.subTest(r):
                 self.assertEqual(celda(caso({"ios": "skipped"}, release=r), "ios")["estado"], "falta")
 
-    def test_success_por_atestacion_vieja_sin_vigente_no_prueba_AC_074_6(self):
-        # AC-074.6: el job «verde» saltó sus pasos con la atestación del esquema viejo; sin entrada
-        # vigente por celda no probó nada.
-        ev = caso(viejos=["build", "ios", "cpp-tests-macos"], att={})
+    def test_skipped_por_la_atestacion_sin_vigente_no_prueba_AC_074_6(self):
+        # AC-074.6: `changes` verificó la atestación y el job quedó skipped; sin entrada vigente por celda no probó nada.
+        ev = caso({c: "skipped" for c in SALTEABLES}, atestadas=SALTEABLES, att={})
         self.assertEqual(celda(ev, "build")["estado"], "falta")
         self.assertEqual(celda(ev, "ios")["estado"], "pendiente")
         self.assertEqual(celda(ev, "cpp-tests-macos")["estado"], "pendiente")
         self.assertTrue(ev["bloquea"])
         for c in ("build", "ios"):
-            self.assertIn("atestación vieja", celda(ev, c)["motivo"])
+            self.assertIn("lo salteó la atestación (esquema de hoy)", celda(ev, c)["motivo"])
             self.assertIn("otro run: no se sabe", celda(ev, c)["motivo"])
 
-    def test_success_por_atestacion_vieja_con_vigente_esta_atestada_AC_074_6(self):
+    def test_skipped_por_la_atestacion_con_vigente_esta_atestada_AC_074_6(self):
         # AC-074.6: con la entrada vigente por celda sí.
-        ev = caso(viejos=["build"], att={"build": "vigente"})
+        ev = caso({"build": "skipped"}, atestadas=["build"], att={"build": "vigente"})
         self.assertEqual(celda(ev, "build")["estado"], "atestada")
+        self.assertIn("lo salteó la atestación (esquema de hoy)", celda(ev, "build")["motivo"])
         self.assertFalse(ev["bloquea"])
 
-    def test_atestado_viejo_solo_vale_si_es_true_AC_074_6(self):
-        # AC-074.6: el output llega como texto «true»; el núcleo sólo acepta el booleano verdadero.
-        salidas = {c: "true" for c in OCHO}
-        salidas.update(filtro="decidido", release="false", code="true")
-        ev = GF.evaluar("success", salidas, {c: "success" for c in OCHO}, {"build": "false"}, {}, "pull_request")
-        self.assertEqual(celda(ev, "build")["estado"], "corrida")
+    def test_un_success_siempre_corrio_aunque_changes_diga_atestada_AC_074_6(self):
+        # AC-074.6: un job en success corrió de verdad; el flag de `changes` no lo vuelve «sin prueba».
+        ev = caso(atestadas=SALTEABLES, att={})
+        for c in SALTEABLES:
+            self.assertEqual(celda(ev, c)["estado"], "corrida", c)
+            self.assertNotIn("atestación", celda(ev, c)["motivo"], c)
 
-    def test_atestado_viejo_se_ignora_fuera_de_los_tres_jobs_AC_074_6(self):
-        # AC-074.6: sólo build, ios y cpp-tests-macos traen el output; en otra celda no puede quitar una corrida.
-        ev = caso(viejos=["cpp-tests", "windows-cross"])
-        self.assertEqual(celda(ev, "cpp-tests")["estado"], "corrida")
-        self.assertEqual(celda(ev, "windows-cross")["estado"], "corrida")
+    def test_atestada_solo_vale_si_es_true_AC_074_6(self):
+        # AC-074.6: el output llega como texto «true»; ausente, vacío o raro no explica nada.
+        for v in ("false", "", "True", "1", "raro"):
+            with self.subTest(v):
+                salidas = {c: "true" for c in OCHO}
+                salidas.update(filtro="decidido", release="false", code="true", **{"atestada-build": v})
+                ev = GF.evaluar("success", salidas, {**{c: "success" for c in OCHO}, "build": "skipped"}, {}, "pull_request")
+                self.assertNotIn("lo salteó la atestación", celda(ev, "build")["motivo"])
+                self.assertEqual(celda(ev, "build")["estado"], "falta")
 
-    def test_success_y_no_afectada_con_viejo_es_no_afectada_AC_074_6(self):
-        # AC-074.6: si el filtro no la afecta, no se exige prueba aunque haya saltado por la atestación vieja.
-        ev = caso(viejos=["build"], afectadas=["ios"])
+    def test_atestada_se_ignora_fuera_de_las_tres_celdas_AC_074_6(self):
+        # AC-074.6: sólo build, ios y cpp-tests-macos publican `atestada-*`; en otra celda no explica un skipped.
+        ev = caso({"cpp-tests": "skipped", "windows-cross": "skipped"}, atestadas=["cpp-tests", "windows-cross"],
+                  att={"windows-cross": "vigente"})
+        for c in ("cpp-tests", "windows-cross"):
+            self.assertNotIn("lo salteó la atestación", celda(ev, c)["motivo"], c)
+        self.assertEqual(celda(ev, "cpp-tests")["estado"], "falta")
+
+    def test_atestada_en_push_se_ignora_AC_074_6(self):
+        # AC-074.6: fuera de pull_request la atestación no cuenta: el skipped queda sin explicar.
+        ev = caso({"build": "skipped"}, atestadas=["build"], evento="push", att={"build": "vigente"})
+        self.assertEqual(celda(ev, "build")["estado"], "falta")
+        self.assertNotIn("lo salteó la atestación", celda(ev, "build")["motivo"])
+
+    def test_skipped_y_no_afectada_con_atestada_es_no_afectada_AC_074_6(self):
+        # AC-074.6: si el filtro no la afecta, no se exige prueba aunque `changes` la haya dado por atestada.
+        ev = caso({"build": "skipped"}, atestadas=["build"], afectadas=["ios"])
         self.assertEqual(celda(ev, "build")["estado"], "no-afectada")
-        # Atrapa el motivo que afirma una corrida que el job nunca hizo.
-        motivo = celda(ev, "build")["motivo"]
-        self.assertNotIn("igual corrió", motivo)
-        self.assertIn("no corrió", motivo)
-        self.assertIn("salteó sus pasos con la atestación vieja", motivo)
+        self.assertIn("no corrió", celda(ev, "build")["motivo"])
 
     def test_nunca_aparece_la_palabra_pass_AC_074_6(self):
         # AC-074.6: el resumen no habla de «pass»; ni skipped ni nada no corrido figura como pasado.
@@ -619,18 +633,18 @@ class TestNucleo(unittest.TestCase):
 
 class TestTabla(unittest.TestCase):
     def test_tabla_exhaustiva_invariantes_AC_074_6(self):
-        # AC-074.6: el producto resultado x afectada x atestación x viejo x release x celda cumple
+        # AC-074.6: el producto resultado x afectada x atestación x atestada x release x celda cumple
         # invariantes simples; atrapa la combinación que un caso a mano no pensó.
         resultados = ["success", "failure", "cancelled", "skipped", None, "raro"]
         n = 0
-        for res, afect, att, viejo, release, c, evento in itertools.product(
+        for res, afect, att, atestada, release, c, evento in itertools.product(
                 resultados, (True, False), ("vigente", "no-vigente", "no-se-sabe", "no-aplica"),
                 (True, False), ("false", "true"), OCHO, ("pull_request", "push")):
             n += 1
-            ev = caso({c: res}, afectadas=[c] if afect else [], viejos=[c] if viejo else [],
+            ev = caso({c: res}, afectadas=[c] if afect else [], atestadas=[c] if atestada else [],
                       att={c: att}, release=release, evento=evento)
             f = celda(ev, c)
-            msg = "%s %s afect=%s att=%s viejo=%s rel=%s %s -> %s" % (c, res, afect, att, viejo, release, evento, f["estado"])
+            msg = "%s %s afect=%s att=%s atestada=%s rel=%s %s -> %s" % (c, res, afect, att, atestada, release, evento, f["estado"])
             afectada = afect or c == "lints"
             self.assertEqual(f["afectada"], afectada, msg)
             self.assertEqual(f["bloquea"], f["estado"] in BLOQUEAN, msg)
@@ -645,11 +659,10 @@ class TestTabla(unittest.TestCase):
             if f["estado"] == "corrida":
                 self.assertEqual(res, "success", msg)
                 self.assertTrue(afectada, msg)
-                self.assertFalse(viejo and c in CON_VIEJO, msg)
-            if res == "success" and afectada and not (viejo and c in CON_VIEJO):
+            if res == "success" and afectada:
                 self.assertEqual(f["estado"], "corrida", msg)
             if f["estado"] == "atestada":
-                self.assertIn(res, ("success", "skipped"), msg)
+                self.assertEqual(res, "skipped", msg)
                 self.assertTrue(afectada, msg)
                 self.assertEqual(att, "vigente", msg)
                 self.assertEqual(evento, "pull_request", msg)
@@ -657,10 +670,10 @@ class TestTabla(unittest.TestCase):
             if f["estado"] == "pendiente":
                 self.assertIn(c, PENDIBLES, msg)
                 self.assertEqual(release, "false", msg)
-                self.assertIn(res, ("success", "skipped"), msg)
+                self.assertEqual(res, "skipped", msg)
                 self.assertFalse(f["bloquea"], msg)
             if f["estado"] == "falta":
-                self.assertIn(res, ("success", "skipped"), msg)
+                self.assertEqual(res, "skipped", msg)
                 self.assertTrue(afectada, msg)
             if f["estado"] == "no-afectada":
                 self.assertFalse(afectada, msg)
@@ -673,23 +686,24 @@ class TestTabla(unittest.TestCase):
             afirma_corrida = re.search(r"(?<!no )corrió", f["motivo"]) is not None
             if afirma_corrida:
                 self.assertEqual(res, "success", msg)
-                self.assertFalse(viejo and c in CON_VIEJO, msg)
+            if "lo salteó la atestación" in f["motivo"]:
+                self.assertEqual(res, "skipped", msg)
+                self.assertTrue(atestada and c in SALTEABLES and evento == "pull_request", msg)
             self.assertEqual(c in ev["contradicciones"], (not afectada and res == "failure"), msg)
         self.assertEqual(n, 6 * 2 * 4 * 2 * 2 * 8 * 2)
 
 
 class TestVeredictoCli(Entorno):
-    def needs(self, res=None, afectadas=None, viejos=(), changes="success", filtro="decidido",
+    def needs(self, res=None, afectadas=None, atestadas=(), changes="success", filtro="decidido",
               release="false", code="true", extra=None):
         afect = _afectadas_de(afectadas)
         n = {c: {"result": (res or {}).get(c, "success"), "outputs": {}} for c in OCHO}
         for c, r in list((res or {}).items()):
             if r is None:
                 del n[c]
-        for c in viejos:
-            n[c]["outputs"]["atestado_viejo"] = "true"
         salidas = {c: ("true" if c in afect else "false") for c in OCHO}
         salidas.update(filtro=filtro, release=release, code=code)
+        salidas.update({"atestada-" + c: "true" for c in atestadas})
         n["changes"] = {"result": changes, "outputs": salidas}
         n.update(extra or {})
         return json.dumps(n)
@@ -900,13 +914,24 @@ class TestVeredictoCli(Entorno):
         self.assertEqual(rc, 3)
         self.assertNotIn("habría pasado", out + err + md)
 
-    def test_atestado_viejo_de_punta_a_punta_AC_074_6(self):
-        # AC-074.6: el output atestado_viejo de un job success lo vuelve «sin prueba» si no hay vigente.
-        _, _, _, md = self.veredicto(self.needs(viejos=["build", "ios"]), att=self.vigentes("ios"))
+    def test_atestada_de_punta_a_punta_AC_074_6(self):
+        # AC-074.6: el output `atestada-<celda>` de `changes` explica un job skipped: «sin prueba» si no hay vigente.
+        res = {"build": "skipped", "ios": "skipped"}
+        _, _, _, md = self.veredicto(self.needs(res=res, atestadas=["build", "ios"]), att=self.vigentes("ios"))
         fila = lambda c: [l for l in md.splitlines() if l.startswith("| %s " % c)][0]
         self.assertIn("falta", fila("build"))
+        self.assertIn("lo salteó la atestación (esquema de hoy)", fila("build"))
         self.assertIn("atestada", fila("ios"))
         self.assertIn("habría bloqueado", md)
+
+    def test_un_job_con_outputs_viejos_ya_no_se_lee_AC_074_6(self):
+        # AC-074.6: `atestado_viejo` salió del esquema: un job success con ese output corrió de verdad.
+        n = json.loads(self.needs())
+        n["build"]["outputs"]["atestado_viejo"] = "true"
+        _, _, _, md = self.veredicto(json.dumps(n))
+        fila = [l for l in md.splitlines() if l.startswith("| build ")][0]
+        self.assertIn("corrida", fila)
+        self.assertIn("habría pasado", md)
 
     def test_la_nota_de_atestacion_distingue_no_vigente_de_ilegible_AC_074_6(self):
         # AC-074.6: sólo rc 1 es «no vigente»; un rc 3 que imprime lo mismo es «no se pudo leer».
@@ -955,10 +980,11 @@ class TestCeldas(unittest.TestCase):
 
 CI = os.environ.get("GATE_FINAL_CI") or os.path.join(os.path.dirname(AQUI), ".github", "workflows", "ci.yml")
 GATE_SH = os.path.join(AQUI, "gate.sh")
+ATESTABLES = ["build", "cpp-tests-macos", "ios"]
 SIETE = ["changes", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "cpp-tests-macos", "ios", "build"]
 NUEVOS = ["lints", "windows-cross", "gate-final"]
 CHECKOUT_USO = re.compile(r"actions/checkout@([0-9a-f]{40}) # (v\d[\w.]*)\s*$")
-HASH_FILTER = "e0257a304871e1932039f866e989b1ae35af20f5b914c887400879c429bd48bc"
+HASH_FILTER = "e57bc0b1dfb718e70d8de34d3c03b2b9e895d78c621ea9b041df8e8c2760c398"
 SALIDAS_CELDAS = OCHO + ["filtro", "release"]
 
 
@@ -1076,7 +1102,10 @@ class TestCiSombra(unittest.TestCase):
         self.assertIsNone(v_job(self.jobs["changes"], "if"))
         for j in SIETE[1:]:
             self.assertEqual(v_job(self.jobs[j], "needs"), "changes", j)
-            self.assertEqual(v_job(self.jobs[j], "if"), "needs.changes.outputs.code == 'true'", j)
+            esperado = "needs.changes.outputs.code == 'true'"
+            if j in ATESTABLES:
+                esperado += " && needs.changes.outputs.atestada-%s != 'true'" % j
+            self.assertEqual(v_job(self.jobs[j], "if"), esperado, j)
         for j in SIETE:
             for l in ci_antes_de_pasos(self.jobs[j]):
                 for nuevo in NUEVOS:
@@ -1099,7 +1128,8 @@ class TestCiSombra(unittest.TestCase):
         self.assertEqual(v_paso(c, "id"), "celdas")
         self.assertEqual(v_paso(c, "continue-on-error"), "true")
         self.assertRegex(v_paso(c, "timeout-minutes") or "", r"^[1-5]$")
-        self.assertEqual(len(ps), i + 2)
+        self.assertEqual(v_paso(ps[i + 2], "id"), "atestadas")
+        self.assertEqual(len(ps), i + 3)
 
     def test_los_datos_del_evento_entran_por_env_AC_074_8(self):
         # AC-074.8: un `${{ }}` dentro del run es inyección de shell; el paso los recibe por env.
@@ -1803,58 +1833,419 @@ class TestCiWindowsCross(unittest.TestCase):
         self.assertRegex(run, r"GIT_CONFIG_VALUE_0=/src")
 
 
-class TestCiAtestacionPorCelda(unittest.TestCase):
-    NOMBRE = "Atestación por celda (informa, no decide)"
+class TestCiAtestadas(unittest.TestCase):
+    """Corre el `run:` del paso `atestadas` DEL YAML con un `scripts/verify-attestation.sh` de mentira (y con el real)."""
+
+    REAL = os.path.join(AQUI, "verify-attestation.sh")
 
     def setUp(self):
         self.texto, self.jobs, self.pasos = ci_cargar()
-        self.tmp = tempfile.mkdtemp(prefix="wma-test-att.")
+        self.paso = paso_por(self.pasos["changes"], id="atestadas")
+        self.tmp = tempfile.mkdtemp(prefix="wma-test-atestadas.")
         self.addCleanup(shutil.rmtree, self.tmp, True)
-
-    def test_el_paso_va_justo_despues_de_attest_AC_074_6(self):
-        # AC-074.5 y AC-074.6: informa la atestación por celda sin decidir: continue-on-error, techo corto y sin outputs;
-        # aislado (-I): un scripts/glob.py del PR no tapa la stdlib que importa el verificador.
-        for j in ("build", "ios", "cpp-tests-macos"):
-            ps = self.pasos[j]
-            i = [v_paso(p, "id") for p in ps].index("attest")
-            p = ps[i + 1]
-            self.assertEqual(v_paso(p, "name"), self.NOMBRE, j)
-            self.assertEqual(v_paso(p, "continue-on-error"), "true", j)
-            self.assertRegex(v_paso(p, "timeout-minutes") or "", r"^[1-5]$", j)
-            self.assertIsNone(v_paso(p, "if"), j)
-            self.assertIsNone(v_paso(p, "id"), j)
-            self.assertIn("python3 -I scripts/gate-attestation.py verificar %s" % j, run_de(p), j)
-            self.assertNotIn("GITHUB_OUTPUT", run_de(p), j)
-            self.assertNotIn("${{", run_de(p), j)
-
-    def test_el_job_publica_atestado_viejo_AC_074_6(self):
-        # AC-074.5 y AC-074.6: gate-final lee `atestado_viejo` del output `valid` del paso attest, sin otro cambio de salidas.
-        for j in ("build", "ios", "cpp-tests-macos"):
-            antes = "\n".join(ci_antes_de_pasos(self.jobs[j])) + "\n"
-            self.assertIn("    outputs:\n      atestado_viejo: ${{ steps.attest.outputs.valid }}\n", antes, j)
-        for j in ("cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "lints", "windows-cross"):
-            self.assertNotIn("atestado_viejo", "\n".join(self.jobs[j]), j)
-
-    def test_rc_1_es_informativo_y_el_resto_no_AC_074_6(self):
-        # AC-074.5 y AC-074.6: «no vigente» (rc 1) no es un error del paso; un rc 2/3 sí lo deja rojo (informativo, pero visible).
-        p = paso_por(self.pasos["ios"], name=self.NOMBRE)
-        run = run_de(p)
         os.makedirs(os.path.join(self.tmp, "scripts"))
-        sh = os.path.join(self.tmp, "paso.sh")
+        self.sh = os.path.join(self.tmp, "paso.sh")
+        with open(self.sh, "w", encoding="utf-8") as f:
+            f.write(run_de(self.paso))
+
+    def verificador(self, cuerpo):
+        with open(os.path.join(self.tmp, "scripts", "verify-attestation.sh"), "w") as f:
+            f.write(cuerpo)
+
+    def correr(self, evento="pull_request"):
+        salida = os.path.join(self.tmp, "out")
+        open(salida, "w").close()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))}
+        env.update(GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME=evento, TMPDIR=self.tmp)
+        p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", self.sh], cwd=self.tmp, env=env,
+                           capture_output=True, text=True, timeout=60)
+        d = {}
+        for l in leer(salida).splitlines():
+            k, _, v = l.partition("=")
+            self.assertNotIn(k, d, "clave repetida: %s" % k)
+            d[k] = v
+        return p, d
+
+    def test_el_paso_va_despues_de_celdas_y_no_puede_poner_rojo_AC_074_5(self):
+        # AC-074.5: un fallo acá no puede tumbar a `changes`: continue-on-error y techo corto; sin `${{ }}` en el run.
+        self.assertEqual(v_paso(self.paso, "continue-on-error"), "true")
+        self.assertEqual(v_paso(self.paso, "timeout-minutes"), "1")
+        self.assertIsNone(v_paso(self.paso, "if"))
+        self.assertNotIn("${{", run_de(self.paso))
+
+    def test_los_techos_de_los_pasos_de_changes_caben_en_el_del_job_AC_074_5(self):
+        # AC-074.5: pasos que sumen más que el techo del job lo matarían a él (rojo) y no al paso en sombra.
+        ps = self.pasos["changes"]
+        suma = sum(int(v_paso(p, "timeout-minutes") or 0) for p in ps)
+        self.assertGreater(suma, 0)
+        self.assertLessEqual(suma, int(v_job(self.jobs["changes"], "timeout-minutes")))
+
+    def test_changes_publica_las_tres_atestadas_AC_074_5(self):
+        # AC-074.5: gate-final y los `if:` leen esos outputs; una sin cablear sería «el job corre» para siempre.
+        for g in ATESTABLES:
+            self.assertIn("      atestada-%s: ${{ steps.atestadas.outputs.atestada-%s }}\n" % (g, g), self.texto, g)
+        self.assertEqual(len(re.findall(r"(?m)^      atestada-", self.texto)), 3)
+
+    def test_valido_es_true_AC_074_5(self):
+        # AC-074.5: `valid=true` exacto de verify-attestation.sh para ese gate da true, y cada gate se pregunta por su nombre.
+        self.verificador('echo "$1" >> "$(dirname "$0")/../preguntados"\nprintf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\n')
+        p, d = self.correr()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d, {"atestada-build": "true", "atestada-cpp-tests-macos": "true", "atestada-ios": "true"})
+        self.assertEqual(sorted(leer(os.path.join(self.tmp, "preguntados")).split()), ATESTABLES)
+
+    def test_invalido_o_raro_es_false_AC_074_5(self):
+        # AC-074.5: cualquier cosa que no sea exactamente `valid=true` (sola, en una línea) es false.
+        casos = {"false": "printf 'valid=false\\n'", "vacío": ":", "doble": "printf 'valid=true\\nvalid=true\\n'",
+                 "doble contradictorio": "printf 'valid=false\\nvalid=true\\n'",
+                 "con otra clave": "printf 'valid=true\\nx=1\\n'", "con espacio": "printf 'valid=true \\n'",
+                 "mayúscula": "printf 'valid=True\\n'", "sin salto": "printf 'valid=true'",
+                 "línea en blanco": "printf 'valid=true\\n\\n'"}
+        for nombre, emite in casos.items():
+            with self.subTest(nombre):
+                self.verificador(emite + ' >> "$GITHUB_OUTPUT"\n')
+                p, d = self.correr()
+                self.assertEqual(d, {"atestada-build": "false", "atestada-cpp-tests-macos": "false", "atestada-ios": "false"},
+                                 (p.stdout, p.stderr))
+
+    def test_un_script_caido_o_ausente_es_false_AC_074_5(self):
+        # AC-074.5: aunque haya escrito `valid=true`, un rc distinto de 0 no prueba; sin el script, tampoco.
+        self.verificador('printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\nexit 1\n')
+        p, d = self.correr()
+        self.assertEqual(set(d.values()), {"false"}, d)
+        self.assertEqual(len(d), 3)
+        os.remove(os.path.join(self.tmp, "scripts", "verify-attestation.sh"))
+        p, d = self.correr()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(d, {"atestada-build": "false", "atestada-cpp-tests-macos": "false", "atestada-ios": "false"})
+
+    def test_el_valid_true_de_un_gate_no_contamina_a_otro_AC_074_5(self):
+        # AC-074.5: cada llamada con su GITHUB_OUTPUT: sólo `ios` da valid=true y los otros dos siguen en false.
+        self.verificador('[ "$1" = ios ] && printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\n[ "$1" = ios ] || printf \'valid=false\\n\' >> "$GITHUB_OUTPUT"\n')
+        _, d = self.correr()
+        self.assertEqual(d, {"atestada-build": "false", "atestada-cpp-tests-macos": "false", "atestada-ios": "true"})
+        self.verificador('[ "$1" = build ] && printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\nexit 0\n')
+        _, d = self.correr()
+        self.assertEqual(d, {"atestada-build": "true", "atestada-cpp-tests-macos": "false", "atestada-ios": "false"})
+
+    def test_en_push_los_tres_son_false_con_el_script_real_AC_074_5(self):
+        # AC-074.5: el paso le pasa el evento tal cual y el verificador real rechaza todo lo que no es pull_request;
+        # sin eso un push saltearía el CI.
+        self.verificador('[ "$GITHUB_EVENT_NAME" = pull_request ] && printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\nexit 0\n')
+        _, d = self.correr("pull_request")
+        self.assertEqual(set(d.values()), {"true"}, d)
+        _, d = self.correr("push")
+        self.assertEqual(set(d.values()), {"false"}, d)
+        shutil.copy(self.REAL, os.path.join(self.tmp, "scripts", "verify-attestation.sh"))
+        for evento in ("push", "workflow_dispatch", ""):
+            with self.subTest(evento):
+                p, d = self.correr(evento)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(d, {"atestada-build": "false", "atestada-cpp-tests-macos": "false", "atestada-ios": "false"})
+
+    def test_no_deja_temporales_AC_074_5(self):
+        # AC-074.5: los GITHUB_OUTPUT de cada llamada son temporales y se borran al salir.
+        self.verificador('printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\n')
+        self.correr()
+        self.assertEqual([x for x in os.listdir(self.tmp) if x.startswith("atestadas.")], [])
+
+
+def comandos_del_runner(salida):
+    """Líneas que el runner de Actions leería como comando: `::` al inicio (tras espacios) o `##[` en cualquier parte."""
+    out = []
+    for l in re.split(r"[\n\r]", salida) + salida.splitlines():
+        if l.lstrip().startswith("::") or "##[" in l:
+            out.append(l)
+    return out
+
+
+VENENOS = ["x\n::add-mask::true", "x\n##[add-mask]true", "x\r  ::add-mask::true", "x\u2028::add-mask::true",
+           "x\u0085##[add-mask]true", "::add-mask::true", "x\n\n:::add-mask::true", "###[add-mask]true"]
+
+
+class TestCiVerificadorEnvenenado(unittest.TestCase):
+    """AC-074.5: el verificador REAL, con campos del archivo atestado (que es del PR) envenenados: nada de lo que
+    imprime puede ser un comando del runner (`::add-mask::` en una salida descarta el output `code` de `changes`)."""
+
+    REAL = os.environ.get("GATE_VERIFY") or os.path.join(AQUI, "verify-attestation.sh")
+    DIGEST = "d" * 64
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wma-test-veneno.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.makedirs(os.path.join(self.tmp, "scripts"))
+        os.makedirs(os.path.join(self.tmp, ".github"))
+        shutil.copy(self.REAL, os.path.join(self.tmp, "scripts", "verify-attestation.sh"))
+        with open(os.path.join(self.tmp, "scripts", "gate-digest.py"), "w") as f:
+            f.write("print(%r)\n" % self.DIGEST)
+
+    def escribir(self, att, pins=None, crudo=None):
+        with open(os.path.join(self.tmp, ".github", "toolchain-pins.json"), "w", encoding="utf-8") as f:
+            json.dump(pins if pins is not None else {"xcode": "26"}, f)
+        with open(os.path.join(self.tmp, ".github", "local-gate.json"), "w", encoding="utf-8") as f:
+            f.write(crudo if crudo is not None else json.dumps(att))
+
+    def atestacion(self, **cambios):
+        a = {"schema": 1, "digest": self.DIGEST, "created_utc": "2026-12-16T00:00:00Z", "head": "a" * 40,
+             "versions": {"xcode": "26"}, "gates": {g: {"status": "pass", "seconds": 7} for g in
+                                                    ("build", "ios", "cpp-tests-macos")}}
+        a.update(cambios)
+        return a
+
+    def correr(self, gate="ios", evento="pull_request"):
+        salida = os.path.join(self.tmp, "out")
+        open(salida, "w").close()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        env.update(GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME=evento)
+        p = subprocess.run(["bash", os.path.join(self.tmp, "scripts", "verify-attestation.sh"), gate],
+                           cwd=self.tmp, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout + p.stderr, leer(salida)
+
+    def limpio(self, texto, msg):
+        self.assertEqual(comandos_del_runner(texto), [], "%s\n%s" % (msg, texto))
+        self.assertNotIn("Traceback", texto, msg)
+        # Defensa en profundidad: ni un `::` ni un separador de línea ajeno, y toda línea es una de las del script.
+        self.assertNotIn("::", texto, msg)
+        for c in "\r\u2028\u2029\u0085\x00":
+            self.assertNotIn(c, texto, msg)
+        propia = re.compile(r"^(== |  RECHAZADA: |  → |  VALIDA |    (atestado|real|digest|gate|creada) |$)")
+        for l in texto.split("\n"):
+            self.assertRegex(l, propia, "%s: una línea que no es del script: %r" % (msg, l))
+
+    def test_campos_envenenados_en_una_atestacion_rechazada_AC_074_5(self):
+        # AC-074.5: digest, seconds, created_utc, head, schema, status y una versión con salto de línea + `::` o `##[`.
+        for veneno in VENENOS:
+            casos = {
+                "digest": self.atestacion(digest=veneno),
+                "schema": self.atestacion(schema=veneno),
+                "status": self.atestacion(gates={"ios": {"status": veneno, "seconds": veneno}}),
+                "versión": self.atestacion(versions={"xcode": veneno}),
+                "head y fecha con otro gate": self.atestacion(head=veneno, created_utc=veneno,
+                                                              gates={"build": {"status": "pass"}}),
+            }
+            for nombre, att in casos.items():
+                with self.subTest(nombre=nombre, veneno=veneno):
+                    self.escribir(att)
+                    texto, out = self.correr("ios")
+                    self.assertEqual(out, "valid=false\n", texto)
+                    self.assertIn("RECHAZADA", texto)
+                    self.limpio(texto, nombre)
+
+    def test_campos_envenenados_en_una_atestacion_valida_AC_074_5(self):
+        # AC-074.5: digest correcto; seconds, created_utc, head y el pin (igual a la versión) envenenados: es VÁLIDA y no
+        # imprime nada que el runner lea como comando.
+        for veneno in VENENOS:
+            with self.subTest(veneno=veneno):
+                att = self.atestacion(created_utc=veneno, head=veneno, versions={"xcode": veneno},
+                                      gates={"ios": {"status": "pass", "seconds": veneno}})
+                self.escribir(att, pins={"xcode": veneno})
+                texto, out = self.correr("ios")
+                self.assertEqual(out, "valid=true\n", texto)
+                self.assertIn("VALIDA", texto)
+                self.limpio(texto, "válida")
+
+    def test_el_digest_ajeno_que_se_imprime_va_acotado_AC_074_5(self):
+        # AC-074.5: un valor del archivo no puede llenar el log: se recorta.
+        self.escribir(self.atestacion(digest="a" * 5000))
+        texto, _ = self.correr("ios")
+        self.assertLess(max(len(l) for l in texto.splitlines()), 260)
+
+    def test_gate_y_evento_hostiles_AC_074_5(self):
+        # AC-074.5: el argumento y GITHUB_EVENT_NAME también se imprimen.
+        self.escribir(self.atestacion())
+        for veneno in VENENOS:
+            with self.subTest(veneno=veneno):
+                texto, out = self.correr(gate=veneno)
+                self.assertEqual(out, "valid=false\n")
+                self.limpio(texto, "gate")
+                texto, out = self.correr(evento=veneno)
+                self.assertEqual(out, "valid=false\n")
+                self.limpio(texto, "evento")
+
+    def test_gate_y_evento_largos_van_acotados_AC_074_5(self):
+        # AC-074.5: el log no se llena con un argumento o un evento enormes.
+        self.escribir(self.atestacion())
+        for kw in ({"gate": "g" * 5000}, {"evento": "e" * 5000}):
+            texto, _ = self.correr(**kw)
+            self.assertLess(max(len(l) for l in texto.splitlines()), 260)
+
+    def test_json_profundo_rechaza_sin_traceback_AC_074_5(self):
+        # AC-074.5: RecursionError del parser: rechaza, y el traceback no imprime contenido del archivo.
+        self.escribir(None, crudo="[" * 200000 + "::add-mask::true")
+        texto, out = self.correr("ios")
+        self.assertEqual(out, "valid=false\n")
+        self.assertIn("RECHAZADA", texto)
+        self.limpio(texto, "profundo")
+
+    def test_json_de_otro_tipo_rechaza_sin_traceback_AC_074_5(self):
+        # AC-074.5: una lista, un número o un null en la raíz rompen `.get`: rechaza igual, sin traceback.
+        for crudo in ("[1, 2]", "7", "null", '"::add-mask::true"'):
+            with self.subTest(crudo):
+                self.escribir(None, crudo=crudo)
+                texto, out = self.correr("ios")
+                self.assertEqual(out, "valid=false\n", texto)
+                self.assertIn("RECHAZADA", texto)
+                self.limpio(texto, crudo)
+
+    def test_json_ilegible_no_imprime_su_contenido_AC_074_5(self):
+        # AC-074.5: el mensaje de un JSON roto cita el contenido (`Expecting ... line 1`): no se imprime.
+        self.escribir(None, crudo='{"digest": "\n::add-mask::true" x')
+        texto, out = self.correr("ios")
+        self.assertEqual(out, "valid=false\n")
+        self.limpio(texto, "ilegible")
+
+    def test_una_atestacion_sana_sigue_valida_AC_074_5(self):
+        # AC-074.5: el saneo no cambia qué se acepta.
+        self.escribir(self.atestacion())
+        texto, out = self.correr("ios")
+        self.assertEqual(out, "valid=true\n", texto)
+        self.assertIn(self.DIGEST, texto)
+
+
+class TestCiFiltroNombresHostiles(unittest.TestCase):
+    """AC-074.5: el paso `filter` REAL imprime los nombres de archivo del PR; ninguno puede ser un comando del runner."""
+
+    def test_los_nombres_de_archivo_no_son_comandos_AC_074_5(self):
+        _, _, pasos = ci_cargar()
+        run = run_de(paso_por(pasos["changes"], id="filter"))
+        tmp = tempfile.mkdtemp(prefix="wma-test-filtro.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def git(*a):
+            return subprocess.run(["git"] + list(a), cwd=tmp, capture_output=True, text=True, check=True,
+                                  env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        git("config", "commit.gpgsign", "false")
+        with open(os.path.join(tmp, "README.md"), "w") as f:
+            f.write("x\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        base = git("rev-parse", "HEAD")
+        nombres = ["::add-mask::true", "a##[add-mask]true", "  ::x", "dir/::y", "###[z"]
+        for n in nombres:
+            full = os.path.join(tmp, n)
+            os.makedirs(os.path.dirname(full) or tmp, exist_ok=True)
+            with open(full, "w") as f:
+                f.write("x\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "hostiles")
+        head = git("rev-parse", "HEAD")
+        run = (run.replace("${{ github.event_name }}", "pull_request")
+                  .replace("${{ github.event.pull_request.base.sha }}", base)
+                  .replace("${{ github.event.pull_request.head.sha }}", head)
+                  .replace("${{ github.event.before }}", base).replace("${{ github.sha }}", head))
+        self.assertNotIn("${{", run)
+        sh = os.path.join(tmp, "..", os.path.basename(tmp) + ".sh")
         with open(sh, "w") as f:
             f.write(run)
-        salida = os.path.join(self.tmp, "out")
-        for rc, texto, espera_cero in ((0, "vigente: ok", True), (1, "no vigente: x", True),
-                                       (2, "uso", False), (3, "error", False)):
-            with open(os.path.join(self.tmp, "scripts", "gate-attestation.py"), "w") as f:
-                f.write("import sys\nprint(%r + ' ' + sys.argv[1] + ' ' + sys.argv[2])\nsys.exit(%d)\n" % (texto, rc))
-            open(salida, "w").close()
-            q = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", sh], cwd=self.tmp,
-                               capture_output=True, text=True, env=dict(os.environ, GITHUB_OUTPUT=salida))
-            self.assertEqual(q.returncode == 0, espera_cero, (rc, q.stdout, q.stderr))
-            self.assertIn(texto, q.stdout)
-            self.assertIn("verificar ios", q.stdout)
-            self.assertEqual(leer(salida), "")
+        self.addCleanup(os.remove, sh)
+        salida = os.path.join(tmp, "..", os.path.basename(tmp) + ".out")
+        open(salida, "w").close()
+        self.addCleanup(os.remove, salida)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))}
+        env["GITHUB_OUTPUT"] = salida
+        p = subprocess.run(["bash", "--noprofile", "--norc", sh], cwd=tmp, env=env, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(comandos_del_runner(p.stdout + p.stderr), [], p.stdout)
+        self.assertIn("add-mask", p.stdout)
+        self.assertEqual(leer(salida), "code=true\n")
+
+    def correr_filter(self, extension, cuantos=5000):
+        # `cuantos` archivos nuevos con un nombre largo (>= 280 KB de lista) y la misma extensión.
+        _, _, pasos = ci_cargar()
+        run = run_de(paso_por(pasos["changes"], id="filter"))
+        tmp = tempfile.mkdtemp(prefix="wma-test-filtro-grande.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def git(*a):
+            return subprocess.run(["git"] + list(a), cwd=tmp, capture_output=True, text=True, check=True,
+                                  env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        git("config", "commit.gpgsign", "false")
+        with open(os.path.join(tmp, "README.md"), "w") as f:
+            f.write("x\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        base = git("rev-parse", "HEAD")
+        os.makedirs(os.path.join(tmp, "audio", "src"))
+        for n in range(cuantos):
+            with open(os.path.join(tmp, "audio", "src", "archivo-con-un-nombre-bastante-largo-%05d.%s" % (n, extension)), "w") as f:
+                f.write("x\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "muchos")
+        head = git("rev-parse", "HEAD")
+        run = (run.replace("${{ github.event_name }}", "pull_request")
+                  .replace("${{ github.event.pull_request.base.sha }}", base)
+                  .replace("${{ github.event.pull_request.head.sha }}", head)
+                  .replace("${{ github.event.before }}", base).replace("${{ github.sha }}", head))
+        sh = os.path.join(tmp, "..", os.path.basename(tmp) + ".sh")
+        with open(sh, "w") as f:
+            f.write(run)
+        self.addCleanup(os.remove, sh)
+        salida = os.path.join(tmp, "..", os.path.basename(tmp) + ".out")
+        open(salida, "w").close()
+        self.addCleanup(os.remove, salida)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))}
+        env["GITHUB_OUTPUT"] = salida
+        p = subprocess.run(["bash", "--noprofile", "--norc", sh], cwd=tmp, env=env, capture_output=True, text=True,
+                           timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return leer(salida)
+
+    def test_una_lista_enorme_de_codigo_da_code_true_AC_074_1(self):
+        # AC-074.1: con pipefail, `printf | grep -q` moría por SIGPIPE con una lista grande y daba code=false:
+        # un PR con miles de .cpp salteaba los seis jobs.
+        self.assertEqual(self.correr_filter("cpp"), "code=true\n")
+
+    def test_una_lista_enorme_de_prosa_da_code_false_AC_074_1(self):
+        # AC-074.1: la misma cantidad de .md sigue siendo sólo prosa.
+        self.assertEqual(self.correr_filter("md"), "code=false\n")
+
+
+
+class TestCiSaltoPorAtestacion(unittest.TestCase):
+    """Los tres jobs de macOS y Linux que se saltean por la atestación, y nada más."""
+
+    def setUp(self):
+        self.texto, self.jobs, self.pasos = ci_cargar()
+
+    def test_el_if_exacto_de_los_tres_jobs_AC_074_5(self):
+        # AC-074.5: un job ya atestado queda `skipped` sin esperar runner; el `if` nombra su propio output.
+        for j in ATESTABLES:
+            self.assertEqual(v_job(self.jobs[j], "if"),
+                             "needs.changes.outputs.code == 'true' && needs.changes.outputs.atestada-%s != 'true'" % j, j)
+
+    def test_los_otros_jobs_no_llevan_atestada_AC_074_5(self):
+        # AC-074.5: un `atestada-*` en el `if` de otro job lo saltearía sin que nadie lo haya atestado.
+        for j, ls in self.jobs.items():
+            if j in ATESTABLES:
+                continue
+            self.assertNotIn("atestada", v_job(ls, "if") or "", j)
+            self.assertNotIn("needs.changes.outputs.atestada", "\n".join(ls), j)
+
+    def test_sale_el_esquema_viejo_AC_074_5(self):
+        # AC-074.5: ni el paso attest, ni el informe por celda de los jobs, ni `atestado_viejo`, ni un `if` que los lea.
+        sin_comentarios = re.sub(r"(?m)^\s*#.*$", "", self.texto)
+        self.assertNotIn("steps.attest", sin_comentarios)
+        self.assertNotIn("atestado_viejo", self.texto)
+        self.assertNotIn("Atestación por celda", self.texto)
+        for j in ATESTABLES:
+            self.assertNotIn("attest", [v_paso(p, "id") for p in self.pasos[j]], j)
+            self.assertNotIn("gate-attestation.py verificar", "\n".join(self.jobs[j]), j)
+            for p in self.pasos[j]:
+                self.assertNotIn("steps.", v_paso(p, "if") or "", j)
+
+    def test_los_pasos_con_otro_if_lo_conservan_AC_074_5(self):
+        # AC-074.5: el XCFramework sigue fuera del PR: su `if` propio no se pierde con el de la atestación.
+        for n in ("Assemble XCFramework — WA-4.1", "Verify the XCFramework carries the engine — WA-4.1"):
+            p = paso_por(self.pasos["ios"], name=n)
+            self.assertEqual(v_paso(p, "if"), "github.event_name != 'pull_request'", n)
 
 
 class TestCiIosMetadata(unittest.TestCase):
@@ -1866,7 +2257,7 @@ class TestCiIosMetadata(unittest.TestCase):
         i = [k for k, n in enumerate(nombres) if n.startswith("Compile iOS targets")][0]
         nuevo = ps[i + 1]
         self.assertEqual(run_de(nuevo).strip(), "./gradlew :audio:compileIosMainKotlinMetadata")
-        self.assertEqual(v_paso(nuevo, "if"), "steps.attest.outputs.valid != 'true'")
+        self.assertIsNone(v_paso(nuevo, "if"))
         self.assertEqual(v_paso(ps[i], "if"), v_paso(nuevo, "if"))
         self.assertIn("AC-074.12", "\n".join(jobs["ios"]))
         self.assertEqual(run_de(ps[i]).strip(),

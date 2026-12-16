@@ -7,7 +7,8 @@
 #
 # `salidas` traduce la respuesta de affected-gates.py (--formato json) a líneas clave=valor para
 # $GITHUB_OUTPUT: una por celda, `filtro` y `release`. Cualquier duda da las ocho celdas en true.
-# `veredicto` junta el resultado de cada job con la atestación por celda y dice si el CI habría
+# `veredicto` junta el resultado de cada job (un `skipped` de build, ios o cpp-tests-macos lo explica el output
+# `atestada-<celda>` de `changes`) con la atestación por celda y dice si el CI habría
 # bloqueado; en sombra sale 0 aunque habría bloqueado. Si el filtro decidió y dice release=true, agrega al resumen
 # lo que dice `gate-attestation.py probada-pr` (la única función de «probada para un release»): informa, no decide.
 #
@@ -32,7 +33,7 @@ CELDAS = ("lints", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan",
           "build", "windows-cross", "cpp-tests-macos", "ios")
 LOCALES = ("build", "ios", "cpp-tests-macos", "windows-cross")
 PENDIBLES = frozenset({"ios", "cpp-tests-macos"})
-CON_VIEJO = frozenset({"build", "ios", "cpp-tests-macos"})
+SALTEABLES = frozenset({"build", "ios", "cpp-tests-macos"})
 TECHO_ATESTACION = 60
 LARGO_TEXTO = 120
 TOPE_FILAS = 100
@@ -179,10 +180,10 @@ def _nota_atestacion(c, evento, att):
     return "sin atestación vigente"
 
 
-def evaluar(changes, salidas, resultados, viejos, atestacion, evento, ajenas=()):
-    """Núcleo puro. changes: resultado del job changes; salidas: sus outputs; resultados: celda ->
-    resultado (ausente = el job no figura en needs); viejos: celda -> True si salteó sus pasos por
-    la atestación del esquema viejo; atestacion: celda -> vigente|no-vigente|no-se-sabe|no-aplica."""
+def evaluar(changes, salidas, resultados, atestacion, evento, ajenas=()):
+    """Núcleo puro. changes: resultado del job changes; salidas: sus outputs (`atestada-<celda>` en true: `changes`
+    verificó la atestación de esa celda); resultados: celda -> resultado (ausente = el job no figura en needs);
+    atestacion: celda -> vigente|no-vigente|no-se-sabe|no-aplica. Un job en success siempre corrió de verdad."""
     ch_ok = changes == "success"
     decidido = ch_ok and salidas.get("filtro") == "decidido"
     pendible_hoy = salidas.get("release") == "false"
@@ -195,7 +196,7 @@ def evaluar(changes, salidas, resultados, viejos, atestacion, evento, ajenas=())
         att = atestacion.get(c, "no-aplica") if c in LOCALES else "no-aplica"
         vigente = en_pr and att == "vigente"
         pendible = c in PENDIBLES and pendible_hoy
-        viejo = c in CON_VIEJO and viejos.get(c) is True
+        salteada = en_pr and c in SALTEABLES and salidas.get("atestada-" + c) == "true"
 
         def sin_prueba(prefijo):
             estado = "pendiente" if pendible else "falta"
@@ -216,22 +217,18 @@ def evaluar(changes, salidas, resultados, viejos, atestacion, evento, ajenas=())
             estado, motivo = "cancelada", "se canceló en este run"
         elif r == "success" and not afectada:
             estado = "no-afectada"
-            if viejo:
-                motivo = "el filtro no la afecta; no corrió: el job salteó sus pasos con la atestación vieja"
-            else:
-                motivo = "el filtro no la afecta; igual corrió por el esquema de hoy"
-        elif r == "success" and not viejo:
+            motivo = "el filtro no la afecta; igual corrió por el esquema de hoy"
+        elif r == "success":
             estado, motivo = "corrida", "corrió y dio success"
-        elif r == "success" or r == "skipped":
-            if r == "skipped" and not afectada:
+        elif r == "skipped":
+            if not afectada:
                 estado, motivo = "no-afectada", "el filtro no la afecta; no corrió"
             else:
-                if r == "success":
-                    prefijo = "el job salteó sus pasos con la atestación vieja"
-                else:
-                    prefijo = "el job se salteó"
-                    if code_false:
-                        prefijo += " (la salteó el esquema de hoy)"
+                prefijo = "el job se salteó"
+                if code_false:
+                    prefijo += " (la salteó el esquema de hoy)"
+                elif salteada:
+                    prefijo = "el job lo salteó la atestación (esquema de hoy)"
                 if vigente:
                     estado, motivo = "atestada", prefijo + "; la atestación por celda está vigente"
                 else:
@@ -329,17 +326,15 @@ def leer_needs(texto):
     ch = doc["changes"]
     outputs = ch.get("outputs")
     salidas = {k: v for k, v in (outputs if isinstance(outputs, dict) else {}).items() if isinstance(v, str)}
-    resultados, viejos = {}, {}
+    resultados = {}
     for c in CELDAS:
         j = doc.get(c)
         if not isinstance(j, dict) or "result" not in j:
             continue
         resultados[c] = j["result"] if isinstance(j["result"], str) else "tipo inesperado"
-        o = j.get("outputs")
-        viejos[c] = isinstance(o, dict) and o.get("atestado_viejo") == "true"
     ajenas = sorted(k for k in doc if k not in CELDAS and k != "changes")
     cr = ch.get("result")
-    return (cr if isinstance(cr, str) else None), salidas, resultados, viejos, ajenas
+    return (cr if isinstance(cr, str) else None), salidas, resultados, ajenas
 
 
 def cmd_veredicto(a):
@@ -347,11 +342,11 @@ def cmd_veredicto(a):
     if not texto or not texto.strip():
         raise ErrorPropio("falta NEEDS_JSON")
     evento = os.environ.get("EVENTO", "")
-    changes, salidas, resultados, viejos, ajenas = leer_needs(texto)
+    changes, salidas, resultados, ajenas = leer_needs(texto)
     atestacion = {}
     if evento == "pull_request":
         atestacion = {c: consultar_atestacion(c) for c in LOCALES}
-    ev = evaluar(changes, salidas, resultados, viejos, atestacion, evento, ajenas)
+    ev = evaluar(changes, salidas, resultados, atestacion, evento, ajenas)
     md = resumen(ev, evento)
     if salidas.get("filtro") == "decidido" and salidas.get("release") == "true":
         md += resumen_release(consultar_release(resultados))
