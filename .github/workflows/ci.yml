@@ -138,7 +138,8 @@ jobs:
 
           CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
           echo "--- archivos cambiados ---"
-          echo "$CHANGED"
+          # Nombres del PR: el runner lee `::` al inicio de línea y `##[` en cualquier parte como comandos.
+          printf '%s\n' "$CHANGED" | sed -e 's/##\[/# #[/g' -e 's/^/> /'
 
           if [ -z "$CHANGED" ]; then
             echo "sin cambios: no hay nada que compilar"
@@ -246,7 +247,7 @@ jobs:
       - id: atestadas
         name: ¿Ya corrió el gate local? (build, cpp-tests-macos, ios)
         continue-on-error: true
-        timeout-minutes: 3
+        timeout-minutes: 1
         run: |
           T="$(mktemp -d "${TMPDIR:-/tmp}/atestadas.XXXXXX")" || exit 1
           trap 'rm -rf "$T"' EXIT

@@ -56,11 +56,16 @@ trap on_exit EXIT
 
 reject() { printf '  RECHAZADA: %s\n' "$*"; printf '  → el gate corre entero.\n'; exit 0; }
 
-printf '== atestacion local, gate "%s" ==\n' "$GATE"
+# El runner de Actions lee como comando toda linea que empiece con `::` y todo `##[`: lo que viene
+# de afuera (argumento, evento y, abajo, el contenido de local-gate.json) sale por una lista blanca.
+limpio() { printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/-' '?' | cut -c1-120; }
+GATE_S="$(limpio "$GATE")"
+
+printf '== atestacion local, gate "%s" ==\n' "$GATE_S"
 
 case "$GATE" in
     ios|build|cpp-tests-macos) ;;
-    *) reject "gate desconocido: '$GATE'" ;;
+    *) reject "gate desconocido: '$GATE_S'" ;;
 esac
 
 # La atestacion vale SOLO en pull_request. En `push: master` el CI paga su costo
@@ -69,7 +74,7 @@ esac
 # toolchain que despues construye el artefacto.
 EVENT="${GITHUB_EVENT_NAME:-}"
 if [ "$EVENT" != "pull_request" ]; then
-    reject "el evento es '${EVENT:-<vacio>}', no pull_request"
+    reject "el evento es '$(limpio "${EVENT:-<vacio>}")', no pull_request"
 fi
 
 [ -f "$ATTESTATION" ] || reject "no hay $ATTESTATION"
@@ -84,51 +89,65 @@ ACTUAL="$(python3 scripts/gate-digest.py 2>/dev/null)" || reject "no se pudo rec
 [ -n "$ACTUAL" ] || reject "el digest recomputado salio vacio"
 
 python3 - "$ATTESTATION" "$PINS" "$GATE" "$ACTUAL" "$SCHEMA" <<'PY'
-import json, sys
+import json, re, sys
 
 att_path, pins_path, gate, actual, schema = sys.argv[1:6]
 
+def san(valor, largo=120):
+    # Todo lo que sale a stdout pasa por aca: el runner de Actions lee `::` al inicio de linea y `##[`
+    # en cualquier parte como comandos, y el archivo atestado es del PR. Sin controles ni saltos.
+    s = "".join(c if " " <= c <= "~" else "?" for c in str(valor))
+    s = re.sub(r"##+\[", lambda m: " ".join(m.group()), s)
+    s = re.sub(r"::+", lambda m: " ".join(m.group()), s)
+    return s if len(s) <= largo else s[:largo - 3] + "..."
+
 def reject(msg):
-    print(f"  RECHAZADA: {msg}")
+    print(f"  RECHAZADA: {san(msg, 200)}")
     raise SystemExit(1)
 
+def main():
+    try:
+        att = json.load(open(att_path))
+        pins = json.load(open(pins_path))
+    except Exception as exc:
+        reject(f"JSON ilegible: {type(exc).__name__}")
+
+    if att.get("schema") != int(schema):
+        reject(f"schema {att.get('schema')!r}, se esperaba {schema}")
+
+    claimed = att.get("digest")
+    if not isinstance(claimed, str) or not claimed:
+        reject("no trae campo 'digest'")
+    if claimed != actual:
+        print(f"    atestado : {san(claimed)}")
+        print(f"    real     : {san(actual)}")
+        reject("el contenido cambio desde que se corrio el gate")
+
+    entry = (att.get("gates") or {}).get(gate)
+    if not isinstance(entry, dict):
+        reject(f"la atestacion no cubre el gate '{gate}'")
+    if entry.get("status") != "pass":
+        reject(f"el gate '{gate}' figura como {entry.get('status')!r}")
+
+    # Los pins: un verde con Xcode 26.6 no dice nada sobre Xcode 27. Se comparan
+    # TODAS las claves del archivo de pins, asi que agregar una nueva endurece el
+    # chequeo sin tocar este script.
+    versions = att.get("versions") or {}
+    for key, want in pins.items():
+        if key.startswith("_"):
+            continue
+        got = versions.get(key)
+        if got != want:
+            reject(f"toolchain '{key}': atestado {got!r}, pin {want!r}")
+
+    print(f"    digest  {san(actual)}")
+    print(f"    gate    {san(gate)}: pass ({san(entry.get('seconds'))}s en local)")
+    print(f"    creada  {san(att.get('created_utc'))} sobre {san(str(att.get('head'))[:8])}")
+
 try:
-    att = json.load(open(att_path))
-    pins = json.load(open(pins_path))
-except Exception as exc:
-    reject(f"JSON ilegible: {exc}")
-
-if att.get("schema") != int(schema):
-    reject(f"schema {att.get('schema')!r}, se esperaba {schema}")
-
-claimed = att.get("digest")
-if not isinstance(claimed, str) or not claimed:
-    reject("no trae campo 'digest'")
-if claimed != actual:
-    print(f"    atestado : {claimed}")
-    print(f"    real     : {actual}")
-    reject("el contenido cambio desde que se corrio el gate")
-
-entry = (att.get("gates") or {}).get(gate)
-if not isinstance(entry, dict):
-    reject(f"la atestacion no cubre el gate '{gate}'")
-if entry.get("status") != "pass":
-    reject(f"el gate '{gate}' figura como {entry.get('status')!r}")
-
-# Los pins: un verde con Xcode 26.6 no dice nada sobre Xcode 27. Se comparan
-# TODAS las claves del archivo de pins, asi que agregar una nueva endurece el
-# chequeo sin tocar este script.
-versions = att.get("versions") or {}
-for key, want in pins.items():
-    if key.startswith("_"):
-        continue
-    got = versions.get(key)
-    if got != want:
-        reject(f"toolchain '{key}': atestado {got!r}, pin {want!r}")
-
-print(f"    digest  {actual}")
-print(f"    gate    {gate}: pass ({entry.get('seconds')}s en local)")
-print(f"    creada  {att.get('created_utc')} sobre {str(att.get('head'))[:8]}")
+    main()
+except Exception as exc:  # un JSON hostil (RecursionError, tipos raros) rechaza sin traceback
+    reject(f"error interno: {type(exc).__name__}")
 PY
 
 if [ $? -ne 0 ]; then
