@@ -131,7 +131,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   commit no es el árbol probado, o HEAD o su rama cambiaron desde el re-chequeo, es rojo, no enmienda y no dice «commiteada» ni que
   el CI va a saltear algo. Un commit ajeno hecho durante la corrida ya es deriva (HEAD se lee al arrancar): conserva su sha.
 - `--only X` no atesta ni enmienda. Si X da rojo con el árbol limpio y sin deriva, borra su entrada vigente (y su
-  `gates[X]` si el digest viejo prueba ese contenido) y lo dice.
+  `gates[X]` si el digest viejo prueba ese contenido) y lo dice. `--only lints` corre los mismos guardrails que la
+  completa, sin celdas; como los lints no tienen entrada, nunca toca el archivo, tampoco en rojo.
 - `gate.sh --estado [base]`: una línea por cada una de las 8 celdas. No corre nada, no escribe, no exige árbol limpio.
 - Un merge que conflictúa **sólo** en `local-gate.json`: `bash scripts/gate.sh --resolver-atestacion`, que deja el
   archivo en el índice (conserva de cada lado lo que prueba el árbol resultante), y después `git commit`.
