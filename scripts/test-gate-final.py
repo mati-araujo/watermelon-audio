@@ -984,7 +984,7 @@ ATESTABLES = ["build", "cpp-tests-macos", "ios"]
 SIETE = ["changes", "cpp-tests", "cpp-tests-asan", "cpp-tests-tsan", "cpp-tests-macos", "ios", "build"]
 NUEVOS = ["lints", "windows-cross", "gate-final"]
 CHECKOUT_USO = re.compile(r"actions/checkout@([0-9a-f]{40}) # (v\d[\w.]*)\s*$")
-HASH_FILTER = "e0257a304871e1932039f866e989b1ae35af20f5b914c887400879c429bd48bc"
+HASH_FILTER = "f7fd85745075398dbac0338b5fee87818fbbdda371b7a06b96bb263686abdecb"
 SALIDAS_CELDAS = OCHO + ["filtro", "release"]
 
 
@@ -1869,9 +1869,16 @@ class TestCiAtestadas(unittest.TestCase):
     def test_el_paso_va_despues_de_celdas_y_no_puede_poner_rojo_AC_074_5(self):
         # AC-074.5: un fallo acá no puede tumbar a `changes`: continue-on-error y techo corto; sin `${{ }}` en el run.
         self.assertEqual(v_paso(self.paso, "continue-on-error"), "true")
-        self.assertRegex(v_paso(self.paso, "timeout-minutes") or "", r"^[1-3]$")
+        self.assertEqual(v_paso(self.paso, "timeout-minutes"), "1")
         self.assertIsNone(v_paso(self.paso, "if"))
         self.assertNotIn("${{", run_de(self.paso))
+
+    def test_los_techos_de_los_pasos_de_changes_caben_en_el_del_job_AC_074_5(self):
+        # AC-074.5: pasos que sumen más que el techo del job lo matarían a él (rojo) y no al paso en sombra.
+        ps = self.pasos["changes"]
+        suma = sum(int(v_paso(p, "timeout-minutes") or 0) for p in ps)
+        self.assertGreater(suma, 0)
+        self.assertLessEqual(suma, int(v_job(self.jobs["changes"], "timeout-minutes")))
 
     def test_changes_publica_las_tres_atestadas_AC_074_5(self):
         # AC-074.5: gate-final y los `if:` leen esos outputs; una sin cablear sería «el job corre» para siempre.
@@ -1941,6 +1948,211 @@ class TestCiAtestadas(unittest.TestCase):
         self.verificador('printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\n')
         self.correr()
         self.assertEqual([x for x in os.listdir(self.tmp) if x.startswith("atestadas.")], [])
+
+
+def comandos_del_runner(salida):
+    """Líneas que el runner de Actions leería como comando: `::` al inicio (tras espacios) o `##[` en cualquier parte."""
+    out = []
+    for l in re.split(r"[\n\r]", salida) + salida.splitlines():
+        if l.lstrip().startswith("::") or "##[" in l:
+            out.append(l)
+    return out
+
+
+VENENOS = ["x\n::add-mask::true", "x\n##[add-mask]true", "x\r  ::add-mask::true", "x\u2028::add-mask::true",
+           "x\u0085##[add-mask]true", "::add-mask::true", "x\n\n:::add-mask::true", "###[add-mask]true"]
+
+
+class TestCiVerificadorEnvenenado(unittest.TestCase):
+    """AC-074.5: el verificador REAL, con campos del archivo atestado (que es del PR) envenenados: nada de lo que
+    imprime puede ser un comando del runner (`::add-mask::` en una salida descarta el output `code` de `changes`)."""
+
+    REAL = os.environ.get("GATE_VERIFY") or os.path.join(AQUI, "verify-attestation.sh")
+    DIGEST = "d" * 64
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wma-test-veneno.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.makedirs(os.path.join(self.tmp, "scripts"))
+        os.makedirs(os.path.join(self.tmp, ".github"))
+        shutil.copy(self.REAL, os.path.join(self.tmp, "scripts", "verify-attestation.sh"))
+        with open(os.path.join(self.tmp, "scripts", "gate-digest.py"), "w") as f:
+            f.write("print(%r)\n" % self.DIGEST)
+
+    def escribir(self, att, pins=None, crudo=None):
+        with open(os.path.join(self.tmp, ".github", "toolchain-pins.json"), "w", encoding="utf-8") as f:
+            json.dump(pins if pins is not None else {"xcode": "26"}, f)
+        with open(os.path.join(self.tmp, ".github", "local-gate.json"), "w", encoding="utf-8") as f:
+            f.write(crudo if crudo is not None else json.dumps(att))
+
+    def atestacion(self, **cambios):
+        a = {"schema": 1, "digest": self.DIGEST, "created_utc": "2026-12-16T00:00:00Z", "head": "a" * 40,
+             "versions": {"xcode": "26"}, "gates": {g: {"status": "pass", "seconds": 7} for g in
+                                                    ("build", "ios", "cpp-tests-macos")}}
+        a.update(cambios)
+        return a
+
+    def correr(self, gate="ios", evento="pull_request"):
+        salida = os.path.join(self.tmp, "out")
+        open(salida, "w").close()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        env.update(GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME=evento)
+        p = subprocess.run(["bash", os.path.join(self.tmp, "scripts", "verify-attestation.sh"), gate],
+                           cwd=self.tmp, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout + p.stderr, leer(salida)
+
+    def limpio(self, texto, msg):
+        self.assertEqual(comandos_del_runner(texto), [], "%s\n%s" % (msg, texto))
+        self.assertNotIn("Traceback", texto, msg)
+        # Defensa en profundidad: ni un `::` ni un separador de línea ajeno, y toda línea es una de las del script.
+        self.assertNotIn("::", texto, msg)
+        for c in "\r\u2028\u2029\u0085\x00":
+            self.assertNotIn(c, texto, msg)
+        propia = re.compile(r"^(== |  RECHAZADA: |  → |  VALIDA |    (atestado|real|digest|gate|creada) |$)")
+        for l in texto.split("\n"):
+            self.assertRegex(l, propia, "%s: una línea que no es del script: %r" % (msg, l))
+
+    def test_campos_envenenados_en_una_atestacion_rechazada_AC_074_5(self):
+        # AC-074.5: digest, seconds, created_utc, head, schema, status y una versión con salto de línea + `::` o `##[`.
+        for veneno in VENENOS:
+            casos = {
+                "digest": self.atestacion(digest=veneno),
+                "schema": self.atestacion(schema=veneno),
+                "status": self.atestacion(gates={"ios": {"status": veneno, "seconds": veneno}}),
+                "versión": self.atestacion(versions={"xcode": veneno}),
+                "head y fecha con otro gate": self.atestacion(head=veneno, created_utc=veneno,
+                                                              gates={"build": {"status": "pass"}}),
+            }
+            for nombre, att in casos.items():
+                with self.subTest(nombre=nombre, veneno=veneno):
+                    self.escribir(att)
+                    texto, out = self.correr("ios")
+                    self.assertEqual(out, "valid=false\n", texto)
+                    self.assertIn("RECHAZADA", texto)
+                    self.limpio(texto, nombre)
+
+    def test_campos_envenenados_en_una_atestacion_valida_AC_074_5(self):
+        # AC-074.5: digest correcto; seconds, created_utc, head y el pin (igual a la versión) envenenados: es VÁLIDA y no
+        # imprime nada que el runner lea como comando.
+        for veneno in VENENOS:
+            with self.subTest(veneno=veneno):
+                att = self.atestacion(created_utc=veneno, head=veneno, versions={"xcode": veneno},
+                                      gates={"ios": {"status": "pass", "seconds": veneno}})
+                self.escribir(att, pins={"xcode": veneno})
+                texto, out = self.correr("ios")
+                self.assertEqual(out, "valid=true\n", texto)
+                self.assertIn("VALIDA", texto)
+                self.limpio(texto, "válida")
+
+    def test_el_digest_ajeno_que_se_imprime_va_acotado_AC_074_5(self):
+        # AC-074.5: un valor del archivo no puede llenar el log: se recorta.
+        self.escribir(self.atestacion(digest="a" * 5000))
+        texto, _ = self.correr("ios")
+        self.assertLess(max(len(l) for l in texto.splitlines()), 260)
+
+    def test_gate_y_evento_hostiles_AC_074_5(self):
+        # AC-074.5: el argumento y GITHUB_EVENT_NAME también se imprimen.
+        self.escribir(self.atestacion())
+        for veneno in VENENOS:
+            with self.subTest(veneno=veneno):
+                texto, out = self.correr(gate=veneno)
+                self.assertEqual(out, "valid=false\n")
+                self.limpio(texto, "gate")
+                texto, out = self.correr(evento=veneno)
+                self.assertEqual(out, "valid=false\n")
+                self.limpio(texto, "evento")
+
+    def test_gate_y_evento_largos_van_acotados_AC_074_5(self):
+        # AC-074.5: el log no se llena con un argumento o un evento enormes.
+        self.escribir(self.atestacion())
+        for kw in ({"gate": "g" * 5000}, {"evento": "e" * 5000}):
+            texto, _ = self.correr(**kw)
+            self.assertLess(max(len(l) for l in texto.splitlines()), 260)
+
+    def test_json_profundo_rechaza_sin_traceback_AC_074_5(self):
+        # AC-074.5: RecursionError del parser: rechaza, y el traceback no imprime contenido del archivo.
+        self.escribir(None, crudo="[" * 200000 + "::add-mask::true")
+        texto, out = self.correr("ios")
+        self.assertEqual(out, "valid=false\n")
+        self.assertIn("RECHAZADA", texto)
+        self.limpio(texto, "profundo")
+
+    def test_json_de_otro_tipo_rechaza_sin_traceback_AC_074_5(self):
+        # AC-074.5: una lista, un número o un null en la raíz rompen `.get`: rechaza igual, sin traceback.
+        for crudo in ("[1, 2]", "7", "null", '"::add-mask::true"'):
+            with self.subTest(crudo):
+                self.escribir(None, crudo=crudo)
+                texto, out = self.correr("ios")
+                self.assertEqual(out, "valid=false\n", texto)
+                self.assertIn("RECHAZADA", texto)
+                self.limpio(texto, crudo)
+
+    def test_json_ilegible_no_imprime_su_contenido_AC_074_5(self):
+        # AC-074.5: el mensaje de un JSON roto cita el contenido (`Expecting ... line 1`): no se imprime.
+        self.escribir(None, crudo='{"digest": "\n::add-mask::true" x')
+        texto, out = self.correr("ios")
+        self.assertEqual(out, "valid=false\n")
+        self.limpio(texto, "ilegible")
+
+    def test_una_atestacion_sana_sigue_valida_AC_074_5(self):
+        # AC-074.5: el saneo no cambia qué se acepta.
+        self.escribir(self.atestacion())
+        texto, out = self.correr("ios")
+        self.assertEqual(out, "valid=true\n", texto)
+        self.assertIn(self.DIGEST, texto)
+
+
+class TestCiFiltroNombresHostiles(unittest.TestCase):
+    """AC-074.5: el paso `filter` REAL imprime los nombres de archivo del PR; ninguno puede ser un comando del runner."""
+
+    def test_los_nombres_de_archivo_no_son_comandos_AC_074_5(self):
+        _, _, pasos = ci_cargar()
+        run = run_de(paso_por(pasos["changes"], id="filter"))
+        tmp = tempfile.mkdtemp(prefix="wma-test-filtro.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def git(*a):
+            return subprocess.run(["git"] + list(a), cwd=tmp, capture_output=True, text=True, check=True,
+                                  env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        git("config", "commit.gpgsign", "false")
+        with open(os.path.join(tmp, "README.md"), "w") as f:
+            f.write("x\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        base = git("rev-parse", "HEAD")
+        nombres = ["::add-mask::true", "a##[add-mask]true", "  ::x", "dir/::y", "###[z"]
+        for n in nombres:
+            full = os.path.join(tmp, n)
+            os.makedirs(os.path.dirname(full) or tmp, exist_ok=True)
+            with open(full, "w") as f:
+                f.write("x\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "hostiles")
+        head = git("rev-parse", "HEAD")
+        run = (run.replace("${{ github.event_name }}", "pull_request")
+                  .replace("${{ github.event.pull_request.base.sha }}", base)
+                  .replace("${{ github.event.pull_request.head.sha }}", head)
+                  .replace("${{ github.event.before }}", base).replace("${{ github.sha }}", head))
+        self.assertNotIn("${{", run)
+        sh = os.path.join(tmp, "..", os.path.basename(tmp) + ".sh")
+        with open(sh, "w") as f:
+            f.write(run)
+        self.addCleanup(os.remove, sh)
+        salida = os.path.join(tmp, "..", os.path.basename(tmp) + ".out")
+        open(salida, "w").close()
+        self.addCleanup(os.remove, salida)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))}
+        env["GITHUB_OUTPUT"] = salida
+        p = subprocess.run(["bash", "--noprofile", "--norc", sh], cwd=tmp, env=env, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(comandos_del_runner(p.stdout + p.stderr), [], p.stdout)
+        self.assertIn("add-mask", p.stdout)
+        self.assertEqual(leer(salida), "code=true\n")
 
 
 class TestCiSaltoPorAtestacion(unittest.TestCase):

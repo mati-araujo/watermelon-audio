@@ -28,7 +28,8 @@ AQUI = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(AQUI, "gate-final.py")
 CI = os.path.join(os.path.dirname(AQUI), ".github", "workflows", "ci.yml")
 TESTS = os.path.join(AQUI, "test-gate-final.py")
-ARCHIVOS = {"script": SCRIPT, "ci": CI}
+VERIFY = os.path.join(AQUI, "verify-attestation.sh")
+ARCHIVOS = {"script": SCRIPT, "ci": CI, "verify": VERIFY}
 TIMEOUT = 1500
 
 S = "TestSalidas."
@@ -835,10 +836,10 @@ MUTANTES_CI = [
        [("        name: ¿Ya corrió el gate local? (build, cpp-tests-macos, ios)\n        continue-on-error: true\n", "        name: ¿Ya corrió el gate local? (build, cpp-tests-macos, ios)\n")],
        A_("test_el_paso_va_despues_de_celdas_y_no_puede_poner_rojo")),
     ci("atestadas", "el paso atestadas no tiene techo",
-       [("        continue-on-error: true\n        timeout-minutes: 3\n        run: |\n          T=\"$(mktemp -d \"${TMPDIR:-/tmp}/atestadas.XXXXXX\")\"", "        continue-on-error: true\n        run: |\n          T=\"$(mktemp -d \"${TMPDIR:-/tmp}/atestadas.XXXXXX\")\"")],
+       [("        continue-on-error: true\n        timeout-minutes: 1\n        run: |\n          T=\"$(mktemp -d \"${TMPDIR:-/tmp}/atestadas.XXXXXX\")\"", "        continue-on-error: true\n        run: |\n          T=\"$(mktemp -d \"${TMPDIR:-/tmp}/atestadas.XXXXXX\")\"")],
        A_("test_el_paso_va_despues_de_celdas_y_no_puede_poner_rojo")),
     ci("atestadas", "el paso atestadas tiene un techo largo",
-       [("        continue-on-error: true\n        timeout-minutes: 3\n        run: |\n          T=\"$(mktemp -d \"${TMPDIR:-/tmp}/atestadas.XXXXXX\")\"", "        continue-on-error: true\n        timeout-minutes: 30\n        run: |\n          T=\"$(mktemp -d \"${TMPDIR:-/tmp}/atestadas.XXXXXX\")\"")],
+       [("        continue-on-error: true\n        timeout-minutes: 1\n        run: |\n          T=\"$(mktemp -d \"${TMPDIR:-/tmp}/atestadas.XXXXXX\")\"", "        continue-on-error: true\n        timeout-minutes: 30\n        run: |\n          T=\"$(mktemp -d \"${TMPDIR:-/tmp}/atestadas.XXXXXX\")\"")],
        A_("test_el_paso_va_despues_de_celdas_y_no_puede_poner_rojo")),
     ci("atestadas", "el run interpola una expresión",
        [('            echo "atestada-$gate=$valor" >> "$GITHUB_OUTPUT"', '            echo "atestada-$gate=$valor" "${{ github.sha }}" >> "$GITHUB_OUTPUT"')],
@@ -907,6 +908,57 @@ MUTANTES_CI = [
     ci("saltos", "el XCFramework corre también en el PR",
        [("      - name: Assemble XCFramework — WA-4.1\n        if: github.event_name != 'pull_request'\n", "      - name: Assemble XCFramework — WA-4.1\n")],
        SA_("test_los_pasos_con_otro_if_lo_conservan")),
+    ("verificador", 'el saneo deja pasar saltos de línea y no ASCII',
+     [('s = "".join(c if " " <= c <= "~" else "?" for c in str(valor))', 's = str(valor)')],
+     ['TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_rechazada', 'TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_valida'], "verify"),
+    ("verificador", 'el saneo no rompe `##[`',
+     [('    s = re.sub(r"##+\\[", lambda m: " ".join(m.group()), s)\n', '')],
+     ['TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_rechazada', 'TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_valida'], "verify"),
+    ("verificador", 'el saneo no rompe `::`',
+     [('    s = re.sub(r"::+", lambda m: " ".join(m.group()), s)\n', '')],
+     ['TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_rechazada', 'TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_valida'], "verify"),
+    ("verificador", 'el saneo no recorta',
+     [('    return s if len(s) <= largo else s[:largo - 3] + "..."', '    return s')],
+     ['TestCiVerificadorEnvenenado.test_el_digest_ajeno_que_se_imprime_va_acotado'], "verify"),
+    ("verificador", 'el rechazo imprime el mensaje crudo',
+     [('print(f"  RECHAZADA: {san(msg, 200)}")', 'print(f"  RECHAZADA: {msg}")')],
+     ['TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_rechazada', 'TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_valida'], "verify"),
+    ("verificador", 'el digest atestado se imprime crudo',
+     [('print(f"    atestado : {san(claimed)}")', 'print(f"    atestado : {claimed}")')],
+     ['TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_rechazada'], "verify"),
+    ("verificador", 'los segundos se imprimen crudos',
+     [("{san(entry.get('seconds'))}s en local", "{entry.get('seconds')}s en local")],
+     ['TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_valida'], "verify"),
+    ("verificador", 'la fecha se imprime cruda',
+     [("creada  {san(att.get('created_utc'))}", "creada  {att.get('created_utc')}")],
+     ['TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_valida'], "verify"),
+    ("verificador", 'el head se imprime crudo',
+     [("{san(str(att.get('head'))[:8])}", "{str(att.get('head'))[:8]}")],
+     ['TestCiVerificadorEnvenenado.test_campos_envenenados_en_una_atestacion_valida'], "verify"),
+    ("verificador", 'un JSON de otro tipo da traceback',
+     [('except Exception as exc:  # un JSON hostil', 'except ZeroDivisionError as exc:  # un JSON hostil')],
+     ['TestCiVerificadorEnvenenado.test_json_de_otro_tipo_rechaza_sin_traceback'], "verify"),
+    ("verificador", 'el gate y el evento salen crudos',
+     [("tr -c 'A-Za-z0-9 ._=,/-' '?'", 'cat')],
+     ['TestCiVerificadorEnvenenado.test_gate_y_evento_hostiles'], "verify"),
+    ("verificador", 'el gate hostil no se recorta',
+     [('| cut -c1-120; }', '; }')],
+     ['TestCiVerificadorEnvenenado.test_gate_y_evento_largos_van_acotados'], "verify"),
+    ("verificador", 'el saneo acepta menos y rechaza distinto (una atestación sana)',
+     [('    if att.get("schema") != int(schema):', '    if att.get("schema") != int(schema) + 1:')],
+     ['TestCiVerificadorEnvenenado.test_una_atestacion_sana_sigue_valida'], "verify"),
+    ci("filtro", 'el filtro vuelve a imprimir los nombres crudos',
+       [('          printf \'%s\\n\' "$CHANGED" | sed -e \'s/##\\[/# #[/g\' -e \'s/^/> /\'\n', '          echo "$CHANGED"\n')],
+       ['TestCiFiltroNombresHostiles.test_los_nombres_de_archivo_no_son_comandos']),
+    ci("filtro", 'el filtro no rompe `##[`',
+       [("sed -e 's/##\\[/# #[/g' -e 's/^/> /'", "sed -e 's/^/> /'")],
+       ['TestCiFiltroNombresHostiles.test_los_nombres_de_archivo_no_son_comandos']),
+    ci("filtro", 'el filtro no prefija las líneas',
+       [("sed -e 's/##\\[/# #[/g' -e 's/^/> /'", "sed -e 's/##\\[/# #[/g'")],
+       ['TestCiFiltroNombresHostiles.test_los_nombres_de_archivo_no_son_comandos']),
+    ci("filtro", 'el paso atestadas suma más que el job',
+       [('        continue-on-error: true\n        timeout-minutes: 1\n        run: |\n          T=', '        continue-on-error: true\n        timeout-minutes: 4\n        run: |\n          T=')],
+       A_("test_los_techos_de_los_pasos_de_changes_caben_en_el_del_job")),
     # --- windows-cross: el script entra por stdin y tiene que llegar a su final
     ci("windows-cross-stdin", "el gate lee el script del contenedor (sin < /dev/null)",
        [("bash scripts/gate.sh --only windows-cross < /dev/null || rc=$?", "bash scripts/gate.sh --only windows-cross || rc=$?")],
@@ -1068,9 +1120,9 @@ def verificar_nombres(modulo):
     return cortos, mal
 
 
-def correr(tests, script=SCRIPT, ci=CI):
+def correr(tests, script=SCRIPT, ci=CI, verify=VERIFY):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GATE_FINAL=script, GATE_FINAL_CI=ci, PYTHONDONTWRITEBYTECODE="1")
+    env.update(GATE_FINAL=script, GATE_FINAL_CI=ci, GATE_VERIFY=verify, PYTHONDONTWRITEBYTECODE="1")
     cmd = [sys.executable, TESTS] + tests
     try:
         p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=TIMEOUT)
@@ -1100,7 +1152,8 @@ def mutar(tmp, i, mutante, modulo):
     with open(ruta, "w", encoding="utf-8") as f:
         f.write(texto)
     tests = [resolver(modulo, t) for t in cortos]
-    rc, salida = correr(tests, script=ruta if clave == "script" else SCRIPT, ci=ruta if clave == "ci" else CI)
+    rc, salida = correr(tests, script=ruta if clave == "script" else SCRIPT, ci=ruta if clave == "ci" else CI,
+                        verify=ruta if clave == "verify" else VERIFY)
     cayeron = sorted({m.group(1) for m in re.finditer(r"^(?:FAIL|ERROR): (\w+) \(", salida, re.M)})
     por_corto = {t.split(".")[-1]: t for t in tests}
     caen = [por_corto[c] for c in cayeron if c in por_corto]
