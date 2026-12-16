@@ -275,11 +275,12 @@ run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún ch
   resumen cuenta objetos y símbolos globales `T` de la DLL (`nm -g`, el método de la referencia de la Mac: 6077) para
   compararlos a mano; los exports JNI (`objdump -p`, 676) van aparte, con su nombre.
 - **`gate-final`.** Espera a todos los demás jobs (`always()`) y escribe el veredicto. Un job nuevo va en su `needs`.
-- **Atestación por celda.** Un paso informativo después de `attest` en `build`, `ios` y `cpp-tests-macos`
-  (`gate-attestation.py verificar`), y el output `atestado_viejo` = `steps.attest.outputs.valid`, que es lo que
-  `gate-final.py` lee. `ios` también compila `compileIosMainKotlinMetadata` (AC-074.12).
+- **Atestada en `changes`.** El paso `atestadas` de `changes` corre `verify-attestation.sh` por `build`,
+  `cpp-tests-macos` e `ios` y publica `atestada-<gate>` (`true` sólo con `valid=true` exacto); el `if:` de cada uno de
+  esos tres jobs lo lee y un job ya atestado queda `skipped`, sin esperar runner. `gate-final.py` lee los mismos
+  outputs para explicar el `skipped`. `ios` también compila `compileIosMainKotlinMetadata` (AC-074.12).
 - **Cómo se prueba.** `test-gate-final.py` lee `ci.yml` con un parser de indentación y corre el `run:` de `celdas`
-  contra repos descartables: diff de prosa, filtro roto tocado, base inexistente o adelantada, renombre y borrado
+  y el de `atestadas` contra un `verify-attestation.sh` de mentira (y el real, en push), y contra repos descartables: diff de prosa, filtro roto tocado, base inexistente o adelantada, renombre y borrado
   del filtro, filtro con rc 3 o con salida vacía, ruta con salto de línea y salida de `gate-final` fuera de
   vocabulario. `mutate-gate-final.py` muta `ci.yml` (guarda por guarda) y exige rojo.
 - **`check-dep-pins.py` y los workflows.** Tres claves, sobre **todos** los workflows y no sólo `ci.yml` (cero
