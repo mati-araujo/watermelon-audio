@@ -7,6 +7,10 @@
 #
 #   bash scripts/verify-attestation.sh <ios|build|cpp-tests-macos>
 #
+# Lo llama el paso `atestadas` del job `changes` (ubuntu), una vez por gate y con su propio
+# GITHUB_OUTPUT: un job atestado queda `skipped` sin esperar su runner. Ese paso toma `valid=true`
+# sólo si esta salida es exactamente esa línea.
+#
 # CONTRATO, y es lo unico que hay que tener en la cabeza al tocarlo:
 #
 #   1. SIEMPRE termina con exit 0. Nunca hace fallar al job. Un verificador que

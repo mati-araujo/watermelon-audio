@@ -106,6 +106,9 @@ jobs:
       ios: ${{ steps.celdas.outputs.ios }}
       filtro: ${{ steps.celdas.outputs.filtro }}
       release: ${{ steps.celdas.outputs.release }}
+      atestada-build: ${{ steps.atestadas.outputs.atestada-build }}
+      atestada-cpp-tests-macos: ${{ steps.atestadas.outputs.atestada-cpp-tests-macos }}
+      atestada-ios: ${{ steps.atestadas.outputs.atestada-ios }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -233,6 +236,27 @@ jobs:
 
           cat "$T/salidas.txt" >> "$GITHUB_OUTPUT"
           if [ -f "$T/resumen.md" ]; then cat "$T/resumen.md" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      # ¿Ya corrió el gate local sobre este contenido exacto? (docs/ci/local_first.md y scripts/verify-attestation.sh)
+      # Se pregunta ACÁ, en un runner de ubuntu, para que un job ya atestado quede `skipped` sin esperar un runner de
+      # macOS (hasta 10 min, o cancelado) sólo para saltear sus pasos. `atestada-<gate>` es `true` sólo si el script
+      # escribió exactamente `valid=true` en su salida; script caído, salida vacía, doble o rara es `false`. Cada
+      # llamada usa su propio archivo: las claves `valid` de dos gates no se mezclan. `continue-on-error` y el techo
+      # corto: un fallo acá no puede poner rojo a `changes`, y un output ausente significa «el job corre».
+      - id: atestadas
+        name: ¿Ya corrió el gate local? (build, cpp-tests-macos, ios)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          T="$(mktemp -d "${TMPDIR:-/tmp}/atestadas.XXXXXX")" || exit 1
+          trap 'rm -rf "$T"' EXIT
+          for gate in build cpp-tests-macos ios; do
+            valor=false
+            if GITHUB_OUTPUT="$T/$gate" bash scripts/verify-attestation.sh "$gate" && printf 'valid=true\n' | cmp -s - "$T/$gate"; then
+              valor=true
+            fi
+            echo "atestada-$gate=$valor" >> "$GITHUB_OUTPUT"
+          done
 
   # REQ-074 (en sombra): la celda `lints` del esquema nuevo. Corre SIEMPRE: sin `needs` y sin `if`, para que ni
   # un job `changes` roto ni un PR de prosa la saltee, y sin `continue-on-error`. Lleva todo lo que `gate_guardrails`
@@ -735,43 +759,16 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20  # peor medido: 9.7 min (base a -O0, run 43023912835; el MINI a -O1 fue 7.7 min, 462 s, pero macOS vuelve a -O0, MINI-057 D23)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    outputs:
-      atestado_viejo: ${{ steps.attest.outputs.valid }}
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.atestada-cpp-tests-macos != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los
-      # pasos de abajo se saltean y este job termina en verde en segundos.
-      # Ante CUALQUIER duda el script emite valid=false y el gate corre
-      # entero: es un camino rápido, no una excepción. Ver
-      # docs/ci/local_first.md y scripts/verify-attestation.sh.
-      - id: attest
-        name: Verificar la atestación local
-        run: bash scripts/verify-attestation.sh cpp-tests-macos
-
-      # REQ-074 (en sombra): lo que el esquema nuevo leería de la atestación POR CELDA. Informa y no decide:
-      # el paso de arriba sigue siendo el único que escribe `valid`, y de él depende qué se saltea. rc 1 («no
-      # vigente») es lo esperado mientras no haya entrada de la celda; rc 2 y 3 dejan el paso rojo pero no el job.
-      - name: Atestación por celda (informa, no decide)
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          rc=0
-          python3 -I scripts/gate-attestation.py verificar cpp-tests-macos || rc=$?
-          if [ "$rc" -eq 1 ]; then
-            echo "sin atestación por celda vigente (informativo: no decide nada)"
-            exit 0
-          fi
-          exit "$rc"
-
       # REQ-047 S4 — el Xcode lo fija .github/toolchain-pins.json, no el default de
       # la imagen, y el log dice cual se uso. Falla si la imagen no lo trae o si el
       # seleccionado no es el del pin (build incluido). Ver scripts/ci-select-xcode.sh.
       - name: Fijar Xcode (toolchain-pins.json)
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/ci-select-xcode.sh
 
       # La imagen normalmente trae los dos; se instala solo lo que falte, para que
@@ -779,7 +776,6 @@ jobs:
       # Necesita un cmake de sistema: el "cmake;<version>" del SDK de Android (catalogo) no esta
       # en PATH y es para AGP.
       - name: Install C++ build tools
-        if: steps.attest.outputs.valid != 'true'
         run: |
           for tool in cmake ninja; do
             if command -v "$tool" >/dev/null 2>&1; then
@@ -791,7 +787,6 @@ jobs:
           done
 
       - name: Build & run C++ test suite (Apple clang) — WA-T.1
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/run-cpp-tests.sh
 
   # WA-0.3 — macOS / iOS job.
@@ -813,44 +808,16 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 40  # peor medido: 16.6 min
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    outputs:
-      atestado_viejo: ${{ steps.attest.outputs.valid }}
-
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.atestada-ios != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los
-      # pasos de abajo se saltean y este job termina en verde en segundos.
-      # Ante CUALQUIER duda el script emite valid=false y el gate corre
-      # entero: es un camino rápido, no una excepción. Ver
-      # docs/ci/local_first.md y scripts/verify-attestation.sh.
-      - id: attest
-        name: Verificar la atestación local
-        run: bash scripts/verify-attestation.sh ios
-
-      # REQ-074 (en sombra): lo que el esquema nuevo leería de la atestación POR CELDA. Informa y no decide:
-      # el paso de arriba sigue siendo el único que escribe `valid`, y de él depende qué se saltea. rc 1 («no
-      # vigente») es lo esperado mientras no haya entrada de la celda; rc 2 y 3 dejan el paso rojo pero no el job.
-      - name: Atestación por celda (informa, no decide)
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          rc=0
-          python3 -I scripts/gate-attestation.py verificar ios || rc=$?
-          if [ "$rc" -eq 1 ]; then
-            echo "sin atestación por celda vigente (informativo: no decide nada)"
-            exit 0
-          fi
-          exit "$rc"
-
       # REQ-047 S4 — el Xcode lo fija .github/toolchain-pins.json, no el default de
       # la imagen, y el log dice cual se uso. Falla si la imagen no lo trae o si el
       # seleccionado no es el del pin (build incluido). Ver scripts/ci-select-xcode.sh.
       - name: Fijar Xcode (toolchain-pins.json)
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/ci-select-xcode.sh
 
       # El boot del simulador tarda ~3m30s y NO depende de nada de lo que sigue,
@@ -862,7 +829,6 @@ jobs:
       # publica en el env para el paso que espera. Si no hubiera ningun iPhone
       # disponible, esto falla ACA y no veinte minutos despues.
       - name: Start booting a simulator — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: |
           UDID="$(xcrun simctl list devices available -j \
             | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next(x["udid"] for v in d.values() for x in v if "iPhone" in x["name"]))')"
@@ -874,7 +840,6 @@ jobs:
       # instala solo lo que falte. Necesita un cmake de sistema: el
       # "cmake;<version>" del SDK de Android (catalogo) no esta en PATH y es para AGP.
       - name: Install C++ build tools
-        if: steps.attest.outputs.valid != 'true'
         run: |
           for tool in cmake ninja; do
             if command -v "$tool" >/dev/null 2>&1; then
@@ -899,11 +864,9 @@ jobs:
       # WA-2.2 and WA-2.4 closed the link gaps that kept the core out of the
       # shipped target, so the probe was promoted and the steps collapsed.
       - name: Build & link-check C++ for iOS (device + simulator) — WA-2.1/2.4
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/build-ios.sh
 
       - name: Set up JDK 17
-        if: steps.attest.outputs.valid != 'true'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -913,7 +876,6 @@ jobs:
       # applies com.android.library, so AGP needs an SDK to configure the
       # project at all — without it Gradle fails before reaching any iOS task.
       - name: Set up Android SDK
-        if: steps.attest.outputs.valid != 'true'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         # Solo `platform-tools`: el default de la action es `tools platform-tools`, y el
         # paquete obsoleto `tools` DESAPARECIO del repositorio de Google el 2026-09-14
@@ -928,7 +890,6 @@ jobs:
       # tasks. Installing it explicitly keeps that ~1 GB download visible in the
       # log and pinned to the catalog version instead of happening implicitly.
       - name: Install NDK and CMake
-        if: steps.attest.outputs.valid != 'true'
         run: |
           # Las versiones salen del catalogo (REQ-047 S3): una sola fuente para el
           # build (build-logic) y para lo que se instala aca.
@@ -946,7 +907,6 @@ jobs:
 
       # The Kotlin/Native toolchain is a ~1 GB download per run otherwise.
       - name: Cache Kotlin/Native toolchain
-        if: steps.attest.outputs.valid != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.konan
@@ -954,7 +914,6 @@ jobs:
           restore-keys: konan-${{ runner.os }}-
 
       - name: Set up Gradle
-        if: steps.attest.outputs.valid != 'true'
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       # Since WA-3.1 these also run cinterop, which re-invokes build-ios.sh through
@@ -963,13 +922,11 @@ jobs:
       # the re-run costs seconds. The standalone step stays because it fails BEFORE
       # the JDK/SDK/Gradle setup below, which is the expensive part.
       - name: Compile iOS targets (incl. cinterop) — WA-3.1
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:compileKotlinIosArm64 :audio:compileKotlinIosSimulatorArm64
 
       # AC-074.12 — el source set COMPARTIDO iosMain: es lo que compila un consumidor KMP con targets iOS.
       # gate.sh ya lo compila; este job no: lo de arriba compila los dos targets, no el metadata común.
       - name: Compile the shared iosMain source set — AC-074.12
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:compileIosMainKotlinMetadata
 
       # The only place the shared Kotlin is executed — not merely compiled — under
@@ -977,7 +934,6 @@ jobs:
       # is the only check that the wma_* symbols actually resolve from Kotlin and
       # that each type family survives the boundary.
       - name: Run commonTest + cinterop smoke on iOS simulator — WA-T.3
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:iosSimulatorArm64Test
 
       # WA-4.1. FUERA DEL CAMINO CALIENTE desde 2026-08-05: los dos pasos de
@@ -1045,7 +1001,6 @@ jobs:
       # que agarra un Info.plist incompleto —Compose aborta el proceso desde
       # PlistSanityCheck—, asi que la espera es obligatoria y sin `|| true`.
       - name: Wait for the simulator to finish booting — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: xcrun simctl bootstatus "$SIM_UDID" -b
 
       # WA-5.5, mitad iOS. La mitad Android se mudo al job `build` de ubuntu:
@@ -1057,55 +1012,25 @@ jobs:
       # arriba), que el shell de Xcode compile, y que la app ARRANQUE SIN
       # MORIRSE. Sin este paso el harness se pudre en silencio.
       - name: Build the UI harness, iOS half — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/build-harness.sh --ios-only
 
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20  # peor medido: 6.4 min
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    outputs:
-      atestado_viejo: ${{ steps.attest.outputs.valid }}
-
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.atestada-build != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los
-      # pasos de abajo se saltean y este job termina en verde en segundos.
-      # Ante CUALQUIER duda el script emite valid=false y el gate corre
-      # entero: es un camino rápido, no una excepción. Ver
-      # docs/ci/local_first.md y scripts/verify-attestation.sh.
-      - id: attest
-        name: Verificar la atestación local
-        run: bash scripts/verify-attestation.sh build
-
-      # REQ-074 (en sombra): lo que el esquema nuevo leería de la atestación POR CELDA. Informa y no decide:
-      # el paso de arriba sigue siendo el único que escribe `valid`, y de él depende qué se saltea. rc 1 («no
-      # vigente») es lo esperado mientras no haya entrada de la celda; rc 2 y 3 dejan el paso rojo pero no el job.
-      - name: Atestación por celda (informa, no decide)
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          rc=0
-          python3 -I scripts/gate-attestation.py verificar build || rc=$?
-          if [ "$rc" -eq 1 ]; then
-            echo "sin atestación por celda vigente (informativo: no decide nada)"
-            exit 0
-          fi
-          exit "$rc"
-
       - name: Set up JDK 17
-        if: steps.attest.outputs.valid != 'true'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 17
 
       - name: Set up Android SDK
-        if: steps.attest.outputs.valid != 'true'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         # Solo `platform-tools`: el default de la action es `tools platform-tools`, y el
         # paquete obsoleto `tools` DESAPARECIO del repositorio de Google el 2026-09-14
@@ -1117,7 +1042,6 @@ jobs:
           packages: platform-tools
 
       - name: Install NDK and CMake
-        if: steps.attest.outputs.valid != 'true'
         run: |
           # Las versiones salen del catalogo (REQ-047 S3): una sola fuente para el
           # build (build-logic) y para lo que se instala aca.
@@ -1134,7 +1058,6 @@ jobs:
           done
 
       - name: Set up Gradle
-        if: steps.attest.outputs.valid != 'true'
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       # WA-5.5 — la UI del harness no puede entrar al artefacto publicado.
@@ -1145,7 +1068,6 @@ jobs:
       # Va ANTES de los builds: si :audio arrastra UI, lo que se publicaria esta
       # mal aunque compile perfecto.
       - name: UI guardrail — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/check-no-ui-in-library.sh
 
       # REQ-016 — el arnes JNI construye `libwatermelon_audio.{so}` para el HOST
@@ -1159,7 +1081,6 @@ jobs:
       # Lo que compra es que un cambio de imagen falle diciendo QUE falta, en vez
       # de un error de CMake adentro de una task de Gradle.
       - name: Install C++ build tools (arnes JNI — REQ-016)
-        if: steps.attest.outputs.valid != 'true'
         run: |
           need=""
           command -v cmake >/dev/null 2>&1 || need="$need cmake"
@@ -1180,7 +1101,6 @@ jobs:
       # contra un JNIEnv real. No hay un paso aparte a proposito (D3): es un
       # test, no un lint, y vive donde viven los tests.
       - name: Kotlin unit tests (commonTest) + arnes JNI (REQ-016)
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:testDebugUnitTest
 
       # REQ-055 S1 — el target JVM es lo unico que prueba que jvmSharedMain (el
@@ -1188,11 +1108,9 @@ jobs:
       # android.jar en el classpath. Sin esto, la primera compilacion de desktop
       # seria la del publish.
       - name: Compile desktop (JVM) — REQ-055 S1
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:compileKotlinDesktop
 
       - name: Build debug
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:assembleDebug
 
       # WA-5.5 — la mitad Android del harness vive aca y no en el job de macOS.
@@ -1206,11 +1124,9 @@ jobs:
       # traiga el motor, que el shell de Xcode compile, que la app arranque)
       # sigue en el job de iOS con --ios-only.
       - name: Build the UI harness, Android half — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/build-harness.sh --android-only
 
       - name: Build release
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:assembleRelease
 
       # MINI-001 — toda `external fun` del bridge tiene su simbolo JNI en el .so.
@@ -1219,11 +1135,9 @@ jobs:
       # .so que acaba de dejar el paso de arriba. El self-test primero: un
       # chequeo que no sabe fallar da verde para siempre.
       - name: JNI symbols — self-test
-        if: steps.attest.outputs.valid != 'true'
         run: python3 scripts/check-jni-symbols.py --self-test
 
       - name: JNI symbols — declaradas vs exportadas
-        if: steps.attest.outputs.valid != 'true'
         run: python3 scripts/check-jni-symbols.py
 
       # MINI-036 — el .so que se publica compila con -O3, FP seguras sin
@@ -1233,11 +1147,9 @@ jobs:
       # decia "Release" y AGP construia RelWithDebInfo). Necesita el build de
       # `Build release`, igual que JNI symbols. El self-test primero.
       - name: Flags del release nativo — self-test
-        if: steps.attest.outputs.valid != 'true'
         run: python3 scripts/check-release-flags.py --self-test
 
       - name: Flags del release nativo — MINI-036
-        if: steps.attest.outputs.valid != 'true'
         run: python3 scripts/check-release-flags.py
 
   # REQ-074 (en sombra, D58): el cruce a Windows en el CI. Corre `gate.sh --only windows-cross` en la imagen
