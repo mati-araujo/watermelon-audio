@@ -1483,7 +1483,9 @@ quito_gates() {
 
 # Lo que paso con la atestacion en una corrida roja, dicho como fue: «se atesto igual» sólo si se atesto.
 que_paso_con_la_atestacion() {
-    if [ "$MODE" = only ]; then
+    if [ "$ONLY" = lints ]; then
+        printf -- '--only no atesta, y los lints no tienen entrada.'
+    elif [ "$MODE" = only ]; then
         if [ "$ATT_OK" -eq 1 ]; then printf -- '--only no atesta: borro la entrada vigente de %s, si la habia.%s' "$ONLY" "$(quito_gates)"
         else printf -- '--only no atesta%s.' "${ATT_MOTIVO:+; la entrada de $ONLY no se toco: $ATT_MOTIVO}"; fi
     elif [ "$ATT_OK" -ne 1 ]; then

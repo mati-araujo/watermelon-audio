@@ -1732,6 +1732,8 @@ class TestAfectados(BaseAtestacion):
         def guardrails(c):
             return [(l["clave"], l["argv"]) for l in c.llamadas() if l["clave"].startswith("check:")]
         completa, solo = self.clon(), self.clon()
+        with open(os.path.join(solo.raiz, "README.md"), "a", encoding="utf-8") as f:
+            f.write("sucio\n")  # «cualquier árbol»: la precondición de árbol limpio no alcanza a --only lints
         pasos = []
         for c, args in ((completa, ()), (solo, ("--only", "lints"))):
             tiempos = os.path.join(c.dir, "tiempos.tsv")
@@ -1757,7 +1759,7 @@ class TestAfectados(BaseAtestacion):
         r = c.correr("--only", "lints")
         self.assertEqual(1, r.rc, r.salida[-3000:])
         self.assertIn("fallo guardrails:rt-safety", r.salida)
-        self.assertIn("los lints no se atestan", r.salida)
+        self.assertIn("los lints no tienen entrada", r.salida)
         self.assertNotIn("=== atestacion", r.salida)
         self.assertEqual({"lints": "roja"}, palabras(r.salida))
         self.assertEqual((texto, head), (c.texto_doc(), c.head()))

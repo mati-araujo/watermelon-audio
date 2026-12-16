@@ -166,7 +166,7 @@ MUTANTES = [
      [("        lints)           fn=gate_guardrails ;;\n", "        lints)           fn=gate_build ;;\n")],
      [AFE + "test_only_lints_corre_los_guardrails_de_la_completa_y_ninguna_celda_AC_069_1"]),
     ("--only lints no pasa por la atestación (MINI-069)", "un lint rojo llama a registrar", GATE,
-     [('if [ "$ONLY" = lints ]; then\n', "if false; then\n")],
+     [('if [ "$ONLY" = lints ]; then\n    ATT_MOTIVO', "if false; then\n    ATT_MOTIVO")],
      [AFE + "test_only_lints_no_toca_la_atestacion_en_verde_ni_en_rojo_AC_069_2_AC_069_3"]),
     ("--only lints dice su resultado (MINI-069)", "el resumen no nombra a lints", GATE,
      [("for c in $CELDAS_LOCALES lints; do\n    case", "for c in $CELDAS_LOCALES; do\n    case")],
