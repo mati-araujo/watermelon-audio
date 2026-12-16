@@ -280,11 +280,12 @@ uno de los tres jobs lee el suyo y, si es `true`, el job queda **`skipped`** sin
 `skipped` lo acepta la protección de rama, así que no cambia nada de ella y la trampa de §4.2
 no aplica.
 
-> **Por qué es seguro:** el paso lleva `continue-on-error` y un techo de 3 min, así que no
+> **Por qué es seguro:** el paso lleva `continue-on-error` y un techo de 1 min (los pasos de `changes` suman menos que el del job), así que no
 > puede poner rojo a `changes`, y un output ausente (paso caído, vencido o que no llegó) es
 > «el job corre». Cada gate usa su propio `GITHUB_OUTPUT` temporal: las claves `valid` no se
 > mezclan. Cualquier cosa inesperada hace que el gate CORRA, y si el código está mal el gate lo
-> pone rojo. Que el job ya atestado figure `skipped` y no `success` lo explica `gate-final`
+> pone rojo. Si falla el JOB `changes` (no el paso), los tres jobs quedan `skipped` sin que nadie los haya atestado; lo
+> que lo frena es que `changes` es un check requerido, y por eso no se puede sacar de la protección de rama. Que el job ya atestado figure `skipped` y no `success` lo explica `gate-final`
 > (`atestada-<celda>` más la atestación por celda vigente): un `success` siempre corrió de verdad.
 
 El contrato de `verify-attestation.sh` es corto y no se negocia: **siempre sale 0**, y emite

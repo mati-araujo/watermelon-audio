@@ -18,9 +18,12 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   ellos. Lo único que decide es el paso `atestadas` de `changes` (abajo).
 - `atestadas` corre `verify-attestation.sh` por `build`, `cpp-tests-macos` e `ios` (cada uno con su `GITHUB_OUTPUT`
   temporal) y publica `atestada-<gate>`: `true` sólo si el script salió 0 y escribió exactamente `valid=true`. El `if:` de
-  esos tres jobs lo lee: atestado = `skipped`, sin runner. Con `continue-on-error` y techo de 3 min; un output ausente es
+  esos tres jobs lo lee: atestado = `skipped`, sin runner. Con `continue-on-error` y techo de 1 min; un output ausente es
   «el job corre». `gate-final` lo lee para explicar el `skipped` (sólo en pull_request y sólo en esas tres celdas);
   un `success` siempre corrió de verdad. Se prueba corriendo SU `run:` (`TestCiAtestadas`).
+  `verify-attestation.sh` y el paso `filter` imprimen datos del PR (el `local-gate.json`, los nombres de archivo): el runner
+  lee `::` al inicio de línea y `##[` en cualquier parte como comandos, así que todo pasa por `san()` (ASCII imprimible, sin
+  `::` ni `##[`, recortado) o por un prefijo `> `; se prueba con el script y el `run:` reales y venenos.
 - La guarda de `celdas` vive **en el YAML**, no en Python: base o cabeza que no son sha, sin merge-base, o un diff
   (merge-base contra HEAD, `--no-renames -z`) que toca `affected-gates.py` o `gate-final.py` → las 8 celdas en
   `true`, `filtro=guarda`, sin ejecutar ninguno de los dos. Todo lo demás pasa por un archivo temporal y se valida
