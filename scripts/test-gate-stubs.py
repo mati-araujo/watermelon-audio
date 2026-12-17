@@ -1380,7 +1380,7 @@ def palabras(salida):
     cola = salida.split("=== celdas", 1)[1] if "=== celdas" in salida else ""
     res = {}
     for linea in cola.splitlines():
-        m = re.match(r"^  (build|ios|cpp-tests-macos|windows-cross) +(\S.*)$", linea)
+        m = re.match(r"^  (build|ios|cpp-tests-macos|windows-cross|lints) +(\S.*)$", linea)
         if m:
             res[m.group(1)] = m.group(2)
     return res
@@ -1727,6 +1727,44 @@ class TestAfectados(BaseAtestacion):
         self.assertRegex(r.salida, r"borr")
         self.assertEqual(" M .github/local-gate.json", c.sh("git status --porcelain").stdout.rstrip("\n"))
 
+    def test_only_lints_corre_los_guardrails_de_la_completa_y_ninguna_celda_AC_069_1(self):
+        # Contra la completa y no contra una lista: un guardrail nuevo entra en los dos o el caso da rojo.
+        def guardrails(c):
+            return [(l["clave"], l["argv"]) for l in c.llamadas() if l["clave"].startswith("check:")]
+        completa, solo = self.clon(), self.clon()
+        with open(os.path.join(solo.raiz, "README.md"), "a", encoding="utf-8") as f:
+            f.write("sucio\n")  # «cualquier árbol»: la precondición de árbol limpio no alcanza a --only lints
+        pasos = []
+        for c, args in ((completa, ()), (solo, ("--only", "lints"))):
+            tiempos = os.path.join(c.dir, "tiempos.tsv")
+            r = c.correr(*args, env=c.env(GATE_TIMINGS_FILE=tiempos))
+            self.assertEqual(0, r.rc, r.salida[-3000:])
+            pasos.append([l.split("\t")[2] for l in _leer(tiempos).splitlines()])
+        self.assertTrue(pasos[1])
+        self.assertEqual([p for p in pasos[0] if p.startswith("guardrails:")], pasos[1])
+        self.assertEqual(guardrails(completa)[:len(guardrails(solo))], guardrails(solo))
+        self.assertEqual([], solo.caros())
+        self.assertEqual([], [a for a in solo.simctl() if a[0] != "list"])
+
+    def test_only_lints_no_toca_la_atestacion_en_verde_ni_en_rojo_AC_069_2_AC_069_3(self):
+        c = self.rama(HARNESS_NUEVO)
+        self.assertEqual(0, c.correr("--afectados").rc)
+        self.assertEqual(["build", "ios"], self.celdas(c), "el caso supone entradas que un borrado indebido se llevaría")
+        texto, head = c.texto_doc(), c.head()
+        r = c.correr("--only", "lints")
+        self.assertEqual(0, r.rc, r.salida[-3000:])
+        self.assertEqual({"lints": "corrida sin atestar: --only no atesta"}, palabras(r.salida))
+        self.assertIn("OK (--only lints). NO atesta", r.salida)
+        c.plan("check:check-rt-safety.py", "", "fail")
+        r = c.correr("--only", "lints")
+        self.assertEqual(1, r.rc, r.salida[-3000:])
+        self.assertIn("fallo guardrails:rt-safety", r.salida)
+        self.assertIn("los lints no tienen entrada", r.salida)
+        self.assertNotIn("=== atestacion", r.salida)
+        self.assertEqual({"lints": "roja"}, palabras(r.salida))
+        self.assertEqual((texto, head), (c.texto_doc(), c.head()))
+        self.sin_sucio(c)
+
     def test_una_roja_sin_entrada_que_borrar_no_reescribe_el_archivo_AC_074_4(self):
         # Atrapa: `doc["celdas"] = {}` escrito siempre: una corrida roja sin nada que borrar ni atestar dejaba el
         # archivo modificado (un `"celdas": {}` de más) en --only y en --afectados (la completa atesta las celdas que dieron verde).
@@ -2067,7 +2105,8 @@ class TestUso(BaseAtestacion):
                  ("--afectados", "--with-sanitizers"), ("--only", "ios", "--no-amend"),
                  ("--only", "ios", "--with-sanitizers"), ("--resolver-atestacion", "--no-amend"),
                  ("--resolver-atestacion", "--afectados"), ("--resolver-atestacion", "--only", "ios"),
-                 ("--resolver-atestacion", "--estado"), ("--only"), ("--only", "no-existe"), ("--no-existe",)]
+                 ("--resolver-atestacion", "--estado"), ("--only"), ("--only", "no-existe"), ("--only", "lints", "--afectados"),
+                 ("--only", "lints", "--no-amend"), ("--no-existe",)]
         for args in casos:
             with self.subTest(args=args):
                 c = self.clon()
@@ -2082,7 +2121,7 @@ class TestUso(BaseAtestacion):
         r = c.correr("-h")
         self.assertEqual(0, r.rc)
         for modo in ("gate.sh --afectados [base]", "gate.sh --estado [base]", "gate.sh --resolver-atestacion",
-                     "gate.sh --only ios", "gate.sh --with-sanitizers", "gate.sh --no-amend"):
+                     "gate.sh --only ios", "gate.sh --only lints", "gate.sh --with-sanitizers", "gate.sh --no-amend"):
             self.assertIn(modo, r.salida)
         self.assertNotIn("set -uo", r.salida)
 

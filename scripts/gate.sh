@@ -11,6 +11,7 @@
 #   bash scripts/gate.sh --resolver-atestacion  # en pleno merge: deja en el indice la atestacion que prueba el arbol
 #   bash scripts/gate.sh --only ios          # una sola celda, SIN atestar (iterar)
 #   bash scripts/gate.sh --only windows-cross  # compila el arbol para Windows (MinGW), sin atestar
+#   bash scripts/gate.sh --only lints        # sólo los guardrails, los mismos que corre la completa, sin atestar
 #   bash scripts/gate.sh --with-sanitizers   # la completa + ASan/UBSan local (opt-in)
 #   bash scripts/gate.sh --no-amend          # escribe la atestacion, no commitea (completa y --afectados)
 # Una combinacion sin sentido (--only con --afectados, --estado con --with-sanitizers...) sale con rc 2.
@@ -22,7 +23,8 @@
 # propio distinto corre y no se atesta. Los campos viejos (`digest`, `gates`, `versions`) los mueve SOLO una
 # corrida con los guardrails y las cuatro celdas verdes, todos los pins al dia y ningun otro rojo (un sanitizer);
 # un rojo sobre el mismo contenido que prueba el `digest` viejo sólo les quita `gates[celda]` (D53). `--only` no atesta ni enmienda;
-# si su celda da rojo con el arbol limpio y sin deriva, borra su entrada vigente.
+# si su celda da rojo con el arbol limpio y sin deriva, borra su entrada vigente. `lints` no tiene entrada: `--only lints`
+# nunca toca el archivo, tampoco en rojo (MINI-069).
 #
 # GATE_TIMINGS_FILE=<archivo>: si esta definida, cada paso AGREGA una linea
 #   fecha<TAB>sha<TAB>gate:paso<TAB>segundos<TAB>rc
@@ -96,7 +98,7 @@ CELDAS_LOCALES="cpp-tests-macos windows-cross ios build"    # el orden en que co
 
 uso() {
     [ -n "${1:-}" ] && printf '%s\n' "$1" >&2
-    printf 'uso: %s [--afectados [base] | --estado [base] | --resolver-atestacion | --only ios|build|cpp-tests-macos|windows-cross]\n' "$0" >&2
+    printf 'uso: %s [--afectados [base] | --estado [base] | --resolver-atestacion | --only ios|build|cpp-tests-macos|windows-cross|lints]\n' "$0" >&2
     printf '          [--with-sanitizers] [--no-amend]   (-h: la ayuda)\n' >&2
     exit 2
 }
@@ -126,8 +128,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$ONLY" in
-    ""|ios|build|cpp-tests-macos|windows-cross) ;;
-    *) printf 'gate desconocido: %s (ios | build | cpp-tests-macos | windows-cross)\n' "$ONLY" >&2; exit 2 ;;
+    ""|ios|build|cpp-tests-macos|windows-cross|lints) ;;
+    *) printf 'gate desconocido: %s (ios | build | cpp-tests-macos | windows-cross | lints)\n' "$ONLY" >&2; exit 2 ;;
 esac
 [ "$DO_SANITIZERS" -eq 1 ] && [ "$MODE" != completa ] && uso "--with-sanitizers sólo va con la corrida completa"
 if [ "$NO_AMEND_PEDIDO" -eq 1 ] && [ "$MODE" != completa ] && [ "$MODE" != afectados ]; then
@@ -1127,6 +1129,7 @@ run_cell() {
         windows-cross)   fn=gate_windows_cross ;;
         ios)             fn=gate_ios ;;
         build)           fn=gate_build ;;
+        lints)           fn=gate_guardrails ;;
     esac
     # Sólo `ios` usa simulador: es la unica celda que nombra huerfanos y la unica que crea el suyo.
     if [ "$c" = ios ]; then sim_orphans; fi
@@ -1413,7 +1416,9 @@ atestar() {
     fi
 }
 
-if [ "$MODE" != only ] || [ "$(resultado_celda "$ONLY")" = rojo ]; then
+if [ "$ONLY" = lints ]; then
+    ATT_MOTIVO="los lints no se atestan"
+elif [ "$MODE" != only ] || [ "$(resultado_celda "$ONLY")" = rojo ]; then
     if [ -s "$CELDAS_FILE" ]; then
         atestar
     else
@@ -1422,7 +1427,7 @@ if [ "$MODE" != only ] || [ "$(resultado_celda "$ONLY")" = rojo ]; then
 fi
 
 # Lo que el resumen dice de cada celda que corrio: nunca «verde» ni «pass» por algo que no se atesto.
-for c in $CELDAS_LOCALES; do
+for c in $CELDAS_LOCALES lints; do
     case "$(resultado_celda "$c")" in
         rojo) palabra "$c" "roja" ;;
         sin-auditar) palabra "$c" "sin auditar: la suite dio verde pero la traza de lecturas se perdio; no se atesta" ;;
@@ -1442,8 +1447,9 @@ for c in $CELDAS_LOCALES; do
 done
 
 say "celdas"
-for c in $CELDAS_LOCALES; do
+for c in $CELDAS_LOCALES lints; do
     [ "$MODE" = only ] && [ "$c" != "$ONLY" ] && continue
+    [ "$MODE" != only ] && [ "$c" = lints ] && continue
     printf '  %-16s %s\n' "$c" "$(palabra_de "$c")"
 done
 if grep -q 'corrida sin atestar: pin propio' "$PALABRAS_FILE"; then
@@ -1477,7 +1483,9 @@ quito_gates() {
 
 # Lo que paso con la atestacion en una corrida roja, dicho como fue: «se atesto igual» sólo si se atesto.
 que_paso_con_la_atestacion() {
-    if [ "$MODE" = only ]; then
+    if [ "$ONLY" = lints ]; then
+        printf -- '--only no atesta, y los lints no tienen entrada.'
+    elif [ "$MODE" = only ]; then
         if [ "$ATT_OK" -eq 1 ]; then printf -- '--only no atesta: borro la entrada vigente de %s, si la habia.%s' "$ONLY" "$(quito_gates)"
         else printf -- '--only no atesta%s.' "${ATT_MOTIVO:+; la entrada de $ONLY no se toco: $ATT_MOTIVO}"; fi
     elif [ "$ATT_OK" -ne 1 ]; then
