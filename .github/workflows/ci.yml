@@ -240,25 +240,43 @@ jobs:
           cat "$T/salidas.txt" >> "$GITHUB_OUTPUT"
           if [ -f "$T/resumen.md" ]; then cat "$T/resumen.md" >> "$GITHUB_STEP_SUMMARY"; fi
 
-      # ¿Ya corrió el gate local sobre este contenido exacto? (docs/ci/local_first.md y scripts/verify-attestation.sh)
+      # ¿Ya corrió el gate local sobre este contenido exacto? (`gate-attestation.py verificar`, scripts/CLAUDE.md)
       # Se pregunta ACÁ, en un runner de ubuntu, para que un job ya atestado quede `skipped` sin esperar un runner de
-      # macOS (hasta 10 min, o cancelado) sólo para saltear sus pasos. `atestada-<gate>` es `true` sólo si el script
-      # escribió exactamente `valid=true` en su salida; script caído, salida vacía, doble o rara es `false`. Cada
-      # llamada usa su propio archivo: las claves `valid` de dos gates no se mezclan. `continue-on-error` y el techo
-      # corto: un fallo acá no puede poner rojo a `changes`, y un output ausente significa «el job corre».
+      # macOS (hasta 10 min, o cancelado) sólo para saltear sus pasos. Sólo se consulta en un `pull_request` cuya
+      # cabeza es de ESTE repo (el id de la cabeza contra el del repo: nulo o vacío es ajena) y con el filtro
+      # `decidido`; si no, las tres son `false`. `atestada-<celda>` es `true` sólo si `verificar` salió 0, y es lo
+      # único que se mira de él. Lo que imprime es del PR (el `local-gate.json`, los pins): va a un archivo y al log sólo
+      # pasa por una lista blanca con prefijo `> ` (el runner lee `::` al inicio de línea y `##[` como comandos).
+      # Los datos del evento entran por `env:`. `continue-on-error` y el techo corto: un fallo acá no puede poner
+      # rojo a `changes`, y un output ausente significa «el job corre».
       - id: atestadas
         name: ¿Ya corrió el gate local? (build, cpp-tests-macos, ios)
         continue-on-error: true
         timeout-minutes: 1
+        env:
+          EVENTO: ${{ github.event_name }}
+          REPO_ID: ${{ github.repository_id }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          FILTRO: ${{ steps.celdas.outputs.filtro }}
         run: |
           T="$(mktemp -d "${TMPDIR:-/tmp}/atestadas.XXXXXX")" || exit 1
           trap 'rm -rf "$T"' EXIT
-          for gate in build cpp-tests-macos ios; do
+          ID='^[0-9]+$'
+          CONSULTAR=false
+          if [ "$EVENTO" = "pull_request" ] && [ "$FILTRO" = "decidido" ] && [[ "$REPO_ID" =~ $ID ]] \
+             && [ "${HEAD_REPO_ID:-}" = "$REPO_ID" ]; then
+            CONSULTAR=true
+          fi
+          for celda in build cpp-tests-macos ios; do
             valor=false
-            if GITHUB_OUTPUT="$T/$gate" bash scripts/verify-attestation.sh "$gate" && printf 'valid=true\n' | cmp -s - "$T/$gate"; then
-              valor=true
+            if [ "$CONSULTAR" = "true" ]; then
+              RC=0
+              python3 -I scripts/gate-attestation.py verificar "$celda" > "$T/$celda.log" 2>&1 || RC=$?
+              [ "$RC" -ne 0 ] || valor=true
+              echo "verificar $celda: rc=$RC"
+              { head -c 400 "$T/$celda.log" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
             fi
-            echo "atestada-$gate=$valor" >> "$GITHUB_OUTPUT"
+            echo "atestada-$celda=$valor" >> "$GITHUB_OUTPUT"
           done
 
   # REQ-074 (en sombra): la celda `lints` del esquema nuevo. Corre SIEMPRE: sin `needs` y sin `if`, para que ni
@@ -429,14 +447,14 @@ jobs:
       - name: RT-safety guardrail (WD-1.1)
         run: python3 scripts/check-rt-safety.py
 
-      # El verificador de atestaciones, contra arboles mutados. Corre ACA —en el
+      # El gate de atestaciones, contra arboles mutados. Corre ACA —en el
       # unico job que nunca se atesta— por dos razones: no necesita toolchain
       # (git y python3 y nada mas, ~10 s), y si viviera en un job atestable se
       # saltearia justo cuando la atestacion es valida, o sea siempre que el
       # camino rapido esta activo.
       #
       # Lo que cubre no lo cubre nada mas: que un refactor futuro convierta
-      # verify-attestation.sh en un pasa-todo. El experimento manual de #94
+      # el verificador en un pasa-todo. El experimento manual de #94
       # probo el cableado UNA VEZ; esto es lo que sigue vivo despues.
       - name: El verificador de atestaciones no da falsos verdes
         run: bash scripts/test-attestation.sh

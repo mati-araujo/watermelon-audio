@@ -1834,9 +1834,7 @@ class TestCiWindowsCross(unittest.TestCase):
 
 
 class TestCiAtestadas(unittest.TestCase):
-    """Corre el `run:` del paso `atestadas` DEL YAML con un `scripts/verify-attestation.sh` de mentira (y con el real)."""
-
-    REAL = os.path.join(AQUI, "verify-attestation.sh")
+    """Corre el `run:` del paso `atestadas` DEL YAML con un `scripts/gate-attestation.py` de mentira (D98, AC-074.5)."""
 
     def setUp(self):
         self.texto, self.jobs, self.pasos = ci_cargar()
@@ -1849,14 +1847,19 @@ class TestCiAtestadas(unittest.TestCase):
             f.write(run_de(self.paso))
 
     def verificador(self, cuerpo):
-        with open(os.path.join(self.tmp, "scripts", "verify-attestation.sh"), "w") as f:
-            f.write(cuerpo)
+        # Registra cómo lo llamaron (celda y si Python corre aislado, -I) y deja que `cuerpo` decida qué imprime y su rc.
+        with open(os.path.join(self.tmp, "scripts", "gate-attestation.py"), "w") as f:
+            f.write("import os, sys\n"
+                    "with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'preguntados'), 'a') as _f:\n"
+                    "    _f.write(' '.join(sys.argv[1:]) + ' aislado=%d\\n' % sys.flags.isolated)\n"
+                    "celda = sys.argv[2]\n" + cuerpo)
 
-    def correr(self, evento="pull_request"):
+    def correr(self, evento="pull_request", filtro="decidido", repo_id="123", head_repo_id="123"):
         salida = os.path.join(self.tmp, "out")
         open(salida, "w").close()
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))}
-        env.update(GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME=evento, TMPDIR=self.tmp)
+        env.update(GITHUB_OUTPUT=salida, EVENTO=evento, FILTRO=filtro, REPO_ID=repo_id, HEAD_REPO_ID=head_repo_id,
+                   TMPDIR=self.tmp)
         p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", self.sh], cwd=self.tmp, env=env,
                            capture_output=True, text=True, timeout=60)
         d = {}
@@ -1866,12 +1869,34 @@ class TestCiAtestadas(unittest.TestCase):
             d[k] = v
         return p, d
 
+    def preguntados(self):
+        ruta = os.path.join(self.tmp, "preguntados")
+        return leer(ruta).splitlines() if os.path.exists(ruta) else []
+
+    TODAS_FALSAS = {"atestada-build": "false", "atestada-cpp-tests-macos": "false", "atestada-ios": "false"}
+    TODAS_VERDADERAS = {"atestada-build": "true", "atestada-cpp-tests-macos": "true", "atestada-ios": "true"}
+
     def test_el_paso_va_despues_de_celdas_y_no_puede_poner_rojo_AC_074_5(self):
         # AC-074.5: un fallo acá no puede tumbar a `changes`: continue-on-error y techo corto; sin `${{ }}` en el run.
         self.assertEqual(v_paso(self.paso, "continue-on-error"), "true")
         self.assertEqual(v_paso(self.paso, "timeout-minutes"), "1")
         self.assertIsNone(v_paso(self.paso, "if"))
         self.assertNotIn("${{", run_de(self.paso))
+        ids = [v_paso(p, "id") for p in self.pasos["changes"]]
+        self.assertLess(ids.index("celdas"), ids.index("atestadas"))
+
+    def test_los_datos_del_evento_entran_por_env_y_nada_mas_AC_074_5(self):
+        # AC-074.5 (D98): el id del repo de la cabeza y el del repo, y el filtro, llegan por `env:`; ninguna otra expresión.
+        i = self.paso.index(next(l for l in self.paso if l.strip() == "env:"))
+        env = {}
+        for l in self.paso[i + 1:]:
+            if not l.startswith("          "):
+                break
+            k, _, v = l.strip().partition(": ")
+            env[k] = v
+        self.assertEqual(env, {"EVENTO": "${{ github.event_name }}", "REPO_ID": "${{ github.repository_id }}",
+                               "HEAD_REPO_ID": "${{ github.event.pull_request.head.repo.id }}",
+                               "FILTRO": "${{ steps.celdas.outputs.filtro }}"})
 
     def test_los_techos_de_los_pasos_de_changes_caben_en_el_del_job_AC_074_5(self):
         # AC-074.5: pasos que sumen más que el techo del job lo matarían a él (rojo) y no al paso en sombra.
@@ -1886,66 +1911,112 @@ class TestCiAtestadas(unittest.TestCase):
             self.assertIn("      atestada-%s: ${{ steps.atestadas.outputs.atestada-%s }}\n" % (g, g), self.texto, g)
         self.assertEqual(len(re.findall(r"(?m)^      atestada-", self.texto)), 3)
 
-    def test_valido_es_true_AC_074_5(self):
-        # AC-074.5: `valid=true` exacto de verify-attestation.sh para ese gate da true, y cada gate se pregunta por su nombre.
-        self.verificador('echo "$1" >> "$(dirname "$0")/../preguntados"\nprintf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\n')
+    def test_el_script_viejo_no_existe_ni_se_nombra_AC_074_5(self):
+        # AC-074.5 (D98). Bug: volver a un segundo verificador (con su propio digest) al lado de `gate-attestation.py`.
+        self.assertFalse(os.path.exists(os.path.join(AQUI, "verify-attestation.sh")))
+        self.assertNotIn("verify-attestation", self.texto)
+        self.assertNotIn("atestado_viejo", self.texto)
+
+    def test_rc_0_de_verificar_es_true_y_cada_celda_se_pregunta_por_su_nombre_AC_074_5(self):
+        # AC-074.5: `verificar` rc 0 da true; se pregunta por build, cpp-tests-macos e ios, en modo aislado (-I).
+        self.verificador("sys.exit(0)\n")
         p, d = self.correr()
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(d, {"atestada-build": "true", "atestada-cpp-tests-macos": "true", "atestada-ios": "true"})
-        self.assertEqual(sorted(leer(os.path.join(self.tmp, "preguntados")).split()), ATESTABLES)
+        self.assertEqual(d, self.TODAS_VERDADERAS)
+        self.assertEqual(sorted(self.preguntados()), sorted("verificar %s aislado=1" % g for g in ATESTABLES))
 
-    def test_invalido_o_raro_es_false_AC_074_5(self):
-        # AC-074.5: cualquier cosa que no sea exactamente `valid=true` (sola, en una línea) es false.
-        casos = {"false": "printf 'valid=false\\n'", "vacío": ":", "doble": "printf 'valid=true\\nvalid=true\\n'",
-                 "doble contradictorio": "printf 'valid=false\\nvalid=true\\n'",
-                 "con otra clave": "printf 'valid=true\\nx=1\\n'", "con espacio": "printf 'valid=true \\n'",
-                 "mayúscula": "printf 'valid=True\\n'", "sin salto": "printf 'valid=true'",
-                 "línea en blanco": "printf 'valid=true\\n\\n'"}
-        for nombre, emite in casos.items():
-            with self.subTest(nombre):
-                self.verificador(emite + ' >> "$GITHUB_OUTPUT"\n')
+    def test_cualquier_rc_que_no_sea_0_es_false_y_la_salida_no_cuenta_AC_074_5(self):
+        # AC-074.5: sólo el rc dice true; «vigente» impreso con rc 1, un rc raro o un script ausente son false.
+        for rc in (1, 2, 3, 10, 255):
+            with self.subTest(rc=rc):
+                self.verificador("print('vigente: %%s' %% celda)\nsys.exit(%d)\n" % rc)
                 p, d = self.correr()
-                self.assertEqual(d, {"atestada-build": "false", "atestada-cpp-tests-macos": "false", "atestada-ios": "false"},
-                                 (p.stdout, p.stderr))
-
-    def test_un_script_caido_o_ausente_es_false_AC_074_5(self):
-        # AC-074.5: aunque haya escrito `valid=true`, un rc distinto de 0 no prueba; sin el script, tampoco.
-        self.verificador('printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\nexit 1\n')
-        p, d = self.correr()
-        self.assertEqual(set(d.values()), {"false"}, d)
-        self.assertEqual(len(d), 3)
-        os.remove(os.path.join(self.tmp, "scripts", "verify-attestation.sh"))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(d, self.TODAS_FALSAS)
+        os.remove(os.path.join(self.tmp, "scripts", "gate-attestation.py"))
         p, d = self.correr()
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(d, {"atestada-build": "false", "atestada-cpp-tests-macos": "false", "atestada-ios": "false"})
+        self.assertEqual(d, self.TODAS_FALSAS)
 
-    def test_el_valid_true_de_un_gate_no_contamina_a_otro_AC_074_5(self):
-        # AC-074.5: cada llamada con su GITHUB_OUTPUT: sólo `ios` da valid=true y los otros dos siguen en false.
-        self.verificador('[ "$1" = ios ] && printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\n[ "$1" = ios ] || printf \'valid=false\\n\' >> "$GITHUB_OUTPUT"\n')
+    def test_el_veredicto_de_una_celda_no_contamina_a_otra_AC_074_5(self):
+        # AC-074.5: cada celda con el rc de su propia llamada.
+        self.verificador("sys.exit(0 if celda == 'ios' else 1)\n")
         _, d = self.correr()
-        self.assertEqual(d, {"atestada-build": "false", "atestada-cpp-tests-macos": "false", "atestada-ios": "true"})
-        self.verificador('[ "$1" = build ] && printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\nexit 0\n')
+        self.assertEqual(d, dict(self.TODAS_FALSAS, **{"atestada-ios": "true"}))
+        self.verificador("sys.exit(0 if celda == 'build' else 1)\n")
         _, d = self.correr()
-        self.assertEqual(d, {"atestada-build": "true", "atestada-cpp-tests-macos": "false", "atestada-ios": "false"})
+        self.assertEqual(d, dict(self.TODAS_FALSAS, **{"atestada-build": "true"}))
 
-    def test_en_push_los_tres_son_false_con_el_script_real_AC_074_5(self):
-        # AC-074.5: el paso le pasa el evento tal cual y el verificador real rechaza todo lo que no es pull_request;
-        # sin eso un push saltearía el CI.
-        self.verificador('[ "$GITHUB_EVENT_NAME" = pull_request ] && printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\nexit 0\n')
-        _, d = self.correr("pull_request")
-        self.assertEqual(set(d.values()), {"true"}, d)
-        _, d = self.correr("push")
-        self.assertEqual(set(d.values()), {"false"}, d)
-        shutil.copy(self.REAL, os.path.join(self.tmp, "scripts", "verify-attestation.sh"))
-        for evento in ("push", "workflow_dispatch", ""):
-            with self.subTest(evento):
-                p, d = self.correr(evento)
+    def test_sin_pull_request_no_se_consulta_AC_074_5(self):
+        # AC-074.5 (AC-074.9): en push, master paga entero; el paso ni pregunta.
+        self.verificador("sys.exit(0)\n")
+        for evento in ("push", "workflow_dispatch", "schedule", ""):
+            with self.subTest(evento=evento):
+                p, d = self.correr(evento=evento)
                 self.assertEqual(p.returncode, 0, p.stderr)
-                self.assertEqual(d, {"atestada-build": "false", "atestada-cpp-tests-macos": "false", "atestada-ios": "false"})
+                self.assertEqual(d, self.TODAS_FALSAS)
+                self.assertEqual(self.preguntados(), [])
+
+    def test_con_el_filtro_sin_decidir_no_se_consulta_AC_074_5(self):
+        # AC-074.5 (D98). Bug: saltear un job por una atestación cuando el filtro no pudo decir qué cambió (guarda,
+        # indeterminado, inválido o ausente): ante la duda corre todo.
+        self.verificador("sys.exit(0)\n")
+        for filtro in ("guarda", "indeterminado", "invalido", "", "Decidido", "decidido "):
+            with self.subTest(filtro=filtro):
+                p, d = self.correr(filtro=filtro)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(d, self.TODAS_FALSAS)
+                self.assertEqual(self.preguntados(), [])
+
+    def test_una_cabeza_ajena_o_sin_id_no_se_consulta_AC_074_5(self):
+        # AC-074.5 (D98, D82). Bug: un fork puede traer su propio `local-gate.json` y `gate-attestation.py`: lo que
+        # ejecuta el paso sería suyo. Nulo o vacío es ajena; sólo cuenta el id numérico igual al del repo.
+        self.verificador("sys.exit(0)\n")
+        casos = {"otro repo": ("123", "456"), "cabeza sin id": ("123", ""), "repo sin id": ("", ""), "repo sin id y cabeza": ("", "123"),
+                 "no numérico": ("abc", "abc"), "id con basura": ("123", "123 "), "id con salto": ("123\n", "123\n"),
+                 "id con sufijo": ("123", "1234"), "texto null": ("null", "null")}
+        for nombre, (repo_id, head) in casos.items():
+            with self.subTest(nombre):
+                p, d = self.correr(repo_id=repo_id, head_repo_id=head)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(d, self.TODAS_FALSAS)
+                self.assertEqual(self.preguntados(), [])
+
+    def test_la_cabeza_de_este_repo_si_se_consulta_AC_074_5(self):
+        # AC-074.5: el caso positivo de los tres filtros juntos (el negativo de arriba no puede pasar por no consultar nunca).
+        self.verificador("sys.exit(0)\n")
+        p, d = self.correr(repo_id="987654321", head_repo_id="987654321")
+        self.assertEqual(d, self.TODAS_VERDADERAS)
+        self.assertEqual(len(self.preguntados()), 3)
+
+    def test_nada_de_lo_que_imprime_el_script_llega_crudo_al_log_AC_074_5(self):
+        # AC-074.5 (D81). Bug: stdout/stderr de `verificar` van al log del job y llevan datos del PR (pins, digest, rutas):
+        # una línea que empieza con `::` o con `##[` es un comando del runner (`::add-mask::` descarta outputs).
+        for veneno in VENENOS + ["x" * 5000, "\x1b[2J\x1b]0;t\x07", "a\r::stop-commands::t"]:
+            with self.subTest(veneno=veneno[:30]):
+                self.verificador("sys.stdout.write(%r + '\\n')\nsys.stderr.write(%r + '\\n')\nsys.exit(1)\n" % (veneno, veneno))
+                p, d = self.correr()
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(d, self.TODAS_FALSAS)
+                texto = p.stdout + p.stderr
+                self.assertEqual(comandos_del_runner(texto), [], texto)
+                self.assertNotIn("##[", texto)
+                for c in "\r\u2028\u2029\u0085\x00\x1b\x07":
+                    self.assertNotIn(c, texto)
+                for l in texto.split("\n"):
+                    self.assertRegex(l, r"^(verificar (build|cpp-tests-macos|ios): rc=\d+|> .*|)$", repr(l))
+                    self.assertLess(len(l), 450)
+
+    def test_el_veneno_tampoco_pasa_si_el_script_sale_0_AC_074_5(self):
+        # AC-074.5: el rama de «vigente» también imprime lo del archivo atestado (digest, pins): mismo saneo.
+        self.verificador("print('::add-mask::true')\nprint('##[error]x')\nsys.exit(0)\n")
+        p, d = self.correr()
+        self.assertEqual(d, self.TODAS_VERDADERAS)
+        self.assertEqual(comandos_del_runner(p.stdout + p.stderr), [])
 
     def test_no_deja_temporales_AC_074_5(self):
-        # AC-074.5: los GITHUB_OUTPUT de cada llamada son temporales y se borran al salir.
-        self.verificador('printf \'valid=true\\n\' >> "$GITHUB_OUTPUT"\n')
+        # AC-074.5: los logs de cada llamada son temporales y se borran al salir.
+        self.verificador("print('x')\nsys.exit(0)\n")
         self.correr()
         self.assertEqual([x for x in os.listdir(self.tmp) if x.startswith("atestadas.")], [])
 
@@ -1961,146 +2032,6 @@ def comandos_del_runner(salida):
 
 VENENOS = ["x\n::add-mask::true", "x\n##[add-mask]true", "x\r  ::add-mask::true", "x\u2028::add-mask::true",
            "x\u0085##[add-mask]true", "::add-mask::true", "x\n\n:::add-mask::true", "###[add-mask]true"]
-
-
-class TestCiVerificadorEnvenenado(unittest.TestCase):
-    """AC-074.5: el verificador REAL, con campos del archivo atestado (que es del PR) envenenados: nada de lo que
-    imprime puede ser un comando del runner (`::add-mask::` en una salida descarta el output `code` de `changes`)."""
-
-    REAL = os.environ.get("GATE_VERIFY") or os.path.join(AQUI, "verify-attestation.sh")
-    DIGEST = "d" * 64
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="wma-test-veneno.")
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        os.makedirs(os.path.join(self.tmp, "scripts"))
-        os.makedirs(os.path.join(self.tmp, ".github"))
-        shutil.copy(self.REAL, os.path.join(self.tmp, "scripts", "verify-attestation.sh"))
-        with open(os.path.join(self.tmp, "scripts", "gate-digest.py"), "w") as f:
-            f.write("print(%r)\n" % self.DIGEST)
-
-    def escribir(self, att, pins=None, crudo=None):
-        with open(os.path.join(self.tmp, ".github", "toolchain-pins.json"), "w", encoding="utf-8") as f:
-            json.dump(pins if pins is not None else {"xcode": "26"}, f)
-        with open(os.path.join(self.tmp, ".github", "local-gate.json"), "w", encoding="utf-8") as f:
-            f.write(crudo if crudo is not None else json.dumps(att))
-
-    def atestacion(self, **cambios):
-        a = {"schema": 1, "digest": self.DIGEST, "created_utc": "2026-12-16T00:00:00Z", "head": "a" * 40,
-             "versions": {"xcode": "26"}, "gates": {g: {"status": "pass", "seconds": 7} for g in
-                                                    ("build", "ios", "cpp-tests-macos")}}
-        a.update(cambios)
-        return a
-
-    def correr(self, gate="ios", evento="pull_request"):
-        salida = os.path.join(self.tmp, "out")
-        open(salida, "w").close()
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
-        env.update(GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME=evento)
-        p = subprocess.run(["bash", os.path.join(self.tmp, "scripts", "verify-attestation.sh"), gate],
-                           cwd=self.tmp, env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        return p.stdout + p.stderr, leer(salida)
-
-    def limpio(self, texto, msg):
-        self.assertEqual(comandos_del_runner(texto), [], "%s\n%s" % (msg, texto))
-        self.assertNotIn("Traceback", texto, msg)
-        # Defensa en profundidad: ni un `::` ni un separador de línea ajeno, y toda línea es una de las del script.
-        self.assertNotIn("::", texto, msg)
-        for c in "\r\u2028\u2029\u0085\x00":
-            self.assertNotIn(c, texto, msg)
-        propia = re.compile(r"^(== |  RECHAZADA: |  → |  VALIDA |    (atestado|real|digest|gate|creada) |$)")
-        for l in texto.split("\n"):
-            self.assertRegex(l, propia, "%s: una línea que no es del script: %r" % (msg, l))
-
-    def test_campos_envenenados_en_una_atestacion_rechazada_AC_074_5(self):
-        # AC-074.5: digest, seconds, created_utc, head, schema, status y una versión con salto de línea + `::` o `##[`.
-        for veneno in VENENOS:
-            casos = {
-                "digest": self.atestacion(digest=veneno),
-                "schema": self.atestacion(schema=veneno),
-                "status": self.atestacion(gates={"ios": {"status": veneno, "seconds": veneno}}),
-                "versión": self.atestacion(versions={"xcode": veneno}),
-                "head y fecha con otro gate": self.atestacion(head=veneno, created_utc=veneno,
-                                                              gates={"build": {"status": "pass"}}),
-            }
-            for nombre, att in casos.items():
-                with self.subTest(nombre=nombre, veneno=veneno):
-                    self.escribir(att)
-                    texto, out = self.correr("ios")
-                    self.assertEqual(out, "valid=false\n", texto)
-                    self.assertIn("RECHAZADA", texto)
-                    self.limpio(texto, nombre)
-
-    def test_campos_envenenados_en_una_atestacion_valida_AC_074_5(self):
-        # AC-074.5: digest correcto; seconds, created_utc, head y el pin (igual a la versión) envenenados: es VÁLIDA y no
-        # imprime nada que el runner lea como comando.
-        for veneno in VENENOS:
-            with self.subTest(veneno=veneno):
-                att = self.atestacion(created_utc=veneno, head=veneno, versions={"xcode": veneno},
-                                      gates={"ios": {"status": "pass", "seconds": veneno}})
-                self.escribir(att, pins={"xcode": veneno})
-                texto, out = self.correr("ios")
-                self.assertEqual(out, "valid=true\n", texto)
-                self.assertIn("VALIDA", texto)
-                self.limpio(texto, "válida")
-
-    def test_el_digest_ajeno_que_se_imprime_va_acotado_AC_074_5(self):
-        # AC-074.5: un valor del archivo no puede llenar el log: se recorta.
-        self.escribir(self.atestacion(digest="a" * 5000))
-        texto, _ = self.correr("ios")
-        self.assertLess(max(len(l) for l in texto.splitlines()), 260)
-
-    def test_gate_y_evento_hostiles_AC_074_5(self):
-        # AC-074.5: el argumento y GITHUB_EVENT_NAME también se imprimen.
-        self.escribir(self.atestacion())
-        for veneno in VENENOS:
-            with self.subTest(veneno=veneno):
-                texto, out = self.correr(gate=veneno)
-                self.assertEqual(out, "valid=false\n")
-                self.limpio(texto, "gate")
-                texto, out = self.correr(evento=veneno)
-                self.assertEqual(out, "valid=false\n")
-                self.limpio(texto, "evento")
-
-    def test_gate_y_evento_largos_van_acotados_AC_074_5(self):
-        # AC-074.5: el log no se llena con un argumento o un evento enormes.
-        self.escribir(self.atestacion())
-        for kw in ({"gate": "g" * 5000}, {"evento": "e" * 5000}):
-            texto, _ = self.correr(**kw)
-            self.assertLess(max(len(l) for l in texto.splitlines()), 260)
-
-    def test_json_profundo_rechaza_sin_traceback_AC_074_5(self):
-        # AC-074.5: RecursionError del parser: rechaza, y el traceback no imprime contenido del archivo.
-        self.escribir(None, crudo="[" * 200000 + "::add-mask::true")
-        texto, out = self.correr("ios")
-        self.assertEqual(out, "valid=false\n")
-        self.assertIn("RECHAZADA", texto)
-        self.limpio(texto, "profundo")
-
-    def test_json_de_otro_tipo_rechaza_sin_traceback_AC_074_5(self):
-        # AC-074.5: una lista, un número o un null en la raíz rompen `.get`: rechaza igual, sin traceback.
-        for crudo in ("[1, 2]", "7", "null", '"::add-mask::true"'):
-            with self.subTest(crudo):
-                self.escribir(None, crudo=crudo)
-                texto, out = self.correr("ios")
-                self.assertEqual(out, "valid=false\n", texto)
-                self.assertIn("RECHAZADA", texto)
-                self.limpio(texto, crudo)
-
-    def test_json_ilegible_no_imprime_su_contenido_AC_074_5(self):
-        # AC-074.5: el mensaje de un JSON roto cita el contenido (`Expecting ... line 1`): no se imprime.
-        self.escribir(None, crudo='{"digest": "\n::add-mask::true" x')
-        texto, out = self.correr("ios")
-        self.assertEqual(out, "valid=false\n")
-        self.limpio(texto, "ilegible")
-
-    def test_una_atestacion_sana_sigue_valida_AC_074_5(self):
-        # AC-074.5: el saneo no cambia qué se acepta.
-        self.escribir(self.atestacion())
-        texto, out = self.correr("ios")
-        self.assertEqual(out, "valid=true\n", texto)
-        self.assertIn(self.DIGEST, texto)
 
 
 class TestCiFiltroNombresHostiles(unittest.TestCase):
