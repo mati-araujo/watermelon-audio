@@ -2953,6 +2953,178 @@ class TestJobsDelRun(unittest.TestCase):
         self.assertEqual(self.escrito()["sha"], SHA_A)
 
 
+def sha_n(i):
+    return "%040x" % (0x1000 + i)
+
+
+class TestBasesVerdes(unittest.TestCase):
+    """AC-074.9: la base por celda de un push a master, sobre respuestas grabadas (`bases-verdes`)."""
+
+    def setUp(self):
+        self.api = Api(self)
+
+    def correr(self, *shas, env=None):
+        return cli_api(self.api, "bases-verdes", *shas, env=env)
+
+    def tabla(self, out):
+        filas = [l.split("\t") for l in out.splitlines()]
+        self.assertEqual([f[0] for f in filas], OCHO, out)
+        return {f[0]: f[1] for f in filas}
+
+    def servir(self, i, numero=1, **concl):
+        s = sha_n(i)
+        servir_run(self.api, run_d(id=900 + i, numero=numero, sha=s), ocho_jobs(sha=s, run_id=900 + i, **concl))
+
+    def test_la_base_es_distinta_por_celda_AC_074_9(self):
+        # AC-074.9. Bug: una sola base para todas (el último verde del run entero): ios rojo en el más nuevo y lints verde ahí.
+        self.servir(1, ios="failure", build="failure")
+        self.servir(2, ios="failure")
+        self.servir(3)
+        rc, out, err = self.correr(sha_n(1), sha_n(2), sha_n(3))
+        self.assertEqual(rc, 0, err)
+        t = self.tabla(out)
+        self.assertEqual(t["lints"], sha_n(1))
+        self.assertEqual(t["build"], sha_n(2))
+        self.assertEqual(t["ios"], sha_n(3))
+        self.api.solo_get(self)
+
+    def test_un_job_skipped_no_es_base_AC_074_9(self):
+        # AC-074.9. Bug: tomar un job `skipped` (verde en la UI) como «corrió»: ios no corrió en ese commit.
+        self.servir(1, ios="skipped", cpp_tests_macos="skipped")
+        self.servir(2)
+        rc, out, err = self.correr(sha_n(1), sha_n(2))
+        self.assertEqual(rc, 0, err)
+        t = self.tabla(out)
+        self.assertEqual((t["ios"], t["cpp-tests-macos"], t["lints"]), (sha_n(2), sha_n(2), sha_n(1)))
+
+    def test_un_job_sin_terminar_no_es_base_AC_074_9(self):
+        # AC-074.9. Bug: un job en curso (sin conclusión) tomado como verde.
+        self.servir(1, ios=None)
+        self.servir(2)
+        rc, out, err = self.correr(sha_n(1), sha_n(2))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["ios"], sha_n(2))
+
+    def test_lee_solo_el_ultimo_intento_filter_latest_AC_074_9(self):
+        # AC-074.9 (D89). Bug: mirar todos los intentos: un success viejo tapa el failure del último intento.
+        s1 = sha_n(1)
+        self.api.poner(ep_runs(s1), {"total_count": 1, "workflow_runs": [run_d(id=901, sha=s1)]})
+        self.api.poner(ep_jobs(901), {"total_count": 8, "jobs": ocho_jobs(sha=s1, run_id=901, ios="failure")})
+        self.api.poner(ep_jobs(901).replace("filter=latest", "filter=all"),
+                       {"total_count": 9, "jobs": ocho_jobs(sha=s1, run_id=901) + [job_d("ios", sha=s1, run_id=901)]})
+        self.servir(2)
+        rc, out, err = self.correr(s1, sha_n(2))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["ios"], sha_n(2))
+        self.assertTrue(all("filter=latest" in a[-1] for a in self.api.llamadas() if "/jobs" in a[-1]), self.api.llamadas())
+
+    def test_no_mira_la_conclusion_del_run_AC_074_9(self):
+        # AC-074.9. Bug: el run en success (el check final) y el job de ios en failure: ios no es base.
+        s1 = sha_n(1)
+        servir_run(self.api, run_d(id=901, sha=s1, conclusion="success"), ocho_jobs(sha=s1, run_id=901, ios="failure"))
+        self.servir(2)
+        rc, out, err = self.correr(s1, sha_n(2))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["ios"], sha_n(2))
+
+    def test_el_run_en_failure_con_el_job_en_success_si_es_base_AC_074_9(self):
+        # AC-074.9. Bug: exigir el run entero verde: el job de lints corrió y terminó bien aunque otro job falló.
+        s1 = sha_n(1)
+        servir_run(self.api, run_d(id=901, sha=s1, conclusion="failure"), ocho_jobs(sha=s1, run_id=901, ios="failure"))
+        rc, out, err = self.correr(s1)
+        self.assertEqual(rc, 0, err)
+        t = self.tabla(out)
+        self.assertEqual((t["lints"], t["ios"]), (s1, "-"))
+
+    def test_toma_el_run_de_mayor_run_number_AC_074_9(self):
+        # AC-074.9. Bug: el primer run de la lista: un re-run completo (otro run_number) que falló no puede tapar al último.
+        s1 = sha_n(1)
+        self.api.poner(ep_runs(s1), {"total_count": 2, "workflow_runs": [run_d(id=901, numero=5, sha=s1), run_d(id=902, numero=9, sha=s1)]})
+        self.api.poner(ep_jobs(901), {"total_count": 8, "jobs": ocho_jobs(sha=s1, run_id=901)})
+        self.api.poner(ep_jobs(902), {"total_count": 8, "jobs": ocho_jobs(sha=s1, run_id=902, build="failure")})
+        rc, out, err = self.correr(s1)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["build"], "-")
+
+    def test_un_run_de_otra_rama_o_evento_no_cuenta_AC_074_9(self):
+        # AC-074.9. Bug: contar el run de un PR (o de otra rama) del mismo sha: sólo valen runs push de master.
+        s1 = sha_n(1)
+        self.api.poner(ep_runs(s1), {"total_count": 2, "workflow_runs": [
+            run_d(id=901, numero=3, sha=s1, rama="otra"), run_d(id=902, numero=4, sha=s1, evento="pull_request")]})
+        rc, out, err = self.correr(s1)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(self.tabla(out).values()), {"-"})
+        self.assertFalse([a for a in self.api.llamadas() if "/jobs" in a[-1]])
+
+    def test_un_ancestro_sin_run_se_salta_AC_074_9(self):
+        # AC-074.9. Bug: cortar en el primer ancestro sin run (un commit que el CI no corrió) y dar «sin base».
+        self.api.poner(ep_runs(sha_n(1)), {"total_count": 0, "workflow_runs": []})
+        self.servir(2)
+        rc, out, err = self.correr(sha_n(1), sha_n(2))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(self.tabla(out).values()), {sha_n(2)})
+
+    def test_una_celda_repetida_en_el_run_no_es_base_AC_074_9(self):
+        # AC-074.9. Bug: elegir una de dos entradas de la misma celda sin saber cuál vale.
+        s1 = sha_n(1)
+        servir_run(self.api, run_d(id=901, sha=s1), ocho_jobs(sha=s1, run_id=901) + [job_d("ios", "failure", sha=s1, run_id=901)])
+        rc, out, err = self.correr(s1)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["ios"], "-")
+
+    def test_corta_al_tener_las_ocho_AC_074_9(self):
+        # AC-074.9. Bug: leer los treinta ancestros aunque ya haya base para todas (30 runs, 60 lecturas).
+        self.servir(1)
+        rc, out, err = self.correr(*[sha_n(i) for i in range(1, 31)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(self.tabla(out).values()), {sha_n(1)})
+        self.assertEqual(len(self.api.llamadas()), 2)
+
+    def test_tope_de_treinta_ancestros_AC_074_9(self):
+        # AC-074.9. Bug: sin tope, una historia larga sin verde lee cientos de runs.
+        rc, out, err = self.correr(*[sha_n(i) for i in range(1, 32)])
+        self.assertEqual((rc, out), (2, ""), err)
+        self.assertEqual(self.api.llamadas(), [])
+        self.servir(30)
+        for i in range(1, 30):
+            self.api.poner(ep_runs(sha_n(i)), {"total_count": 0, "workflow_runs": []})
+        rc, out, err = self.correr(*[sha_n(i) for i in range(1, 31)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(self.tabla(out).values()), {sha_n(30)})
+
+    def test_sin_base_en_el_tope_la_celda_sale_sin_sha_AC_074_9(self):
+        # AC-074.9. Bug: inventar una base (el último ancestro) cuando ninguno corrió la celda.
+        self.servir(1, ios="failure")
+        self.servir(2, ios="failure")
+        rc, out, err = self.correr(sha_n(1), sha_n(2))
+        self.assertEqual(rc, 0, err)
+        t = self.tabla(out)
+        self.assertEqual((t["ios"], t["lints"]), ("-", sha_n(1)))
+
+    def test_api_ilegible_es_error_sin_salida_AC_074_9(self):
+        # AC-074.9. Bug: una lectura rota tomada como «sin base» (o peor, como una base).
+        self.servir(1)
+        self.api.poner(ep_runs(sha_n(2)), rc=1, stderr="gh: HTTP 502\n")
+        rc, out, err = self.correr(sha_n(2), sha_n(1))
+        self.assertEqual((rc, out), (3, ""), err)
+        rc, out, err = self.correr(sha_n(3))
+        self.assertEqual((rc, out), (3, ""), err)
+
+    def test_un_job_de_otro_commit_es_error_AC_074_9(self):
+        # AC-074.9. Bug: aceptar jobs de un commit que no es el pedido: la base sería de otro árbol.
+        s1 = sha_n(1)
+        servir_run(self.api, run_d(id=901, sha=s1), ocho_jobs(sha=sha_n(9), run_id=901))
+        rc, out, err = self.correr(s1)
+        self.assertEqual((rc, out), (3, ""), err)
+
+    def test_un_sha_mal_formado_es_uso_incorrecto_AC_074_9(self):
+        # AC-074.9. Bug: un argumento que no es un sha llega a la URL de la API.
+        for malo in ("HEAD", "../x", sha_n(1)[:39], SHA_A.upper()):
+            rc, out, _ = self.correr(malo)
+            self.assertEqual((rc, out), (2, ""), malo)
+        self.assertEqual(self.api.llamadas(), [])
+
+
 def pr_d(numero, merged="2026-12-01T10:00:00Z", label="autorelease: pending", sha=SHA_A, base="master",
          head="release-please--branches--master", repo=REPO_API):
     return {"number": numero, "merged_at": merged, "merge_commit_sha": sha, "base": {"ref": base},
