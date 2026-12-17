@@ -591,9 +591,9 @@ MUTANTES = [
     ("una firma de CoreSimulator se reintenta (AC-074.12)", "las firmas no reintentan", GATE,
      [('    elif sim_no_responde "$log"; then\n        return 0\n', '    elif false; then\n        return 0\n')],
      [SIM + "test_reintento_con_simulador_nuevo_AC_074_12"]),
-    ("sin log del intento no se reintenta (AC-074.12)", "GATE_VERBOSE no impide el reintento", GATE,
-     [('    if [ -n "${GATE_VERBOSE:-}" ] || [ ! -e "$log" ]; then', '    if [ ! -e "$log" ]; then')],
-     [SIM + "test_con_gate_verbose_no_hay_log_y_no_se_reintenta_AC_074_12"]),
+    # No hay mutante «GATE_VERBOSE no impide el reintento»: es equivalente. Con GATE_VERBOSE `step` no escribe el log
+    # del paso, y LOG_DIR es un `mktemp -d` de ESTA corrida: nadie más escribe ahí, así que `[ ! -e "$log" ]` ya es
+    # verdadero siempre que GATE_VERBOSE no está vacío. Sobrevivía igual en ffe7ddf4 (antes de la tanda A).
     ("sin log del intento no se reintenta (AC-074.12)", "sin log se reintenta", GATE,
      [('    if [ -n "${GATE_VERBOSE:-}" ] || [ ! -e "$log" ]; then', '    if false; then')],
      [SIM + "test_con_gate_verbose_no_hay_log_y_no_se_reintenta_AC_074_12"]),
