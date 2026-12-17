@@ -20,6 +20,13 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   `decidido`: ahí `ios` no corre en el runner y queda pendiente, D10). `lints` corre siempre y `gate-final` bloquea.
 - El paso `celdas` NO lleva `continue-on-error` (D96): si no decide, `changes` falla, todo corre y `gate-final` queda rojo.
   Que el filtro no pueda decidir (base inalcanzable, salida inválida) no es un paso fallido: da las 8 en `true` (`todas`).
+- Un push a master mide cada celda contra SU base, no contra `event.before` (AC-074.9, D97): `gate-final.py salidas-push` toma los
+  ancestros first-parent de `HEAD^` (tope 30) y le pide a `gate-attestation.py bases-verdes` el primero con ese job en `success`
+  (último intento, `filter=latest`; ni `skipped`, ni `steps`, ni la conclusión del run). Por base distinta, guarda y filtro sobre
+  `base..HEAD`; `release` es el OR. Primero la guarda sobre `HEAD^..HEAD`: si el push toca un script de la guarda, las 8 sin leer
+  la API. API ilegible o cualquier error: las 8 y `filtro=indeterminado`; una celda sin base en el tope corre. Publica además
+  `base-<celda>=` (sha o vacío) y `changes` pide `actions: read` (y `contents: read`), nada más; el token va sólo en un push.
+  `gate-final` usa esas bases para decir «corrida en <sha>» de una no afectada y, en un push, nombra cada celda no probada.
 - `gate-final.py veredicto` sale 1 si el veredicto bloquea (D99): una celda exigible que falta, cualquier celda que corrió y
   terminó en `failure` o `cancelled` (también `ios`, `cpp-tests-macos` y `windows-cross`; sólo las dos primeras son
   pendibles y en un release ninguna), `changes` distinto de `success`, o una cabeza de otro repo cuyo diff toca
@@ -82,6 +89,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   master y deja `{sha, run_id, run_number, jobs: {celda: conclusión}, hay_fallido}` (`hay_fallido`: algún job del run, celda o
   no, terminó en failure/cancelled/timed_out; `probada` lo valida y con él un Linux `skipped` propone `--failed`). rc 0 terminó, **10** todavía no o la API no
   se pudo leer (reintentar), **11** negativa definitiva (una de Linux sin `success`, una celda local en `failure`).
+- `bases-verdes SHA...` (hasta 30, del más nuevo al más viejo): TSV `celda<TAB>sha|-` con el primer commit cuyo run `push` de
+  master tiene ese job en `success` (último intento). rc 0; 2 uso; 3 si la API no se pudo leer (nunca una salida a medias).
 - `pr-de-release`: líneas `clave=valor` aptas para `$GITHUB_OUTPUT`: `corte=false`, o `corte=true`, `sha=` y `pr=`.
   rc 1 si hay más de un PR mergeado con `autorelease: pending`, si no sale de la rama de release-please de este repo
   o si la API no se pudo leer. `tag-apunta --tag T --sha S`: rc 0 si el tag (dereferenciado) apunta a S y es `v` más

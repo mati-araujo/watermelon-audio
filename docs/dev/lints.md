@@ -256,6 +256,12 @@ ningún archivo trackeado del repo caiga bajo una exclusión del perfil de `--tr
   `ios-en-runner` es `false` sólo en un `pull_request` con el filtro `decidido`: `ios` queda `skipped` (pendiente) y corre
   en el push a master, con guarda o sin decisión. `toca-atestacion` dice si el diff toca `.github/local-gate.json`
   (`true` también si no se pudo leer el diff).
+  En un `push` el paso llama a `gate-final.py salidas-push` en lugar del filtro del rango (AC-074.9): la base de cada celda
+  es su último ancestro first-parent de `HEAD^` con el job en `success` (tope 30; `gate-attestation.py bases-verdes`), y la
+  guarda y el filtro corren sobre `base..HEAD` por cada base distinta. Salen además `base-<celda>=` (sha o vacío), `filtro=guarda`
+  es válido sólo ahí, y `changes` declara `permissions: {actions: read, contents: read}` y recibe `GH_TOKEN` sólo en un push.
+  `gate-final` lee las bases: una celda no afectada es `corrida` en su base (sha corto), y el resumen de un push lista las no
+  probadas; sin base legible, «no se sabe».
 - **`lints`.** Un paso por lint, cada `--self-test` antes. Contiene todo `gate_guardrails`, los 14 de la lista
   cerrada de `affected-gates.py`, y los tests de `test-touches-native.sh`, `affected-gates`, `gate-final` y
   `test-attestation.sh` y los mutantes del filtro y de `gate-final`. En Linux los mutantes de `--trazar` de
@@ -307,6 +313,7 @@ atestación le llegan ya leídas. La definición normativa está en la spec; el 
 | `probada --sha S --jobs F [--tag T] [--resumen F]` | las ocho celdas de S; stdout TSV `celda\tok\|no\tclase\tfuente\tmotivo`, stderr la negativa con los comandos | 0 las ocho; 1 alguna no; 2 uso; 3 interno |
 | `probada-pr --jobs F` | lo mismo con una sola fuente, el árbol del checkout (el PR de release, para `gate-final`) | ídem |
 | `jobs-del-run --sha S --salida F` | el run `push` de `ci.yml` sobre S por `gh` (sólo GET, paginado completo, `total_count` comprobado); deja `{sha, run_id, run_number, jobs, hay_fallido}` | 0 terminó; 10 todavía no o API ilegible; 11 negativa definitiva |
+| `bases-verdes SHA...` | por celda, el primero de hasta 30 commits cuyo run `push` de master tiene ese job en `success` (último intento, `filter=latest`); TSV `celda\tsha\|-` | 0; 2 uso; 3 API ilegible |
 | `pr-de-release` | `corte=false`, o `corte=true`, `sha=` y `pr=` (apto para `$GITHUB_OUTPUT`) | 0; 1 si son más de uno, no sale de la rama de release-please de este repo o la API no se leyó |
 | `tag-apunta --tag T --sha S` | el tag, dereferenciado, apunta a S y es `v` + la `version=` de `gradle.properties` de S | 0; 1 con los comandos para borrar el release y el tag |
 
