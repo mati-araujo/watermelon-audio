@@ -1020,8 +1020,9 @@ class TestEstado(unittest.TestCase):
         r = Repo(self)
         d = r.doc_valido()
         d["schema"] = 1
+        r.rama("f")
         r.doc(d)
-        r.toca(HARNESS)
+        r.toca(CPP)
         filas, _ = r.estado()
         for c in LOCALES:
             self.assertNotEqual(filas[c][0], "atestada", c)
