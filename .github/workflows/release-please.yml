@@ -103,6 +103,28 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # D101 (D93.4): entre `verificar` y esta action puede haber pasado una espera de hasta 45 min. Se vuelve a leer
+      # el PR de release, con el mismo script y el mismo token, y se corta sólo si sigue siendo el que se probó: ni otro
+      # sha, ni un corte que apareció o desapareció, ni una lectura que no se pudo hacer. Corre siempre (también sin
+      # corte) y antes de cualquier action.
+      - name: El PR de release sigue siendo el que se verificó
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORTE: ${{ needs.verificar.outputs.corte }}
+          SHA: ${{ needs.verificar.outputs.sha }}
+        run: |
+          SALIDA="$RUNNER_TEMP/pr-de-release.txt"
+          if ! python3 -I scripts/gate-attestation.py pr-de-release > "$SALIDA" 2> "$RUNNER_TEMP/pr-de-release.err"; then
+            echo "::error::no se pudo volver a leer el PR de release: no se corta (el motivo está en el log del job verificar, que corre el mismo comando)"
+            exit 1
+          fi
+          CORTE_AHORA="$(sed -n 's/^corte=//p' "$SALIDA")"
+          SHA_AHORA="$(sed -n 's/^sha=//p' "$SALIDA")"
+          if [ "$CORTE_AHORA" != "$CORTE" ] || [ "$SHA_AHORA" != "$SHA" ]; then
+            echo "::error::el PR de release ya no es el que se verificó (el corte o el commit cambiaron desde el job verificar): no se corta; volvé a disparar el workflow"
+            exit 1
+          fi
+
       - name: Crear el tag y el release (sin PR)
         if: needs.verificar.outputs.corte == 'true'
         id: tag
