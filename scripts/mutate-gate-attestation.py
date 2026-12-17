@@ -51,6 +51,7 @@ EN = "TestEnsayoDeRelease."
 PP = "TestSalidaDePuntaAPunta."
 PPR = "TestProbadaPr."
 JR = "TestJobsDelRun."
+BV = "TestBasesVerdes."
 PR = "TestPrDeRelease."
 TA = "TestTagApunta."
 EC = "TestEsperaCi."
@@ -959,6 +960,52 @@ MUTANTES = [
     ("publish: resultado para ops", "un publish salteado por cancelación se registra como fallo",
      [("            failure:* | *:failure) ESTADO_JOB=failure ;;", "            failure:* | skipped:* | *:failure) ESTADO_JOB=failure ;;")],
      [RO + "test_tabla_de_resultados_AC_074_11"], "publish"),
+    # --- la base por celda de un push (AC-074.9)
+    ("bases-verdes", "un job skipped cuenta como base",
+     [('            if status == "completed" and j.get("conclusion") == "success":\n                verdes.add(nombre)', '            if status == "completed" and j.get("conclusion") in ("success", "skipped"):\n                verdes.add(nombre)')],
+     [BV + "test_un_job_skipped_no_es_base_AC_074_9"]),
+    ("bases-verdes", "cualquier conclusión que no sea failure cuenta como base",
+     [('            if status == "completed" and j.get("conclusion") == "success":\n                verdes.add(nombre)', '            if j.get("conclusion") != "failure":\n                verdes.add(nombre)')],
+     [BV + "test_un_job_skipped_no_es_base_AC_074_9", BV + "test_un_job_sin_terminar_no_es_base_AC_074_9"]),
+    ("bases-verdes", "se leen todos los intentos y no el último",
+     [('jobs?filter=latest" % (repo, ultimo["id"])', 'jobs?filter=all" % (repo, ultimo["id"])')],
+     [BV + "test_lee_solo_el_ultimo_intento_filter_latest_AC_074_9"]),
+    ("bases-verdes", "se exige el run entero en success",
+     [('            ultimo = max(cand, key=lambda r: r["run_number"])\n', '            ultimo = max(cand, key=lambda r: r["run_number"])\n            if ultimo.get("conclusion") != "success":\n                continue\n')],
+     [BV + "test_el_run_en_failure_con_el_job_en_success_si_es_base_AC_074_9"]),
+    ("bases-verdes", "se toma el primer run y no el de mayor run_number",
+     [('            ultimo = max(cand, key=lambda r: r["run_number"])\n', '            ultimo = cand[0]\n')],
+     [BV + "test_toma_el_run_de_mayor_run_number_AC_074_9"]),
+    ("bases-verdes", "cuenta un run de otra rama",
+     [('                if r.get("event") == "push" and r.get("head_branch") == "master" and r.get("head_sha") == s:\n', '                if r.get("event") == "push" and r.get("head_sha") == s:\n')],
+     [BV + "test_un_run_de_otra_rama_o_evento_no_cuenta_AC_074_9"]),
+    ("bases-verdes", "cuenta un run de otro evento",
+     [('                if r.get("event") == "push" and r.get("head_branch") == "master" and r.get("head_sha") == s:\n', '                if r.get("head_branch") == "master" and r.get("head_sha") == s:\n')],
+     [BV + "test_un_run_de_otra_rama_o_evento_no_cuenta_AC_074_9"]),
+    ("bases-verdes", "sigue leyendo con las ocho celdas ya resueltas",
+     [("            if len(base) == len(CELDAS):\n                break\n", "")],
+     [BV + "test_corta_al_tener_las_ocho_AC_074_9"]),
+    ("bases-verdes", "el tope de ancestros se pasa",
+     [("if not a.shas or len(a.shas) > TOPE_ANCESTROS:", "if not a.shas:")],
+     [BV + "test_tope_de_treinta_ancestros_AC_074_9"]),
+    ("bases-verdes", "un ancestro sin run corta la búsqueda",
+     [("            if not cand:\n                continue\n            ultimo = max", "            if not cand:\n                break\n            ultimo = max")],
+     [BV + "test_un_ancestro_sin_run_se_salta_AC_074_9"]),
+    ("bases-verdes", "una celda repetida en el run es base",
+     [("    return {c for c in verdes if nombres.count(c) == 1}", "    return verdes")],
+     [BV + "test_una_celda_repetida_en_el_run_no_es_base_AC_074_9"]),
+    ("bases-verdes", "se acepta un job de otro commit",
+     [('        if s != hs:\n', '        if False:\n')],
+     [BV + "test_un_job_de_otro_commit_es_error_AC_074_9"]),
+    ("bases-verdes", "la base es el ancestro más viejo y no el más nuevo",
+     [("                base.setdefault(c, s)", "                base[c] = s")],
+     [BV + "test_la_base_es_distinta_por_celda_AC_074_9"]),
+    ("bases-verdes", "una API ilegible da «sin base»",
+     [('    except LecturaRota as e:\n        raise ErrorInterno("la API no se pudo leer: %s" % e)\n    return "".join("%s\\t%s\\n"', '    except LecturaRota as e:\n        pass\n    return "".join("%s\\t%s\\n"')],
+     [BV + "test_api_ilegible_es_error_sin_salida_AC_074_9"]),
+    ("bases-verdes", "un argumento que no es un sha llega a la API",
+     [("    if not all(RX_SHA_MIN.fullmatch(s) for s in a.shas):", "    if False:")],
+     [BV + "test_un_sha_mal_formado_es_uso_incorrecto_AC_074_9"]),
 ]
 
 
