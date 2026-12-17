@@ -10,31 +10,41 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
 - `.github/local-gate.json` lo escribe `gate.sh` y nadie más. Verificador: `bash scripts/test-attestation.sh`.
   Cómo se atesta por celda: «La atestación por celda» más abajo.
 
-## El CI en sombra (REQ-074)
+## El CI por celda (REQ-074)
 
-- `ci.yml` calcula, **sin decidir nada**, qué habría exigido el esquema por celda: el paso `celdas` de `changes`,
-  el job `lints`, el job `windows-cross` y el job `gate-final` (`gate-final.py veredicto`, no requerido). Ningún `if:`
-  ni check requerido los lee: los siete jobs de hoy conservan sus `needs`, y un job nuevo no puede ser dependencia de
-  ellos. Lo único que decide es el paso `atestadas` de `changes` (abajo).
+- `ci.yml` decide qué corre y qué exige por celda: el paso `celdas` de `changes` publica las 8 celdas, `filtro`, `release`,
+  `ios-en-runner` y `toca-atestacion`, y el `if:` de cada job requerido es `!cancelled() && needs.changes.outputs.<celda>
+  != 'false'` (D95): el valor vacío de una salida (un `changes` caído) hace CORRER el job, sólo un `false` explícito lo
+  saltea, y un job no necesario queda `skipped`, nunca ausente. `build` y `cpp-tests-macos` suman `atestada-<celda> !=
+  'true'`; `ios` suma `ios-en-runner != 'false'` (`changes` lo pone en `false` sólo en un `pull_request` con el filtro
+  `decidido`: ahí `ios` no corre en el runner y queda pendiente, D10). `lints` corre siempre y `gate-final` bloquea.
+- El paso `celdas` NO lleva `continue-on-error` (D96): si no decide, `changes` falla, todo corre y `gate-final` queda rojo.
+  Que el filtro no pueda decidir (base inalcanzable, salida inválida) no es un paso fallido: da las 8 en `true` (`todas`).
+- `gate-final.py veredicto` sale 1 si el veredicto bloquea (D99): una celda exigible que falta, cualquier celda que corrió y
+  terminó en `failure` o `cancelled` (también `ios`, `cpp-tests-macos` y `windows-cross`; sólo las dos primeras son
+  pendibles y en un release ninguna), `changes` distinto de `success`, o una cabeza de otro repo cuyo diff toca
+  `.github/local-gate.json` (`toca-atestacion` distinto de `false`, vacío incluido: D82). Recibe `REPO_ID` y `HEAD_REPO_ID`
+  por `env:` y consulta la atestación sólo si son dos ids numéricos iguales (nulo o vacío es ajena).
 - `atestadas` corre `python3 -I scripts/gate-attestation.py verificar <celda>` por `build`, `cpp-tests-macos` e `ios` y
   publica `atestada-<celda>`: `true` sólo si salió 0 (y nada más de lo que imprime cuenta). Sólo consulta si el evento es
   `pull_request`, la cabeza del PR es de este repo (`github.event.pull_request.head.repo.id` contra `github.repository_id`,
-  ambos por `env:`; nulo, vacío o no numérico es ajena) y la salida `filtro` de `celdas` es `decidido`; si no, las tres son
-  `false` y el script ni corre. El `if:` de esos tres jobs lo lee: atestado = `skipped`, sin runner. Con `continue-on-error`
-  y techo de 1 min; un output ausente es «el job corre». `gate-final` lo lee para explicar el `skipped` (sólo en
-  pull_request y sólo en esas tres celdas); un `success` siempre corrió de verdad. Se prueba corriendo SU `run:`
-  (`TestCiAtestadas`). `verificar` y el paso `filter` imprimen datos del PR (el `local-gate.json`, los nombres de
-  archivo): el runner lee `::` al inicio de línea y `##[` en cualquier parte como comandos, así que lo de `verificar` va a
-  un archivo y al log sólo pasa por una lista blanca con prefijo `> `, y lo de `filter` por un prefijo `> `; se prueba con
-  el `run:` real y venenos.
+  ambos por `env:`; nulo, vacío o no numérico es ajena) y la salida `filtro` de `celdas` es `decidido` (con `guarda` no);
+  si no, las tres son `false` y el script ni corre. El `if:` de `build` y `cpp-tests-macos` lo lee: atestado = `skipped`,
+  sin runner. Con `continue-on-error` y techo de 1 min; un output ausente es «el job corre». `gate-final` lo lee para
+  explicar el `skipped`; un `success` siempre corrió de verdad. Se prueba corriendo SU `run:` (`TestCiAtestadas`).
+  `verificar` imprime datos del PR (el `local-gate.json`, los pins): el runner lee `::` al inicio de línea y `##[` en
+  cualquier parte como comandos, así que va a un archivo y al log sólo pasa por una lista blanca con prefijo `> `.
 - La guarda de `celdas` vive **en el YAML**, no en Python: base o cabeza que no son sha, sin merge-base, o un diff
-  (merge-base contra HEAD, `--no-renames -z`) que toca `affected-gates.py` o `gate-final.py` → las 8 celdas en
-  `true`, `filtro=guarda`, sin ejecutar ninguno de los dos. Todo lo demás pasa por un archivo temporal y se valida
-  entero (las 10 líneas, en orden) antes de tocar `$GITHUB_OUTPUT`; cualquier duda es `filtro=invalido`.
-- `lints` corre siempre (sin `needs`, `if` ni `continue-on-error`): lo de `gate_guardrails`, lo de `cpp-tests` que es
-  lint o test de un script, y los tests y mutantes de los scripts del gate. Las únicas excepciones de `cpp-tests`
-  son la suite, el bloque de 32 bits y `check-time-dependence.sh`; la de `gate_guardrails` es
-  `check-no-ui-in-library.sh` (Gradle, JDK, SDK y NDK: vive en `build`). Lo exige `test-gate-final.py` (AC-074.14).
+  (merge-base contra HEAD, `--no-renames -z`) que toca `affected-gates.py`, `gate-final.py` o `gate-attestation.py` → las
+  8 celdas en `true`, `filtro=guarda`, `ios-en-runner=true`, sin ejecutar ninguno y sin consultar la atestación (un PR de
+  un fork que toca la guarda es mergeable). Todo lo demás pasa por un archivo temporal y se valida entero (las 10 líneas,
+  en orden) antes de tocar `$GITHUB_OUTPUT`, donde se agregan junto a `ios-en-runner` y `toca-atestacion`; cualquier duda
+  es `filtro=invalido`. `toca-atestacion` es `true` si el diff toca `.github/local-gate.json` o no se pudo leer.
+- `lints` corre siempre (sin `needs`, `if` ni `continue-on-error`): lo de `gate_guardrails`, los lints y tests de scripts
+  y los tests y mutantes de los scripts del gate. `cpp-tests` ya no los copia (D102): le quedan la suite, el bloque de 32
+  bits, `check-time-dependence.sh` (necesita la suite compilada) y el self-test del diff del artefacto. La excepción de
+  `gate_guardrails` es `check-no-ui-in-library.sh` (Gradle, JDK, SDK y NDK: vive en `build`). Lo exige `test-gate-final.py`
+  (AC-074.14).
 - Lo que decide o informa (`affected-gates.py`, `gate-final.py`, `gate-attestation.py verificar`) corre con `python3 -I`:
   un `glob.py` o `json.py` agregado en scripts/ por el PR tapa la stdlib y la guarda no lo ve. `gate-final.py` también
   lanza el verificador con `-I`. El sha de `actions/checkout` vive sólo en `ci.yml`; tests y mutantes lo leen de ahí.
@@ -48,8 +58,8 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   como clave propia). `with:` no vale para `script`, `args`, `entrypoint`, `command`, `cmd`, `run` ni `shell`;
   ninguna expresión en `shell:` ni en `BASH_ENV`/`ENV` y afines, ni bajo `env:`. Lo que cae dentro de un escalar
   (`run: |`, continuaciones, comentarios incluidos) es texto del `run:` y sólo admite `github.event_name` y
-  `github.sha`. El paso `filter` de `changes` en `ci.yml` es la única excepción, y sólo para tres expresiones
-  (`github.event.pull_request.{base,head}.sha` y `github.event.before`). Es un recorrido por indentación con una
+  `github.sha`. La excepción del paso `filter` de `changes` (tres expresiones) sigue declarada aunque el paso ya no
+  exista en `ci.yml`. Es un recorrido por indentación con una
   pila de claves, no un parser de YAML, y lo que no entiende es rojo: anclas, alias, `<<:`, claves entre comillas,
   un `$`/`{` armado por escape o continuación de línea, y U+2028, U+2029 y U+0085.
 
