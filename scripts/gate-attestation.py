@@ -1301,9 +1301,9 @@ def _verdes_de_run(jobs, s):
         if not isinstance(j, dict):
             raise LecturaRota("un job de la API no es un objeto")
         nombre, status, hs = j.get("name"), j.get("status"), j.get("head_sha")
-        if not all(isinstance(x, str) and x for x in (nombre, status, hs)):
+        if not all(isinstance(x, str) and x for x in (hs, nombre, status)):
             raise LecturaRota("un job de la API no trae name, status o head_sha")
-        if hs != s:
+        if s != hs:
             raise LecturaRota("el job %s es del commit %s y no de %s" % (_seguro(nombre, 40), _seguro(hs, 12), s[:12]))
         if nombre in CELDAS:
             nombres.append(nombre)
@@ -1330,14 +1330,14 @@ def cmd_bases_verdes(a):
             for r in runs:
                 if not isinstance(r, dict):
                     raise LecturaRota("un run de la API no es un objeto")
-                if r.get("head_sha") == s and r.get("event") == "push" and r.get("head_branch") == "master":
+                if r.get("event") == "push" and r.get("head_branch") == "master" and r.get("head_sha") == s:
                     if not all(isinstance(r.get(k), int) and not isinstance(r.get(k), bool) for k in ("id", "run_number")):
                         raise LecturaRota("un run de la API no trae id y run_number")
                     cand.append(r)
             if not cand:
                 continue
-            run = max(cand, key=lambda r: r["run_number"])
-            jobs = _paginar("repos/%s/actions/runs/%d/jobs?filter=latest" % (repo, run["id"]), "jobs")
+            ultimo = max(cand, key=lambda r: r["run_number"])
+            jobs = _paginar("repos/%s/actions/runs/%d/jobs?filter=latest" % (repo, ultimo["id"]), "jobs")
             for c in sorted(_verdes_de_run(jobs, s)):
                 base.setdefault(c, s)
     except LecturaRota as e:
