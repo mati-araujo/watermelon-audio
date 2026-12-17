@@ -54,7 +54,7 @@ def _afectadas_de(afectadas):
 
 
 def caso(res=None, afectadas=None, atestadas=(), att=None, evento="pull_request", changes="success",
-         filtro="decidido", release="false", ajenas=(), propia=True, toca="false", ios_en_runner=None, **por_celda):
+         filtro="decidido", release="false", ajenas=(), propia=True, toca="false", ios_en_runner=None, bases=None, **por_celda):
     """Corre el núcleo con todo en success y todas afectadas, salvo lo que se pida."""
     resultados = {c: "success" for c in OCHO}
     resultados.update(res or {})
@@ -66,6 +66,7 @@ def caso(res=None, afectadas=None, atestadas=(), att=None, evento="pull_request"
     if ios_en_runner is not None:
         salidas["ios-en-runner"] = ios_en_runner
     salidas.update({"atestada-" + c: "true" for c in atestadas})
+    salidas.update({"base-" + c: v for c, v in (bases or {}).items()})
     return GF.evaluar(changes, salidas, resultados, att or {}, evento, ajenas, cabeza_propia=propia)
 
 
@@ -84,6 +85,10 @@ log = os.environ.get("FAKE_LOG")
 if log:
     with open(log, "a") as f:
         f.write(" ".join(sys.argv[1:]) + "\\n")
+if sys.argv[1] == "bases-verdes":
+    rc, out = json.loads(os.environ.get("FAKE_BASES", "[3, \"\"]"))
+    sys.stdout.write(out)
+    sys.exit(rc)
 if sys.argv[1] == "probada-pr":
     jl = os.environ.get("FAKE_JOBS_LOG")
     if jl:
@@ -108,11 +113,11 @@ class Entorno(unittest.TestCase):
             f.write(FALSO)
         self.log = os.path.join(self.tmp, "llamadas.log")
 
-    def correr(self, args, env=None, script=None):
+    def correr(self, args, env=None, script=None, cwd=None):
         e = {k: v for k, v in os.environ.items() if k not in ("NEEDS_JSON", "EVENTO", "REPO_ID", "HEAD_REPO_ID")}
         e.update(PYTHONDONTWRITEBYTECODE="1", FAKE_LOG=self.log)
         e.update(env or {})
-        p = subprocess.run([sys.executable, script or self.script] + args, env=e,
+        p = subprocess.run([sys.executable, script or self.script] + args, env=e, cwd=cwd,
                            capture_output=True, timeout=120)
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
@@ -715,8 +720,10 @@ class TestTabla(unittest.TestCase):
             if f["estado"] == "no-afectada":
                 self.assertFalse(afectada, msg)
                 self.assertIn(res, ("success", "skipped"), msg)
-            if not afectada and res in ("success", "skipped"):
+            if not afectada and res in ("success", "skipped") and not (evento == "push" and res == "skipped"):
                 self.assertEqual(f["estado"], "no-afectada", msg)
+            if not afectada and evento == "push" and res == "skipped":  # AC-074.8: sin base legible no es probada
+                self.assertEqual(f["estado"], "no se sabe", msg)
             if f["estado"] in ("pendiente", "falta"):
                 self.assertIn("otro run: no se sabe", f["motivo"], msg)
             # Ningún motivo afirma una corrida que el job no hizo (lo negado, «no corrió», no cuenta).
@@ -1093,6 +1100,387 @@ class TestCeldas(unittest.TestCase):
         self.assertEqual(tuple(OCHO), tuple(m.CELDAS))
 
 
+class TestPendientesPush(unittest.TestCase):
+    """AC-074.8: el resumen de un push nombra cada celda no probada; una no afectada cuenta como corrida en su base."""
+    BASE = "ab" * 20
+
+    def push(self, res=None, afectadas=("lints",), bases=None, **kw):
+        res = dict({c: "skipped" for c in OCHO if c not in afectadas}, **(res or {}))
+        bases = {c: self.BASE for c in OCHO if c not in afectadas} if bases is None else bases
+        return caso(res, afectadas=list(afectadas), evento="push", bases=bases, **kw)
+
+    def test_una_no_afectada_cuenta_como_corrida_en_su_base_AC_074_8(self):
+        # AC-074.8. Bug: dejarla `no-afectada` (nada dice quién la probó) o, peor, bloquear un push de prosa.
+        ev = self.push()
+        for c in OCHO[1:]:
+            f = celda(ev, c)
+            self.assertEqual((f["estado"], f["bloquea"]), ("corrida", False), c)
+            self.assertIn(self.BASE[:12], f["motivo"])
+        self.assertFalse(ev["bloquea"])
+        md = GF.resumen(ev, "push")
+        self.assertIn("Ninguna: cada celda corrió en este run o en su base", md)
+        self.assertIn(self.BASE[:12], md)
+
+    def test_una_no_afectada_sin_base_legible_no_se_sabe_y_bloquea_AC_074_8(self):
+        # AC-074.8. Bug: darla por probada sin una base (vacía, mal formada, ausente): «nunca probada».
+        for base in ("", "HEAD", "ab" * 19, "AB" * 20, "ab" * 20 + "\n;"):
+            ev = self.push(bases={"ios": base})
+            f = celda(ev, "ios")
+            self.assertEqual((f["estado"], f["bloquea"]), ("no se sabe", True), base)
+            self.assertTrue(ev["bloquea"])
+        ev = self.push(bases={})
+        self.assertTrue(all(celda(ev, c)["estado"] == "no se sabe" for c in OCHO[1:]))
+
+    def test_el_resumen_de_un_push_nombra_cada_celda_no_probada_AC_074_8(self):
+        # AC-074.8. Bug: un resumen de push que dice `pass` (o calla) para una celda afectada que no corrió.
+        ev = self.push(res={"build": "skipped", "ios": "failure"}, afectadas=("lints", "build", "ios"), bases={})
+        md = GF.resumen(ev, "push")
+        seccion = md.split("### Celdas no probadas (push a master)")[1]
+        self.assertIn("- build: falta", seccion)
+        self.assertIn("- ios: fallo", seccion)
+        self.assertNotIn("Ninguna", seccion)
+        self.assertEqual(celda(ev, "build")["estado"], "falta")
+        self.assertTrue(ev["bloquea"])
+
+    def test_una_afectada_que_corrio_en_este_run_es_corrida_AC_074_8(self):
+        # AC-074.8. Bug: exigir además una base a la que corrió en este mismo run.
+        ev = self.push(res={"build": "success"}, afectadas=("lints", "build"), bases={c: self.BASE for c in OCHO if c not in ("lints", "build")})
+        self.assertEqual(celda(ev, "build")["estado"], "corrida")
+        self.assertFalse(ev["bloquea"])
+
+    def test_sin_filtro_decidido_dice_que_no_se_sabe_y_no_hay_probada_AC_074_8(self):
+        # AC-074.8. Bug: con la API ilegible (filtro indeterminado) mostrar las celdas salteadas como probadas en otra base,
+        # aun con una `base-*` residual en las salidas.
+        ev = caso({"build": "skipped", "ios": "skipped"}, filtro="indeterminado", release="true", evento="push",
+                  bases={c: self.BASE for c in OCHO})
+        for c in ("build", "ios"):
+            self.assertNotEqual(celda(ev, c)["estado"], "corrida", c)
+            self.assertTrue(celda(ev, c)["bloquea"], c)
+        md = GF.resumen(ev, "push")
+        self.assertIn("ninguna celda cuenta como probada en otro run (no se sabe)", md)
+        self.assertIn("- build: falta", md)
+
+    def test_en_un_pr_no_se_consulta_la_base_AC_074_8(self):
+        # AC-074.8. Bug: contar como corrida a una no afectada de un PR por una `base-*` que el PR no tiene que traer.
+        ev = caso({c: "skipped" for c in OCHO[1:]}, afectadas=[], evento="pull_request", bases={c: self.BASE for c in OCHO})
+        for c in OCHO[1:]:
+            f = celda(ev, c)
+            self.assertEqual(f["estado"], "no-afectada", c)
+            self.assertNotIn(self.BASE[:12], f["motivo"])
+        self.assertNotIn("Celdas no probadas", GF.resumen(ev, "pull_request"))
+
+    def test_el_resumen_de_un_push_sale_por_el_veredicto_AC_074_8(self):
+        # AC-074.8, de punta a punta: NEEDS_JSON de un push con las bases en las salidas de `changes`.
+        needs = {"changes": {"result": "success", "outputs": dict(
+            {c: ("true" if c == "lints" else "false") for c in OCHO}, filtro="decidido", release="false",
+            **{"base-" + c: self.BASE for c in OCHO[1:]})}}
+        for c in OCHO:
+            needs[c] = {"result": "success" if c == "lints" else "skipped"}
+        tmp = tempfile.mkdtemp(prefix="wma-test-pp.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        e = dict(os.environ, NEEDS_JSON=json.dumps(needs), EVENTO="push", PYTHONDONTWRITEBYTECODE="1")
+        p = subprocess.run([sys.executable, SCRIPT, "veredicto"], env=e, capture_output=True, timeout=120)
+        out = p.stdout.decode()
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertIn("Veredicto: pasa", out)
+        self.assertIn("Ninguna: cada celda corrió en este run o en su base", out)
+        self.assertIn(self.BASE[:12], out)
+
+
+# --- salidas-push (AC-074.9) --------------------------------------------------------------
+
+FALSO_FILTRO = """\
+import json, os, sys
+log = os.environ.get("FAKE_LOG")
+if log:
+    with open(log, "a") as f:
+        f.write("filtro " + " ".join(sys.argv[1:]) + "\\n")
+base = sys.argv[sys.argv.index("--base") + 1]
+rc, out = json.loads(os.environ["FAKE_FILTRO"]).get(base, [3, ""])
+sys.stdout.write(out)
+sys.exit(rc)
+"""
+GUARDAS = ("scripts/affected-gates.py", "scripts/gate-final.py", "scripts/gate-attestation.py")
+LINEAS_BASE = ["base-" + c for c in OCHO]
+
+
+class TestSalidasPush(Entorno):
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        with open(os.path.join(self.tmp, "affected-gates.py"), "w") as f:
+            f.write(FALSO_FILTRO)
+        self.git("init", "-q", "-b", "master")
+        self.git("config", "user.email", "t@t")
+        self.git("config", "user.name", "t")
+        self.git("config", "commit.gpgsign", "false")
+        self.n = 0
+
+    def git(self, *a):
+        p = subprocess.run(["git"] + list(a), cwd=self.repo, capture_output=True, text=True,
+                           env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.strip()
+
+    def commit(self, archivos=None, borrar=()):
+        self.n += 1
+        for ruta, c in dict({"docs/n%d.md" % self.n: "x\n"}, **(archivos or {})).items():
+            full = os.path.join(self.repo, ruta)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as f:
+                f.write(c)
+        for r in borrar:
+            self.git("rm", "-q", "--", r)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "c%d" % self.n)
+        return self.git("rev-parse", "HEAD")
+
+    def cadena(self, n):
+        """n commits sin guarda; la lista va del más viejo al más nuevo (el último es HEAD)."""
+        return [self.commit() for _ in range(n)]
+
+    def tsv(self, **bases):
+        return "".join("%s\t%s\n" % (c, bases.get(c.replace("-", "_")) or "-") for c in OCHO)
+
+    def push(self, bases=None, filtros=None, rc_bases=0, texto_bases=None):
+        res = os.path.join(self.tmp, "resumen.md")
+        open(res, "w").close()
+        env = {"FAKE_BASES": json.dumps([rc_bases, self.tsv(**(bases or {})) if texto_bases is None else texto_bases]),
+               "FAKE_FILTRO": json.dumps({b: list(v) for b, v in (filtros or {}).items()})}
+        rc, out, err = self.correr(["salidas-push", "--resumen", res], env=env, cwd=self.repo)
+        return rc, out, leer(res), err
+
+    def lineas(self, out):
+        ls = out.splitlines()
+        self.assertEqual([l.split("=")[0] for l in ls], OCHO + ["filtro", "release"] + LINEAS_BASE, out)
+        return parsear(out)
+
+    def ok(self, **kw):
+        rc, out, res, err = self.push(**kw)
+        self.assertEqual(rc, 0, err)
+        return self.lineas(out), res
+
+    def todas(self, d, filtro):
+        self.assertEqual({c: d[c] for c in OCHO}, {c: "true" for c in OCHO})
+        self.assertEqual((d["filtro"], d["release"]), (filtro, "true"))
+        self.assertEqual({d[b] for b in LINEAS_BASE}, {""})
+
+    def llamadas_filtro(self):
+        return [l for l in self.llamadas() if l.startswith("filtro ")]
+
+    def llamadas_api(self):
+        return [l for l in self.llamadas() if l.startswith("bases-verdes")]
+
+    def test_la_base_es_distinta_por_celda_AC_074_9(self):
+        # AC-074.9: cada celda se mide contra SU base. Bug: una sola base para todas (HEAD^, «el push anterior»): build se
+        # daría por no afectada porque el último commit no toca nada, y su último verde es dos commits atrás.
+        c0, c1, c2, _ = self.cadena(4)
+        d, res = self.ok(bases={"lints": c2, "cpp_tests": c2, "cpp_tests_asan": c2, "cpp_tests_tsan": c2, "windows_cross": c2,
+                                "build": c1, "cpp_tests_macos": c0, "ios": c0},
+                         filtros={c2: (0, filtro_json(("lints",))), c1: (0, filtro_json(("lints", "build"))),
+                                  c0: (0, filtro_json(("lints",)))})
+        self.assertEqual({c: d[c] for c in OCHO}, {"lints": "true", "cpp-tests": "false", "cpp-tests-asan": "false",
+                                                   "cpp-tests-tsan": "false", "build": "true", "windows-cross": "false",
+                                                   "cpp-tests-macos": "false", "ios": "false"})
+        self.assertEqual((d["filtro"], d["release"]), ("decidido", "false"))
+        self.assertEqual((d["base-build"], d["base-ios"], d["base-lints"]), (c1, c0, c2))
+        self.assertEqual(sorted(l.split()[2] for l in self.llamadas_filtro()), sorted([c0, c1, c2]))
+        self.assertTrue(all(l.endswith("--head HEAD --formato json") for l in self.llamadas_filtro()), self.llamadas())
+        self.assertIn("| build | sí | %s |" % c1[:12], res)
+
+    def test_los_ancestros_son_first_parent_y_sin_el_propio_head_AC_074_9(self):
+        # AC-074.9. Bug: incluir al propio HEAD (su run no existe todavía) o seguir ambos padres de un merge.
+        self.cadena(3)
+        self.git("checkout", "-q", "-b", "lateral")
+        lateral = self.commit()
+        self.git("checkout", "-q", "master")
+        self.commit()
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "lateral")
+        merge = self.git("rev-parse", "HEAD")
+        self.cadena(3)
+        self.ok()
+        (llamada,) = self.llamadas_api()
+        pasados = llamada.split()[1:]
+        self.assertEqual(pasados, self.git("rev-list", "--first-parent", "HEAD^").split())
+        self.assertIn(merge, pasados)
+        self.assertNotIn(self.git("rev-parse", "HEAD"), pasados)
+        self.assertNotIn(lateral, pasados)
+
+    def test_el_tope_de_ancestros_es_30_AC_074_9(self):
+        # AC-074.9. Bug: sin tope (o con otro), una historia larga sin verde lee cientos de runs.
+        self.cadena(40)
+        self.ok()
+        (llamada,) = self.llamadas_api()
+        pasados = llamada.split()[1:]
+        self.assertEqual(pasados, self.git("rev-list", "--first-parent", "--max-count=30", "HEAD^").split())
+        self.assertEqual(len(pasados), 30)
+
+    def test_una_celda_sin_base_en_el_tope_corre_AC_074_9(self):
+        # AC-074.9 (D97). Bug: una celda sin ancestro verde tomada por «no afectada» (ninguna base que la contradiga).
+        c0, c1, _ = self.cadena(3)
+        d, res = self.ok(bases={c: c1 for c in ("lints", "cpp_tests", "cpp_tests_asan", "cpp_tests_tsan", "windows_cross",
+                                                "build", "cpp_tests_macos")},
+                         filtros={c1: (0, filtro_json(("lints",)))})
+        self.assertEqual({c: d[c] for c in OCHO if c != "ios"}, {c: ("true" if c == "lints" else "false") for c in OCHO if c != "ios"})
+        self.assertEqual((d["ios"], d["base-ios"], d["filtro"]), ("true", "", "decidido"))
+        self.assertIn("| ios | sí | sin run verde en el tope: corre |", res)
+
+    def test_sin_ninguna_base_corren_las_ocho_y_ni_se_pregunta_al_filtro_AC_074_9(self):
+        # AC-074.9. Bug: decidir `false` con un filtro vacío cuando no hay ninguna base.
+        self.cadena(3)
+        d, _ = self.ok()
+        self.assertEqual({c: d[c] for c in OCHO}, {c: "true" for c in OCHO})
+        self.assertEqual((d["filtro"], d["release"]), ("decidido", "true"))
+        self.assertEqual(self.llamadas_filtro(), [])
+
+    def test_release_es_el_or_de_las_bases_AC_074_9(self):
+        # AC-074.9. Bug: tomar el `release` de una sola base (la primera o la de HEAD^).
+        c0, c1, c2, _ = self.cadena(4)
+        for rel_nuevo, rel_viejo in ((False, True), (True, False), (False, False)):
+            d, _ = self.ok(bases={"lints": c2, "build": c0},
+                           filtros={c2: (0, filtro_json(("lints",), release=rel_nuevo)),
+                                    c0: (0, filtro_json(("lints",), release=rel_viejo))})
+            self.assertEqual(d["release"], "true" if (rel_nuevo or rel_viejo) else "false", (rel_nuevo, rel_viejo))
+
+    def test_un_push_de_release_corre_las_ocho_con_el_filtro_real_AC_074_9(self):
+        # AC-074.9. Bug: un release cuyo diff contra HEAD^ parece vacío para una celda. Filtro real, repo real.
+        shutil.copy(os.path.join(AQUI, "affected-gates.py"), os.path.join(self.tmp, "affected-gates.py"))
+        self.commit({"gradle.properties": "version=1.0.0\n"})
+        c1 = self.commit({"docs/a.md": "x\n"})
+        self.commit({"gradle.properties": "version=1.1.0\n"})
+        d, _ = self.ok(bases={c: c1 for c in ("lints", "cpp_tests", "cpp_tests_asan", "cpp_tests_tsan", "windows_cross",
+                                              "build", "cpp_tests_macos", "ios")})
+        self.assertEqual({c: d[c] for c in OCHO}, {c: "true" for c in OCHO})
+        self.assertEqual((d["filtro"], d["release"]), ("decidido", "true"))
+
+    def test_el_filtro_real_decide_por_base_AC_074_9(self):
+        # AC-074.9. Mismo filtro real: un .kt viejo no afecta cpp-tests; sí afecta a build y ios (base anterior al .kt).
+        shutil.copy(os.path.join(AQUI, "affected-gates.py"), os.path.join(self.tmp, "affected-gates.py"))
+        c0 = self.commit({"README.md": "x\n"})
+        self.commit({"audio/src/commonMain/kotlin/A.kt": "x\n"})
+        c2 = self.commit({"docs/a.md": "x\n"})
+        self.commit({"docs/b.md": "x\n"})
+        d, _ = self.ok(bases={"lints": c2, "cpp_tests": c2, "cpp_tests_asan": c2, "cpp_tests_tsan": c2, "windows_cross": c2,
+                              "build": c0, "cpp_tests_macos": c2, "ios": c0})
+        self.assertEqual((d["build"], d["ios"], d["cpp-tests"], d["lints"]), ("true", "true", "false", "true"))
+        self.assertEqual((d["filtro"], d["release"]), ("decidido", "false"))
+
+    def test_la_guarda_en_head_menos_head_corre_las_ocho_sin_api_ni_filtro_AC_074_9(self):
+        # AC-074.9 (D97). Bug: usar el código que el propio push cambió para decidir la base; o consultar antes de la guarda.
+        for ruta in GUARDAS:
+            self.cadena(2)
+            self.commit({ruta: "# cambio\n"})
+            if os.path.exists(self.log):
+                os.remove(self.log)
+            rc, out, res, err = self.push()
+            self.assertEqual(rc, 0, err)
+            self.todas(self.lineas(out), "guarda")
+            self.assertEqual(self.llamadas(), [], ruta)
+            self.assertIn("corren todas", res)
+
+    def test_la_guarda_tambien_vale_por_un_borrado_AC_074_9(self):
+        # AC-074.9. Bug: mirar sólo archivos agregados o modificados.
+        self.commit({"scripts/gate-final.py": "x\n"})
+        self.commit(borrar=["scripts/gate-final.py"])
+        rc, out, _, err = self.push()
+        self.assertEqual(rc, 0, err)
+        self.todas(self.lineas(out), "guarda")
+        self.assertEqual(self.llamadas(), [])
+
+    def test_la_guarda_tambien_vale_por_un_renombre_AC_074_9(self):
+        # AC-074.9. Bug: con detección de renombres, mover el script de la guarda lista sólo el nombre nuevo y la guarda no lo ve.
+        self.commit({"scripts/gate-attestation.py": "# un script de la guarda con cuerpo suficiente\n" * 20})
+        self.git("mv", "scripts/gate-attestation.py", "docs/viejo.md")
+        self.git("commit", "-q", "-m", "mover")
+        rc, out, _, err = self.push()
+        self.assertEqual(rc, 0, err)
+        self.todas(self.lineas(out), "guarda")
+        self.assertEqual(self.llamadas(), [])
+
+    def test_la_guarda_en_el_rango_de_una_base_corre_las_ocho_AC_074_9(self):
+        # AC-074.9. Bug: evaluar la guarda sólo sobre HEAD^..HEAD: un script de la guarda cambiado entre la base y HEAD^
+        # decide con un filtro que la base no conocía.
+        c0 = self.commit()
+        c1 = self.commit({"scripts/affected-gates.py": "# nuevo\n"})
+        c2 = self.commit()
+        self.commit()
+        rc, out, res, err = self.push(bases={"lints": c2, "cpp_tests": c2, "cpp_tests_asan": c2, "cpp_tests_tsan": c2,
+                                             "windows_cross": c2, "build": c2, "cpp_tests_macos": c2, "ios": c0},
+                                      filtros={c2: (0, filtro_json(("lints",))), c0: (0, filtro_json(("lints",)))})
+        self.assertEqual(rc, 0, err)
+        self.todas(self.lineas(out), "guarda")
+        self.assertEqual(self.llamadas_filtro(), [])
+
+    def test_api_ilegible_corre_las_ocho_y_dice_no_se_sabe_AC_074_9(self):
+        # AC-074.9. Bug: tomar un error de la API por «sin base» (todas) sin decirlo, o por «no hay cambios».
+        self.cadena(3)
+        for kw in ({"rc_bases": 3}, {"rc_bases": 10}, {"texto_bases": ""}, {"texto_bases": "x\n"}):
+            rc, out, res, err = self.push(**kw)
+            self.assertEqual(rc, 0, err)
+            self.todas(self.lineas(out), "indeterminado")
+            self.assertIn("ninguna celda cuenta como probada en otro run (no se sabe)", res)
+            self.assertEqual(self.llamadas_filtro(), [])
+
+    def test_salida_invalida_de_bases_corre_las_ocho_AC_074_9(self):
+        # AC-074.9. Bug: creerle a una salida de la API sin validar: sha ajeno a los ancestros, no hex, celdas desordenadas.
+        self.commit()
+        self.git("checkout", "-q", "-b", "lateral")
+        lateral = self.commit()
+        self.git("checkout", "-q", "master")
+        c0, _, _ = self.cadena(3)
+        otra = "f" * 40
+        malas = [self.tsv(lints=otra), self.tsv(lints=lateral), self.tsv(lints="HEAD"), self.tsv(lints=c0.upper() + "x"),
+                 "".join(reversed(self.tsv(lints=c0).splitlines(True))), self.tsv(lints=c0) + "ios\t-\n",
+                 self.tsv(lints=c0).replace("\t", " ", 1)]
+        for texto in malas:
+            rc, out, _, err = self.push(texto_bases=texto, filtros={c0: (0, filtro_json(("lints",))),
+                                                                    lateral: (0, filtro_json(("lints",)))})
+            self.assertEqual(rc, 0, err)
+            self.todas(self.lineas(out), "indeterminado")
+
+    def test_un_filtro_que_no_decide_en_una_base_corre_las_ocho_AC_074_9(self):
+        # AC-074.9. Bug: dejar las celdas de las otras bases en false cuando el filtro de una no pudo decidir.
+        c0, c1, _, _ = self.cadena(4)
+        for resp in ((3, ""), (1, filtro_json()), (0, "no es json"), (0, "")):
+            d, _ = self.ok(bases=dict({c: c1 for c in ("lints", "cpp_tests", "cpp_tests_asan", "cpp_tests_tsan", "windows_cross",
+                                                       "cpp_tests_macos", "ios")}, build=c0),
+                           filtros={c1: (0, filtro_json(("lints",))), c0: resp})
+            self.assertEqual({c: d[c] for c in OCHO}, {c: "true" for c in OCHO}, resp)
+            self.assertNotEqual(d["filtro"], "decidido")
+            self.assertEqual(d["release"], "true")
+
+    def test_un_filtro_indeterminado_dice_indeterminado_AC_074_9(self):
+        # AC-074.9. El motivo del filtro pasa por el saneador: ningún `::` al inicio de línea llega al resumen.
+        c0, _ = self.cadena(2)
+        doc = json.dumps({"estado": "indeterminado", "motivo": "\n::error::x\n##[warning]y", "celdas": [], "release": False})
+        rc, out, res, err = self.push(bases={"lints": c0}, filtros={c0: (3, doc)})
+        self.assertEqual(rc, 0, err)
+        self.todas(self.lineas(out), "indeterminado")
+        for l in (out + res).splitlines():
+            self.assertFalse(l.startswith(("::", "##[")), l)
+
+    def test_sin_padre_corre_las_ocho_AC_074_9(self):
+        # AC-074.9. Bug: un primer commit (sin HEAD^) que da error propio o «ninguna celda».
+        self.commit()
+        rc, out, res, err = self.push()
+        self.assertEqual(rc, 0, err)
+        self.todas(self.lineas(out), "indeterminado")
+        self.assertIn("diff del push", res)
+
+    def test_el_vocabulario_de_la_salida_es_cerrado_AC_074_9(self):
+        # AC-074.9: a $GITHUB_OUTPUT sólo van literales, true/false y shas de 40 hexadecimales.
+        c0, c1, _ = self.cadena(3)
+        d, _ = self.ok(bases={"lints": c1, "build": c0}, filtros={c1: (0, filtro_json(("lints",))), c0: (0, filtro_json(("lints",)))})
+        for k, v in d.items():
+            if k in OCHO or k == "release":
+                self.assertIn(v, ("true", "false"), k)
+            elif k == "filtro":
+                self.assertIn(v, ("decidido", "indeterminado", "invalido", "guarda"), k)
+            else:
+                self.assertRegex(v, r"^([0-9a-f]{40})?$", k)
+
+
 # --- el workflow (ci.yml) ------------------------------------------------------------
 # GATE_FINAL_CI apunta a la copia que el corredor de mutantes muta. El YAML se lee con un parser de
 # indentación propio (sólo stdlib): jobs a 2 espacios, claves del job a 4, pasos a 6 con «- ».
@@ -1306,13 +1694,36 @@ class TestCiSombra(unittest.TestCase):
 
     def test_los_outputs_de_changes_son_las_celdas_filtro_release_ios_y_atestacion_AC_074_1(self):
         # AC-074.1: los `if` y gate-final leen esos outputs; uno sin cablear sería «vacío» (el job corre) para siempre.
-        for k in SALIDAS_CELDAS:
+        for k in SALIDAS_CELDAS + ["base-" + c for c in OCHO]:
             self.assertIn("      %s: ${{ steps.celdas.outputs.%s }}\n" % (k, k), self.texto, k)
 
+    def test_changes_pide_actions_read_y_contents_read_y_nada_mas_AC_074_9(self):
+        # AC-074.9. Bug: un `changes` sin `actions: read` (la API de runs da 403 y toda base queda «no se sabe»), o con un
+        # permiso de más (escritura, `pull-requests`, `packages`) en el job que corre código de cualquier PR.
+        antes = ci_antes_de_pasos(self.jobs["changes"])
+        k = [i for i, l in enumerate(antes) if re.match(r"^    permissions:\s*$", l)]
+        self.assertEqual(len(k), 1, antes)
+        bloque = []
+        for l in antes[k[0] + 1:]:
+            if not re.match(r"^      \S", l):
+                break
+            bloque.append(l.strip())
+        self.assertEqual(sorted(bloque), ["actions: read", "contents: read"])
+        for j, ls in self.jobs.items():
+            self.assertNotIn("actions:", "\n".join(l for l in ls if not l.lstrip().startswith("#") and j != "changes"), j)
+
+    def test_el_paso_celdas_lleva_el_token_solo_en_un_push_AC_074_9(self):
+        # AC-074.9. Bug: el token en el entorno de un PR (código del PR), o sin token (gh da 401 y todo es «no se sabe»).
+        paso = paso_por(self.pasos["changes"], id="celdas")
+        self.assertIn("          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}\n", "\n".join(paso) + "\n")
+        self.assertNotIn("secrets.", "\n".join(paso))
+
     def test_ningun_job_nuevo_sube_permisos_AC_074_8(self):
-        # AC-074.8: el token sigue siendo contents: read; ningún job declara `permissions` propio.
+        # AC-074.8: el token sigue siendo contents: read; sólo `changes` declara `permissions` propio (AC-074.9).
         self.assertIn("\npermissions:\n  contents: read\n", self.texto)
         for j, ls in self.jobs.items():
+            if j == "changes":
+                continue
             self.assertIsNone(v_job(ls, "permissions"), j)
             self.assertNotIn("\n    permissions:", "\n".join(ls))
         self.assertNotIn("pull_request_target", re.sub(r"(?m)^\s*#.*$", "", self.texto))
@@ -1331,6 +1742,24 @@ class TestCiSombra(unittest.TestCase):
                     self.assertIn("persist-credentials: false", "\n".join(p), j)
         self.assertEqual(n, len(SIETE) + len(NUEVOS))
         self.assertEqual(len(usos), 1, "un único sha y tag entre todos los checkouts: %r" % sorted(usos))
+
+
+FALSO_GH = r"""#!%s
+import json, os, re, sys
+ep = sys.argv[-1]
+t = json.load(open(os.environ["FAKE_GH_TABLA"]))
+m = re.search(r"head_sha=([0-9a-f]{40})", ep)
+if m:
+    run = t.get(m.group(1))
+    runs = [] if run is None else [{"id": run["id"], "run_number": 1, "head_sha": m.group(1), "event": "push", "head_branch": "master"}]
+    body = {"total_count": len(runs), "workflow_runs": runs}
+else:
+    n = re.search(r"/runs/(\d+)/jobs", ep).group(1)
+    sha, run = next((s, r) for s, r in t.items() if str(r["id"]) == n)
+    jobs = [{"id": i + 1, "name": c, "status": "completed", "conclusion": v, "head_sha": sha} for i, (c, v) in enumerate(run["jobs"].items())]
+    body = {"total_count": len(jobs), "jobs": jobs}
+print(json.dumps(body))
+""" % sys.executable
 
 
 class CeldasEnRepo:
@@ -1381,7 +1810,27 @@ class CeldasEnRepo:
         return self.commit({
             "scripts/affected-gates.py": filtro if filtro is not None else leer(os.path.join(AQUI, "affected-gates.py")),
             "scripts/gate-final.py": final if final is not None else leer(SCRIPT),
+            "scripts/gate-attestation.py": leer(os.path.join(AQUI, "gate-attestation.py")),
             "README.md": "x\n"})
+
+    def api_push(self, verdes):
+        """El entorno de un push con un `gh` de mentira: {sha: {celda: conclusión}} son los runs push de master."""
+        bin_ = os.path.join(self.tmp, "bin")
+        os.makedirs(bin_, exist_ok=True)
+        with open(os.path.join(bin_, "gh"), "w") as f:
+            f.write(FALSO_GH)
+        os.chmod(os.path.join(bin_, "gh"), 0o755)
+        tabla = os.path.join(self.tmp, "tabla-gh.json")
+        with open(tabla, "w") as f:
+            json.dump({s: {"id": 7000 + i, "jobs": j} for i, (s, j) in enumerate(verdes.items())}, f)
+        return {"PATH": bin_ + os.pathsep + os.environ["PATH"], "FAKE_GH_TABLA": tabla, "GITHUB_REPOSITORY": "o/r",
+                "GH_TOKEN": "x"}
+
+    def verificar_push(self, texto):
+        # Las doce del paso y las ocho bases (sha o vacío), en el orden de `salidas-push` más las dos propias.
+        self.assertEqual([l.split("=")[0] for l in texto.splitlines()],
+                         OCHO + ["filtro", "release"] + ["base-" + c for c in OCHO] + ["ios-en-runner", "toca-atestacion"], texto)
+        return self.salidas(texto)
 
     def correr(self, base, head, evento="pull_request", extra_env=None):
         out = os.path.join(self.tmp, "salida.txt")
@@ -1462,10 +1911,11 @@ class TestCiGuarda(CeldasEnRepo, unittest.TestCase):
         # AC-074.1: el rango de un push sale de before/sha, no del PR; un cruce de variables miraría otro rango.
         b = self.base()
         h = self.commit({"audio/src/commonMain/kotlin/A.kt": "x\n"})
-        rc, out, res, log = self.correr(b, h, evento="push")
+        rc, out, res, log = self.correr(b, h, evento="push", extra_env=self.api_push({b: {c: "success" for c in OCHO}}))
         self.assertEqual(rc, 0, log)
-        d = self.verificar_diez(out)
+        d = self.verificar_push(out)
         self.assertEqual((d["build"], d["cpp-tests"], d["filtro"]), ("true", "false", "decidido"))
+        self.assertEqual((d["base-cpp-tests"], d["base-build"]), (b, b))
 
     def test_tocar_el_filtro_con_el_filtro_roto_da_todas_sin_ejecutarlo_AC_074_1(self):
         # AC-074.1: un cambio que rompe el filtro no puede decidir qué se exige: todas, y sin correr nada de él.
@@ -1775,8 +2225,8 @@ class TestCiGuarda(CeldasEnRepo, unittest.TestCase):
         # AC-074.1 (D10): el push a master corre ios (sólo lo afectado por celda, pero ios corre en el runner).
         b = self.base()
         h = self.commit({"audio/src/commonMain/kotlin/A.kt": "x\n"})
-        _, out, _, log = self.correr(b, h, evento="push")
-        d = self.verificar_diez(out)
+        _, out, _, log = self.correr(b, h, evento="push", extra_env=self.api_push({b: {c: "success" for c in OCHO}}))
+        d = self.verificar_push(out)
         self.assertEqual((d["filtro"], d["ios-en-runner"]), ("decidido", "true"), log)
 
     def test_ios_corre_en_un_pr_si_el_filtro_no_decidio_AC_074_1(self):
@@ -1899,6 +2349,113 @@ class TestCiGuarda(CeldasEnRepo, unittest.TestCase):
         # AC-074.1: la misma cantidad de .md no afecta nada salvo lints.
         d = self._muchos("md")
         self.assertEqual({d[c] for c in OCHO[1:]}, {"false"})
+
+
+class TestCiPush(CeldasEnRepo, unittest.TestCase):
+    """AC-074.9 con el `run:` del YAML: el push mide cada celda contra su base, no contra `github.event.before`."""
+
+    def verdes(self, **por_sha):
+        return {s: {c: v for c, v in js.items()} for s, js in por_sha.items()}
+
+    def test_un_push_mide_cada_celda_contra_su_base_AC_074_9(self):
+        # AC-074.9. Bug: `github.event.before` como base de todas: ios (rojo en h1) se daría por no afectada por un push
+        # de prosa, y su último verde es anterior al .kt.
+        b = self.base()
+        h1 = self.commit({"audio/src/commonMain/kotlin/A.kt": "x\n"})
+        h2 = self.commit({"docs/a.md": "x\n"})
+        verdes = {h1: dict({c: "success" for c in OCHO}, ios="failure"), b: {c: "success" for c in OCHO}}
+        rc, out, res, log = self.correr(h1, h2, evento="push", extra_env=self.api_push(verdes))
+        self.assertEqual(rc, 0, log)
+        d = self.verificar_push(out)
+        self.assertEqual((d["filtro"], d["release"]), ("decidido", "false"))
+        self.assertEqual((d["build"], d["ios"], d["cpp-tests"], d["lints"]), ("false", "true", "false", "true"))
+        self.assertEqual((d["base-build"], d["base-ios"]), (h1, b))
+        self.assertEqual(d["ios-en-runner"], "true")
+        self.assertIn("| ios | sí | %s |" % b[:12], res)
+
+    def test_un_push_con_la_api_ilegible_corre_todo_y_lo_dice_AC_074_9(self):
+        # AC-074.9. Bug: una API caída tomada por «sin cambios»: un push de prosa que sale con todo en false.
+        b = self.base()
+        h = self.commit({"docs/a.md": "x\n"})
+        env = self.api_push({b: {c: "success" for c in OCHO}})
+        os.remove(env["FAKE_GH_TABLA"])
+        rc, out, res, log = self.correr(b, h, evento="push", extra_env=env)
+        self.assertEqual(rc, 0, log)
+        d = self.verificar_push(out)
+        self.assertEqual({d[c] for c in OCHO}, {"true"})
+        self.assertEqual((d["filtro"], d["release"], d["base-ios"]), ("indeterminado", "true", ""))
+        self.assertIn("no se sabe", res)
+
+    def test_un_push_que_toca_la_guarda_corre_las_ocho_sin_pedir_la_api_AC_074_9(self):
+        # AC-074.9. Bug: consultar la API con el código que el push acaba de cambiar.
+        b = self.base()
+        h = self.commit({"scripts/gate-attestation.py": "raise SystemExit(0)\n"})
+        env = self.api_push({b: {c: "success" for c in OCHO}})
+        rc, out, res, log = self.correr(b, h, evento="push", extra_env=env)
+        self.assertEqual(rc, 0, log)
+        d = self.salidas(out)
+        self.assertEqual(({d[c] for c in OCHO}, d["filtro"], d["release"]), ({"true"}, "guarda", "true"))
+        self.assertEqual(d["ios-en-runner"], "true")
+
+    def test_un_pr_no_consulta_la_api_AC_074_9(self):
+        # AC-074.9 (AC-074.8): en un PR no se llama a la API ni se publican bases.
+        b = self.base()
+        h = self.commit({"docs/a.md": "x\n"})
+        gh = self.api_push({b: {c: "success" for c in OCHO}})
+        marca = os.path.join(self.tmp, "gh-llamado")
+        with open(os.path.join(self.tmp, "bin", "gh"), "w") as f:
+            f.write("#!/bin/sh\ntouch %s\nexit 1\n" % marca)
+        rc, out, res, log = self.correr(b, h, evento="pull_request", extra_env=gh)
+        self.assertEqual(rc, 0, log)
+        self.verificar_diez(out)
+        self.assertFalse(os.path.exists(marca))
+        self.assertNotIn("base-", out)
+
+    def test_una_salida_de_push_invalida_da_todas_AC_074_9(self):
+        # AC-074.9. Bug: publicar una línea `base-*` que no es un sha (inyección en $GITHUB_OUTPUT) o salida incompleta.
+        cabecera = ["%s=false" % c for c in OCHO] + ["filtro=decidido", "release=false"]
+        cabecera[0] = "lints=true"
+        bases = ["base-%s=" % c for c in OCHO]
+        malas = {
+            "base no hex": cabecera + bases[:4] + ["base-build=zz"] + bases[5:],
+            "base corta": cabecera + bases[:4] + ["base-build=" + "a" * 39] + bases[5:],
+            "base larga": cabecera + bases[:4] + ["base-build=" + "a" * 41] + bases[5:],
+            "base con texto": cabecera + bases[:4] + ["base-build=" + "a" * 40 + " x"] + bases[5:],
+            "base de otra celda": cabecera + bases[1:2] + bases[0:1] + bases[2:],
+            "faltan bases": cabecera + bases[:7],
+            "sobra una": cabecera + bases + ["base-x="],
+            "sin bases": cabecera,
+        }
+        for nombre, ls in malas.items():
+            self.setUp()
+            final = "import sys\nsys.stdout.write(%r)\n" % "".join(l + "\n" for l in ls)
+            b = self.base(final=final)
+            h = self.commit({"docs/a.md": "x\n"})
+            rc, out, res, log = self.correr(b, h, evento="push")
+            self.assertEqual(rc, 0, "%s: %s" % (nombre, log))
+            self.todas_true(self.salidas(out), "invalido")
+
+    def test_si_salidas_push_falla_corren_las_ocho_AC_074_9(self):
+        # AC-074.9. Bug: un error del subcomando que deja las salidas vacías (celdas saltadas) o no es visible.
+        b = self.base(final="import sys\nsys.exit(3)\n")
+        h = self.commit({"docs/a.md": "x\n"})
+        rc, out, res, log = self.correr(b, h, evento="push")
+        self.assertEqual(rc, 0, log)
+        self.todas_true(self.salidas(out), "invalido")
+        self.assertIn("gate-final.py no pudo calcular la base por celda", res)
+
+    def test_una_base_con_la_guarda_cambiada_corre_las_ocho_AC_074_9(self):
+        # AC-074.9. Bug: mirar la guarda sólo en el rango del push (before..sha): un script de la guarda cambiado en un push
+        # anterior, posterior a la base de una celda, decide con un filtro que esa base no conocía.
+        b = self.base()
+        h1 = self.commit({"scripts/affected-gates.py": leer(os.path.join(AQUI, "affected-gates.py")) + "\n# otro\n"})
+        h2 = self.commit({"docs/a.md": "x\n"})
+        verdes = {h1: {c: "success" for c in OCHO}, b: {c: "success" for c in OCHO}}
+        verdes[h1]["ios"] = "failure"
+        rc, out, res, log = self.correr(h1, h2, evento="push", extra_env=self.api_push(verdes))
+        self.assertEqual(rc, 0, log)
+        d = self.salidas(out)
+        self.assertEqual(({d[c] for c in OCHO}, d["filtro"], d["release"], d["ios-en-runner"]), ({"true"}, "guarda", "true", "true"))
 
 
 class TestCiPorCelda(CeldasEnRepo, unittest.TestCase):
