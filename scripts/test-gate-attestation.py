@@ -2151,11 +2151,17 @@ class TestProbadaSubcomando(unittest.TestCase):
         s = r.escenario(doc_en_arbol=False)
         r.git("config", "user.name", "Ana Perez")
         punta = r.aparte(s, {ATESTACION: r.doc_texto()})
+        origen = r.sha()
+        r.suelto(punta)
+        r.git("commit", "-q", "--amend", "--no-edit", "--date=2001-02-03T04:05:06+00:00")  # la fecha del autor no es la del commit
+        punta = r.sha()
+        r.suelto(origen)
         r.rama_att(s, punta)
         resumen = os.path.join(r.raiz, "resumen.md")
         rc, out, err = r.probada("--resumen", resumen)
         self.assertEqual(rc, 0, out + err)
         fecha = r.git("log", "-1", "--format=%cI", punta).strip()
+        self.assertNotIn("2001-02-03", fecha)
         lineas = self._linea_de_punta(err)
         self.assertEqual(len(lineas), 1, err)
         for esperado in (punta[:12], "autor Ana Perez", "fecha " + fecha, "firma N"):
@@ -4117,6 +4123,7 @@ class TestWorkflowCorte(WorkflowsBase, unittest.TestCase):
         casos = {"otro sha": ("corte=true\nsha=%s\npr=7\n" % b, "true", a, 0, "ya no es el que se verificó"),
                  "apareció un corte": ("corte=true\nsha=%s\npr=7\n" % a, "false", "", 0, "ya no es el que se verificó"),
                  "desapareció el corte": ("corte=false\n", "true", a, 0, "ya no es el que se verificó"),
+                 "el corte cambió con el mismo sha": ("corte=false\nsha=%s\n" % a, "true", a, 0, "ya no es el que se verificó"),
                  "dos sha": ("corte=true\nsha=%s\nsha=%s\n" % (a, a), "true", a, 0, "ya no es el que se verificó"),
                  "sin salida": ("", "true", a, 0, "ya no es el que se verificó"),
                  "no se pudo leer": ("corte=true\nsha=%s\npr=7\n" % a, "true", a, 1, "no se pudo volver a leer")}

@@ -822,7 +822,7 @@ MUTANTES = [
      [('run: python3 -I scripts/gate-attestation.py tag-apunta --tag "$TAG" --sha "$SHA"', 'run: "true"')],
      [WC + "test_tag_apunta_recibe_el_tag_de_la_action_y_el_sha_de_verificar_AC_074_10"], "corte"),
     ("corte: tag-apunta", "el tag se compara con github.sha y no con el commit verificado",
-     [("          SHA: ${{ needs.verificar.outputs.sha }}\n", "          SHA: ${{ github.sha }}\n")],
+     [("          SHA: ${{ needs.verificar.outputs.sha }}\n        run: python3 -I scripts/gate-attestation.py tag-apunta", "          SHA: ${{ github.sha }}\n        run: python3 -I scripts/gate-attestation.py tag-apunta")],
      [WC + "test_tag_apunta_recibe_el_tag_de_la_action_y_el_sha_de_verificar_AC_074_10"], "corte"),
     ("corte: sin corte", "se crea el tag aunque no haya PR de release",
      [("        if: needs.verificar.outputs.corte == 'true'\n        id: tag\n", "        id: tag\n")],
