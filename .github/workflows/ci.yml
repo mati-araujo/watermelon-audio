@@ -93,6 +93,10 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5  # peor medido: 0.1 min
+    # `actions: read` es para la base por celda de un push a master (AC-074.9: la API de runs y jobs); nada más.
+    permissions:
+      actions: read
+      contents: read
     outputs:
       lints: ${{ steps.celdas.outputs.lints }}
       cpp-tests: ${{ steps.celdas.outputs.cpp-tests }}
@@ -106,6 +110,14 @@ jobs:
       release: ${{ steps.celdas.outputs.release }}
       ios-en-runner: ${{ steps.celdas.outputs.ios-en-runner }}
       toca-atestacion: ${{ steps.celdas.outputs.toca-atestacion }}
+      base-lints: ${{ steps.celdas.outputs.base-lints }}
+      base-cpp-tests: ${{ steps.celdas.outputs.base-cpp-tests }}
+      base-cpp-tests-asan: ${{ steps.celdas.outputs.base-cpp-tests-asan }}
+      base-cpp-tests-tsan: ${{ steps.celdas.outputs.base-cpp-tests-tsan }}
+      base-build: ${{ steps.celdas.outputs.base-build }}
+      base-windows-cross: ${{ steps.celdas.outputs.base-windows-cross }}
+      base-cpp-tests-macos: ${{ steps.celdas.outputs.base-cpp-tests-macos }}
+      base-ios: ${{ steps.celdas.outputs.base-ios }}
       atestada-build: ${{ steps.atestadas.outputs.atestada-build }}
       atestada-cpp-tests-macos: ${{ steps.atestadas.outputs.atestada-cpp-tests-macos }}
       atestada-ios: ${{ steps.atestadas.outputs.atestada-ios }}
@@ -128,6 +140,10 @@ jobs:
       # `ios-en-runner=false` sólo en un `pull_request` con el filtro `decidido` (D10): `ios` no corre en el runner de
       # un PR cuyo diff se pudo leer; en un push, con guarda o sin decisión, corre. `toca-atestacion` dice si el diff
       # toca `.github/local-gate.json` (D82); si no se pudo leer el diff, es `true`.
+      # En un push a master (AC-074.9) la base no es `github.event.before`: cada celda se mide contra su último ancestro
+      # first-parent con el job en success (`gate-final.py salidas-push`, que lee la API por `gate-attestation.py`; por eso
+      # `changes` pide `actions: read`). Imprime las mismas diez líneas y `base-<celda>=` (un sha de 40 o vacío), que
+      # `gate-final` usa para decir qué celda no afectada corrió en qué base (AC-074.8). La API ilegible da las ocho.
       # Los datos del evento entran por `env:`, nunca dentro del `run:`. Sin pipes ni sustituciones que tapen un
       # error: toda salida del filtro va a un archivo, se valida entera (las diez líneas, en orden, con su vocabulario)
       # y recién ahí se agrega a $GITHUB_OUTPUT de una vez, con las dos propias.
@@ -140,6 +156,8 @@ jobs:
           HEAD_PR: ${{ github.event.pull_request.head.sha }}
           BASE_PUSH: ${{ github.event.before }}
           HEAD_PUSH: ${{ github.sha }}
+          # Sólo un push lee la API (la base por celda); un PR, de un fork o no, no lleva el token en su entorno.
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: |
           CELDAS="lints cpp-tests cpp-tests-asan cpp-tests-tsan build windows-cross cpp-tests-macos ios"
           # `true` si el diff toca .github/local-gate.json; vacío hasta que se lee el diff (no saberlo vale «sí»).
@@ -178,17 +196,27 @@ jobs:
           done < "$T/rutas"
           [ "$GUARDA" = "false" ] || todas guarda "el diff toca el filtro, su traductor o el verificador de la atestación"
 
-          RC=0
-          python3 -I scripts/affected-gates.py --base "$BASE" --head "$HEAD" --formato json > "$T/filtro.json" 2> "$T/filtro.err" || RC=$?
-          python3 -I scripts/gate-final.py salidas --json "$T/filtro.json" --rc "$RC" --resumen "$T/resumen.md" > "$T/salidas.txt" 2> "$T/salidas.err" \
-            || todas invalido "gate-final.py no pudo traducir la salida del filtro"
+          if [ "$EVENTO" = "push" ]; then
+            # La base de CADA celda es su último ancestro de master con el job en success (AC-074.9): el rango no es el
+            # del push. Imprime además `base-<celda>=` (un sha o vacío). Lo mismo que `salidas`, más las bases.
+            python3 -I scripts/gate-final.py salidas-push --resumen "$T/resumen.md" > "$T/salidas.txt" 2> "$T/salidas.err" \
+              || todas invalido "gate-final.py no pudo calcular la base por celda"
+          else
+            RC=0
+            python3 -I scripts/affected-gates.py --base "$BASE" --head "$HEAD" --formato json > "$T/filtro.json" 2> "$T/filtro.err" || RC=$?
+            python3 -I scripts/gate-final.py salidas --json "$T/filtro.json" --rc "$RC" --resumen "$T/resumen.md" > "$T/salidas.txt" 2> "$T/salidas.err" \
+              || todas invalido "gate-final.py no pudo traducir la salida del filtro"
+          fi
 
           exec 3< "$T/salidas.txt"
           FALSAS=0; FILTRO=""
+          # `guarda` sólo la dice `salidas-push` (el push que toca un script de la guarda); la de un PR la escribe `todas`.
+          FILTROS="decidido|indeterminado|invalido"
+          [ "$EVENTO" != "push" ] || FILTROS="$FILTROS|guarda"
           for clave in $CELDAS filtro release; do
             IFS= read -r linea <&3 || todas invalido "la salida del filtro está incompleta"
             case "$clave" in
-              filtro) [[ "$linea" =~ ^filtro=(decidido|indeterminado|invalido)$ ]] || todas invalido "valor de filtro inválido"
+              filtro) [[ "$linea" =~ ^filtro=($FILTROS)$ ]] || todas invalido "valor de filtro inválido"
                       FILTRO="${linea#filtro=}" ;;
               *)      if [ "$linea" = "$clave=false" ]; then
                         FALSAS=$((FALSAS + 1))
@@ -198,6 +226,12 @@ jobs:
                       fi ;;
             esac
           done
+          if [ "$EVENTO" = "push" ]; then
+            for c in $CELDAS; do
+              IFS= read -r linea <&3 || todas invalido "faltan las bases por celda"
+              [[ "$linea" =~ ^base-$c=([0-9a-f]{40})?$ ]] || todas invalido "base por celda inválida"
+            done
+          fi
           if IFS= read -r linea <&3 || [ -n "$linea" ]; then todas invalido "sobran líneas en la salida del filtro"; fi
           exec 3<&-
           if [ "$FILTRO" != "decidido" ] && [ "$FALSAS" -ne 0 ]; then todas invalido "filtro sin decidir con celdas en false"; fi
