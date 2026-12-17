@@ -1290,7 +1290,7 @@ class TestCiSombra(unittest.TestCase):
         self.assertEqual(ids, [None, "celdas", "atestadas"])
         c = ps[1]
         self.assertIsNone(v_paso(c, "continue-on-error"))
-        self.assertNotIn("continue-on-error", "\n".join(c))
+        self.assertNotIn("continue-on-error", "\n".join(l for l in sin_cola(c) if not l.lstrip().startswith("#")))
         self.assertRegex(v_paso(c, "timeout-minutes") or "", r"^[1-5]$")
 
     def test_los_datos_del_evento_entran_por_env_AC_074_8(self):
@@ -1654,7 +1654,7 @@ class TestCiGuarda(CeldasEnRepo, unittest.TestCase):
         self.assertEqual(rc, 0, log)
         d = self.verificar_diez(out)
         self.assertEqual(d["build"], "true")
-        self.assertEqual(len(out.splitlines()), 10)
+        self.assertEqual(len(out.splitlines()), 12)
 
     def test_una_ruta_de_prosa_con_salto_de_linea_AC_074_8(self):
         b = self.base()
@@ -1662,7 +1662,7 @@ class TestCiGuarda(CeldasEnRepo, unittest.TestCase):
         rc, out, res, log = self.correr(b, h)
         d = self.verificar_diez(out)
         self.assertEqual(d["build"], "false")
-        self.assertEqual(len(out.splitlines()), 10)
+        self.assertEqual(len(out.splitlines()), 12)
 
     def test_una_salida_que_no_es_el_vocabulario_exacto_da_todas_AC_074_8(self):
         # AC-074.8: nada llega a $GITHUB_OUTPUT si no son exactamente las diez líneas esperadas, en orden.
