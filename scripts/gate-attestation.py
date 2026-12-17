@@ -1291,6 +1291,60 @@ def cmd_jobs_del_run(a):
     return "run %d de %s: %d de 8 celdas con job\n" % (rid, CI_WORKFLOW, len(celdas)), 0
 
 
+TOPE_ANCESTROS = 30
+
+
+def _verdes_de_run(jobs, s):
+    """Las celdas cuyo job (último intento) terminó en `success`; una celda repetida no es verde (no se sabe cuál vale)."""
+    nombres, verdes = [], set()
+    for j in jobs:
+        if not isinstance(j, dict):
+            raise LecturaRota("un job de la API no es un objeto")
+        nombre, status, hs = j.get("name"), j.get("status"), j.get("head_sha")
+        if not all(isinstance(x, str) and x for x in (nombre, status, hs)):
+            raise LecturaRota("un job de la API no trae name, status o head_sha")
+        if hs != s:
+            raise LecturaRota("el job %s es del commit %s y no de %s" % (_seguro(nombre, 40), _seguro(hs, 12), s[:12]))
+        if nombre in CELDAS:
+            nombres.append(nombre)
+            if status == "completed" and j.get("conclusion") == "success":
+                verdes.add(nombre)
+    return {c for c in verdes if nombres.count(c) == 1}
+
+
+def cmd_bases_verdes(a):
+    """AC-074.9: por celda, el primero de los ancestros dados (del más nuevo al más viejo) cuyo run `push` de master tiene
+    ese job en `success`. Sólo el job del último intento: nunca `steps`, nunca la conclusión del run, nunca `skipped`."""
+    if not a.shas or len(a.shas) > TOPE_ANCESTROS:
+        raise EntradaInvalida("hay que pasar de 1 a %d commits" % TOPE_ANCESTROS)
+    if not all(RX_SHA_MIN.fullmatch(s) for s in a.shas):
+        raise EntradaInvalida("cada commit tiene que ser de 40 hexadecimales en minúscula")
+    base = {}
+    try:
+        repo = _repo()
+        for s in a.shas:
+            if len(base) == len(CELDAS):
+                break
+            runs = _paginar("repos/%s/actions/workflows/%s/runs?head_sha=%s&event=push" % (repo, CI_WORKFLOW, s), "workflow_runs")
+            cand = []
+            for r in runs:
+                if not isinstance(r, dict):
+                    raise LecturaRota("un run de la API no es un objeto")
+                if r.get("head_sha") == s and r.get("event") == "push" and r.get("head_branch") == "master":
+                    if not all(isinstance(r.get(k), int) and not isinstance(r.get(k), bool) for k in ("id", "run_number")):
+                        raise LecturaRota("un run de la API no trae id y run_number")
+                    cand.append(r)
+            if not cand:
+                continue
+            run = max(cand, key=lambda r: r["run_number"])
+            jobs = _paginar("repos/%s/actions/runs/%d/jobs?filter=latest" % (repo, run["id"]), "jobs")
+            for c in sorted(_verdes_de_run(jobs, s)):
+                base.setdefault(c, s)
+    except LecturaRota as e:
+        raise ErrorInterno("la API no se pudo leer: %s" % e)
+    return "".join("%s\t%s\n" % (c, base.get(c, "-")) for c in CELDAS), 0
+
+
 def _forma_pr(p):
     ok = (isinstance(p, dict) and isinstance(p.get("number"), int) and not isinstance(p.get("number"), bool)
           and (p.get("merged_at") is None or isinstance(p.get("merged_at"), str)) and isinstance(p.get("labels"), list)
@@ -1426,6 +1480,9 @@ def _parser():
                               "11 negativa definitiva" % CI_WORKFLOW)
     s.add_argument("--sha", required=True, help="el commit S (40 hexadecimales en minúscula)")
     s.add_argument("--salida", required=True, metavar="ARCHIVO", help="dónde dejar el JSON (se escribe entero o no se escribe)")
+    s = nuevo("bases-verdes", "AC-074.9: TSV `celda<TAB>sha|-` por celda: el primero de los commits dados (del más nuevo al más "
+                              "viejo, tope %d) cuyo run push de %s en master tiene ese job en success (último intento)" % (TOPE_ANCESTROS, CI_WORKFLOW))
+    s.add_argument("shas", nargs="+", metavar="SHA")
     nuevo("pr-de-release", "el PR de release mergeado con la label `autorelease: pending`: líneas clave=valor aptas para "
                            "GITHUB_OUTPUT (corte=false, o corte=true, sha= y pr=); rc 1 si son más de uno o no se pudo leer")
     s = nuevo("tag-apunta", "rc 0 si el tag T apunta a S (dereferenciado) y es v + la version= de gradle.properties de S; "
@@ -1444,7 +1501,7 @@ def _parser():
 
 COMANDOS = {"digest": cmd_digest, "verificar": cmd_verificar, "plan": cmd_plan, "registrar": cmd_registrar,
             "estado": cmd_estado, "probada": cmd_probada, "probada-pr": cmd_probada_pr, "jobs-del-run": cmd_jobs_del_run,
-            "pr-de-release": cmd_pr_de_release, "tag-apunta": cmd_tag_apunta, "resolver": cmd_resolver, "salteados": cmd_salteados, "sf3": cmd_sf3}
+            "bases-verdes": cmd_bases_verdes, "pr-de-release": cmd_pr_de_release, "tag-apunta": cmd_tag_apunta, "resolver": cmd_resolver, "salteados": cmd_salteados, "sf3": cmd_sf3}
 
 
 def _a_stderr(texto):
