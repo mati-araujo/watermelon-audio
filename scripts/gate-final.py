@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 # ============================================================================
-# El veredicto por celda del CI «en sombra» (REQ-074: AC-074.1, .6, .7 y .8).
+# El veredicto por celda del CI (REQ-074: AC-074.1, .6, .7 y .8).
 #
 #   gate-final.py salidas --json ARCHIVO --rc N [--resumen ARCHIVO]
-#   NEEDS_JSON=... EVENTO=... gate-final.py veredicto [--resumen ARCHIVO]
+#   NEEDS_JSON=... EVENTO=... REPO_ID=... HEAD_REPO_ID=... gate-final.py veredicto [--resumen ARCHIVO]
 #
 # `salidas` traduce la respuesta de affected-gates.py (--formato json) a líneas clave=valor para
 # $GITHUB_OUTPUT: una por celda, `filtro` y `release`. Cualquier duda da las ocho celdas en true.
-# `veredicto` junta el resultado de cada job (un `skipped` de build, ios o cpp-tests-macos lo explica el output
-# `atestada-<celda>` de `changes`) con la atestación por celda y dice si el CI habría
-# bloqueado; en sombra sale 0 aunque habría bloqueado. Si el filtro decidió y dice release=true, agrega al resumen
-# lo que dice `gate-attestation.py probada-pr` (la única función de «probada para un release»): informa, no decide.
+# `veredicto` junta el resultado de cada job (un `skipped` de build o cpp-tests-macos lo explica el output
+# `atestada-<celda>` de `changes`) con la atestación por celda y dice si el CI bloquea: es el check `gate-final`.
+# La atestación se consulta sólo en un `pull_request` cuya cabeza es de este repo (`HEAD_REPO_ID` igual a `REPO_ID`,
+# ambos numéricos: vacío o nulo es ajena, D74). Una cabeza ajena cuyo diff toca `.github/local-gate.json` (salida
+# `toca-atestacion` distinta de `false`, también vacía) bloquea (D82). Si el filtro decidió y dice release=true, agrega al
+# resumen lo que dice `gate-attestation.py probada-pr` (la única función de «probada para un release»): informa, no decide.
 #
-# Códigos de salida: 0 hecho · 1 contradicción (una celda que el filtro dio por no afectada
-# falló) · 2 uso · 3 error propio. Un error propio nunca es verde.
+# Códigos de salida: 0 el veredicto pasa · 1 bloquea (también una contradicción: una celda que el filtro dio por no
+# afectada falló) · 2 uso · 3 error propio. Un error propio nunca es verde.
 # Todo texto ajeno (rutas, motivos, resultados, claves) pasa por sanear(); el stdout de `salidas`
 # sólo lleva un vocabulario cerrado. Sólo stdlib.
 # ============================================================================
@@ -115,7 +117,7 @@ def lineas_salidas(t):
 
 
 def resumen_salidas(t):
-    out = ["### Filtro de celdas (informativo)", ""]
+    out = ["### Filtro de celdas", ""]
     if t["filtro"] != "decidido":
         extra = (" Motivo del filtro: %s." % t["motivo_filtro"]) if t["motivo_filtro"] else ""
         out.append("El filtro no decidió (%s): %s; corren todas las celdas.%s" % (t["filtro"], t["motivo"], extra))
@@ -170,37 +172,40 @@ def cmd_salidas(a):
 
 # --- veredicto -------------------------------------------------------------------------------
 
-def _nota_atestacion(c, evento, att):
+def _nota_atestacion(c, evento, att, propia):
     if c not in LOCALES:
         return "una celda Linux no se atesta"
     if evento != "pull_request":
         return "la atestación no cuenta en push"
+    if not propia:
+        return "la cabeza del PR es de otro repo: la atestación no cuenta"
     if att == "no-se-sabe":
         return "la atestación no se pudo leer: no prueba (no se sabe)"
     return "sin atestación vigente"
 
 
-def evaluar(changes, salidas, resultados, atestacion, evento, ajenas=()):
+def evaluar(changes, salidas, resultados, atestacion, evento, ajenas=(), cabeza_propia=False):
     """Núcleo puro. changes: resultado del job changes; salidas: sus outputs (`atestada-<celda>` en true: `changes`
     verificó la atestación de esa celda); resultados: celda -> resultado (ausente = el job no figura en needs);
-    atestacion: celda -> vigente|no-vigente|no-se-sabe|no-aplica. Un job en success siempre corrió de verdad."""
+    atestacion: celda -> vigente|no-vigente|no-se-sabe|no-aplica; cabeza_propia: la cabeza del PR es de este repo
+    (default: no; sin eso la atestación no cuenta y `toca-atestacion` decide). Un job en success siempre corrió de verdad."""
     ch_ok = changes == "success"
     decidido = ch_ok and salidas.get("filtro") == "decidido"
     pendible_hoy = salidas.get("release") == "false"
-    code_false = salidas.get("code") == "false"
     en_pr = evento == "pull_request"
     filas, bloqueos, pendientes, contradicciones = [], [], [], []
     for c in CELDAS:
         r = resultados.get(c)
         afectada = c == "lints" or not (decidido and salidas.get(c) == "false")
         att = atestacion.get(c, "no-aplica") if c in LOCALES else "no-aplica"
-        vigente = en_pr and att == "vigente"
+        vigente = en_pr and cabeza_propia and att == "vigente"
         pendible = c in PENDIBLES and pendible_hoy
         salteada = en_pr and c in SALTEABLES and salidas.get("atestada-" + c) == "true"
+        ios_afuera = en_pr and c == "ios" and salidas.get("ios-en-runner") == "false"
 
         def sin_prueba(prefijo):
             estado = "pendiente" if pendible else "falta"
-            partes = [prefijo, _nota_atestacion(c, evento, att)]
+            partes = [prefijo, _nota_atestacion(c, evento, att, cabeza_propia)]
             if c in PENDIBLES and not pendible_hoy:
                 partes.append("con release o sin filtro decidido no hay pendientes")
             partes.append(NO_CORRIDA)
@@ -217,7 +222,7 @@ def evaluar(changes, salidas, resultados, atestacion, evento, ajenas=()):
             estado, motivo = "cancelada", "se canceló en este run"
         elif r == "success" and not afectada:
             estado = "no-afectada"
-            motivo = "el filtro no la afecta; igual corrió por el esquema de hoy"
+            motivo = "el filtro no la afecta; igual corrió"
         elif r == "success":
             estado, motivo = "corrida", "corrió y dio success"
         elif r == "skipped":
@@ -225,10 +230,10 @@ def evaluar(changes, salidas, resultados, atestacion, evento, ajenas=()):
                 estado, motivo = "no-afectada", "el filtro no la afecta; no corrió"
             else:
                 prefijo = "el job se salteó"
-                if code_false:
-                    prefijo += " (la salteó el esquema de hoy)"
+                if ios_afuera:
+                    prefijo = "ios no corre en el runner de un PR con el filtro decidido"
                 elif salteada:
-                    prefijo = "el job lo salteó la atestación (esquema de hoy)"
+                    prefijo = "el job lo salteó la atestación"
                 if vigente:
                     estado, motivo = "atestada", prefijo + "; la atestación por celda está vigente"
                 else:
@@ -245,6 +250,9 @@ def evaluar(changes, salidas, resultados, atestacion, evento, ajenas=()):
         filas.append({"celda": c, "afectada": afectada, "estado": estado, "motivo": motivo, "bloquea": bloquea})
     if not ch_ok:
         bloqueos.append(("changes", "terminó en %s: no se sabe qué celdas corrían" % sanear(changes)))
+    if en_pr and not cabeza_propia and salidas.get("toca-atestacion") != "false":
+        bloqueos.append(("toca-atestacion", "la cabeza del PR es de otro repo y su diff toca .github/local-gate.json"
+                         " (o no se sabe): una entrada falsa del sello contaría como propia al mergear"))
     for k in ajenas:
         bloqueos.append((sanear(k), "job que este veredicto no conoce"))
     return {"celdas": filas, "bloqueos": bloqueos, "pendientes": pendientes,
@@ -252,8 +260,8 @@ def evaluar(changes, salidas, resultados, atestacion, evento, ajenas=()):
 
 
 def resumen(ev, evento):
-    out = ["## CI en sombra: veredicto por celda (informativo, no decide)", "",
-           "Este veredicto es informativo: el CI en sombra no bloquea nada. Evento: %s." % sanear(evento)]
+    out = ["## CI: veredicto por celda", "",
+           "Este veredicto bloquea: `gate-final` queda rojo si alguna celda exigible falta o falló. Evento: %s." % sanear(evento)]
     if evento != "pull_request":
         out.append("La atestación no cuenta en push: sólo prueba lo que corrió este run.")
     out += ["", "| celda | afectada | estado | motivo |", "|---|---|---|---|"]
@@ -261,11 +269,11 @@ def resumen(ev, evento):
         out.append("| %s | %s | %s | %s |" % (f["celda"], "sí" if f["afectada"] else "no", f["estado"], f["motivo"]))
     out.append("")
     if ev["bloquea"]:
-        out.append("**Veredicto: habría bloqueado.**")
+        out.append("**Veredicto: bloquea.**")
         out.append("")
         out += ["- %s: %s" % (n, m) for n, m in ev["bloqueos"]]
     else:
-        out.append("**Veredicto: habría pasado.**")
+        out.append("**Veredicto: pasa.**")
         if ev["pendientes"]:
             out += ["", "Con pendientes (no probadas en este run): %s." % ", ".join(ev["pendientes"])]
     if ev["contradicciones"]:
@@ -337,27 +345,33 @@ def leer_needs(texto):
     return (cr if isinstance(cr, str) else None), salidas, resultados, ajenas
 
 
+def es_de_este_repo(head_id, repo_id):
+    """Sólo dos ids numéricos y iguales: nulo, vacío, con basura o distinto es una cabeza ajena."""
+    return bool(head_id) and bool(repo_id) and re.fullmatch(r"[0-9]+", repo_id) is not None and head_id == repo_id
+
+
 def cmd_veredicto(a):
     texto = os.environ.get("NEEDS_JSON")
     if not texto or not texto.strip():
         raise ErrorPropio("falta NEEDS_JSON")
     evento = os.environ.get("EVENTO", "")
     changes, salidas, resultados, ajenas = leer_needs(texto)
+    propia = evento == "pull_request" and es_de_este_repo(os.environ.get("HEAD_REPO_ID"), os.environ.get("REPO_ID"))
     atestacion = {}
-    if evento == "pull_request":
+    if propia:
         atestacion = {c: consultar_atestacion(c) for c in LOCALES}
-    ev = evaluar(changes, salidas, resultados, atestacion, evento, ajenas)
+    ev = evaluar(changes, salidas, resultados, atestacion, evento, ajenas, cabeza_propia=propia)
     md = resumen(ev, evento)
     if salidas.get("filtro") == "decidido" and salidas.get("release") == "true":
         md += resumen_release(consultar_release(resultados))
     if a.resumen:
         agregar(a.resumen, md)
     emitir(md)
-    return 1 if ev["contradicciones"] else 0
+    return 1 if ev["bloquea"] or ev["contradicciones"] else 0
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="El veredicto por celda del CI en sombra.")
+    ap = argparse.ArgumentParser(description="El veredicto por celda del CI.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("salidas", help="traduce la respuesta del filtro a líneas clave=valor")
     s.add_argument("--json", required=True, metavar="ARCHIVO")

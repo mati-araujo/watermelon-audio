@@ -793,7 +793,7 @@ class TestVeredictoCli(Entorno):
         rc, _, _, md = self.veredicto(self.needs(res={"ios": "skipped", "cpp-tests-macos": "skipped"}))
         self.assertEqual(rc, 0)
         self.assertIn("Veredicto: pasa", md)
-        self.assertRegex(md, r"(?s)Veredicto: pasa.*ios.*cpp-tests-macos")
+        self.assertRegex(md, r"(?s)Veredicto: pasa.*cpp-tests-macos.*ios")
 
     def test_un_pendible_que_corrio_y_fallo_o_se_cancelo_es_rc_1_AC_074_6(self):
         # AC-074.6: «pendible» es que puede no correr, nunca que puede fallar. Bug: tomar failure/cancelled de ios,
@@ -955,7 +955,7 @@ class TestVeredictoCli(Entorno):
         # AC-074.6: si gate-attestation.py no se puede lanzar, no prueba nada.
         os.remove(os.path.join(self.tmp, "gate-attestation.py"))
         rc, _, err, md = self.veredicto(self.needs(res={"build": "skipped"}))
-        self.assertEqual(rc, 0, err)
+        self.assertEqual(rc, 1, err)
         fila = [l for l in md.splitlines() if l.startswith("| build ")][0]
         self.assertIn("falta", fila)
 
@@ -977,7 +977,7 @@ class TestVeredictoCli(Entorno):
         hostil = "x\n::error::pwn @alguien <b>[l](http://e.com)"
         n = self.needs(res={"build": hostil}, extra={hostil: {"result": "success"}})
         rc, out, err, md = self.veredicto(n)
-        self.assertEqual(rc, 0, err)
+        self.assertEqual(rc, 1, err)
         for malo in ("::error", "@alguien", "<b>", "](http"):
             self.assertNotIn(malo, md + out + err)
         for l in md.splitlines():
