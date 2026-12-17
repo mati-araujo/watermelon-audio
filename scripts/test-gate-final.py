@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ============================================================================
-# El test de scripts/gate-final.py (REQ-074: AC-074.1, .6, .7 y .8).
+# El test de scripts/gate-final.py (REQ-074: AC-074.1, .6, .7, .8 y .14).
 #
 #   python3 scripts/test-gate-final.py [Clase.test ...]
 #
@@ -1093,7 +1093,7 @@ class TestCeldas(unittest.TestCase):
         self.assertEqual(tuple(OCHO), tuple(m.CELDAS))
 
 
-# --- el workflow en sombra (ci.yml) ------------------------------------------------------------
+# --- el workflow (ci.yml) ------------------------------------------------------------
 # GATE_FINAL_CI apunta a la copia que el corredor de mutantes muta. El YAML se lee con un parser de
 # indentación propio (sólo stdlib): jobs a 2 espacios, claves del job a 4, pasos a 6 con «- ».
 
@@ -2342,7 +2342,7 @@ class TestCiAtestadas(unittest.TestCase):
                                "FILTRO": "${{ steps.celdas.outputs.filtro }}"})
 
     def test_los_techos_de_los_pasos_de_changes_caben_en_el_del_job_AC_074_5(self):
-        # AC-074.5: pasos que sumen más que el techo del job lo matarían a él (rojo) y no al paso en sombra.
+        # AC-074.5: pasos que sumen más que el techo del job lo matarían a él (rojo) y no al paso que falla.
         ps = self.pasos["changes"]
         suma = sum(int(v_paso(p, "timeout-minutes") or 0) for p in ps)
         self.assertGreater(suma, 0)

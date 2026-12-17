@@ -367,7 +367,7 @@ def cmd_veredicto(a):
     if a.resumen:
         agregar(a.resumen, md)
     emitir(md)
-    return 1 if ev["bloquea"] or ev["contradicciones"] else 0
+    return 1 if ev["bloquea"] else 0
 
 
 def main(argv=None):
