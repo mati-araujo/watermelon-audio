@@ -934,3 +934,79 @@ TEST(InputBusGuard, AC_065_2_1_PausedChaosPadAndMixKeepTheLoopsPlaying) {
             << "con el motor en pausa el looper dejó de sonar";
     }
 }
+
+// ===========================================================================
+// Tests que matan mutantes de S1 (tabla de Mutación de la etapa)
+// ===========================================================================
+
+namespace {
+
+/// MIX (oscilador encendido y mudo, monitoreo encendido): `blocks` bloques de la entrada a `volume`;
+/// devuelve el audio de los bloques [skip, blocks).
+std::vector<float> runMix(Path path, float volume, int blocks, int skip) {
+    Rig rig;
+    rig.setScene(Mode::Mix, /*monitoring=*/true, /*instrument=*/false);
+    rig.node->setMonitoringVolume(volume);
+    ToneSource src(kToneHz, 0.1f);
+    std::vector<float> out, all;
+    for (int b = 0; b < blocks; ++b) {
+        EXPECT_TRUE(rig.step(delivery(path), src, out));
+        if (b >= skip) all.insert(all.end(), out.begin(), out.end());
+    }
+    return all;
+}
+
+/// INPUT_FX con monitoreo encendido: graba una pista `kTrack` de un ciclo del bus (`kTrackFrames`)
+/// con el volumen de monitoreo en `volume` y devuelve la toma, estéreo intercalada.
+std::vector<float> recordTakeInInputFx(Path path, float volume) {
+    Rig rig;
+    rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
+    rig.node->setMonitoringVolume(volume);
+    AudioLooper& looper = rig.engine.getAudioLooper();
+    looper.setEnabled(true);
+    EXPECT_TRUE(looper.prepareTrack(kTrack, kTrackFrames, kRate));
+    looper.startRecording(kTrack);
+
+    ToneSource src(kToneHz, 0.1f);
+    std::vector<float> out;
+    for (int done = 0; done < kTrackFrames; done += kBlock) {
+        EXPECT_TRUE(rig.step(delivery(path), src, out));
+    }
+    looper.stopRecording();
+
+    std::vector<float> take;
+    take.reserve(static_cast<size_t>(kTrackFrames) * 2);
+    const TrackBuffer& track = looper.getTrack(kTrack);
+    for (int f = 0; f < kTrackFrames; ++f) {
+        take.push_back(track.sampleAt(f, 0));
+        take.push_back(track.sampleAt(f, 1));
+    }
+    return take;
+}
+
+}  // namespace
+
+// AC-065.1.7 (e) — D22 en MIX: al sumar el mic, el volumen de monitoreo 0,7 deja la salida −3,1 ± 0,1 dB
+// bajo 1,0 (sin instrumento: sólo suena la entrada monitoreada). Sin AC propio: el fader en MIX es la
+// misma decisión D22 que el de INPUT_FX.
+// Atrapa: la suma de MIX que ignora el volumen de monitoreo (el ring ya no lo trae: Δ = 0 dB).
+WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_e_MixSumHonoursTheMonitoringVolume) {
+    SCOPED_TRACE(name(path));
+    const auto full = runMix(path, 1.0f, kLevelBlocks, kLevelSkip);
+    const auto low = runMix(path, 0.7f, kLevelBlocks, kLevelSkip);
+
+    ASSERT_GT(rmsOf(full), kAudible) << "la referencia (volumen 1,0) no suena: el test no mide nada";
+    EXPECT_NEAR(dB(rmsOf(low), rmsOf(full)), -3.1, 0.1);
+}
+
+// AC-065.1.7 (f) — la toma que graba el looper en INPUT_FX es el bus ANTES del fader: grabada con el
+// volumen de monitoreo en 0,7 es bit a bit la misma que con 1,0.
+// Atrapa: el fader colocado antes del tap de grabación del looper (D22: la toma saldría −3,1 dB).
+WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_f_TheTakeIsRecordedBeforeTheFader) {
+    SCOPED_TRACE(name(path));
+    const auto atUnity = recordTakeInInputFx(path, 1.0f);
+    ASSERT_GT(rmsOf(atUnity), kAudible) << "la toma no tiene señal: el test no mide nada";
+
+    EXPECT_TRUE(bitIdentical(atUnity, recordTakeInInputFx(path, 0.7f)))
+        << "la toma cambió con el volumen de monitoreo en 0,7: el fader quedó antes del tap";
+}
