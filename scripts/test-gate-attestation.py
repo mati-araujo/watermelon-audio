@@ -2709,7 +2709,7 @@ class TestJobsDelRun(unittest.TestCase):
         self.assertEqual(self.escrito()["jobs"]["ios"], "success")
 
     def test_no_mira_la_conclusion_del_run_entero(self):
-        # AC-074.11. Bug (D71): un run en `failure` por la sombra (gate-final) bloquea aunque las ocho celdas estén verdes.
+        # AC-074.11. Bug (D71): un run en `failure` por gate-final (que no es celda) bloquea aunque las ocho celdas estén verdes.
         servir_run(self.api, run_d(conclusion="failure"), ocho_jobs() + [job_d("gate-final", "failure")])
         rc, _, err = self.correr()
         self.assertEqual(rc, 0, err)
@@ -2814,7 +2814,7 @@ class TestJobsDelRun(unittest.TestCase):
             self.assertFalse(os.path.exists(self.salida), nombre)
 
     def test_termina_con_las_ocho_completas_aunque_el_run_siga_corriendo(self):
-        # AC-074.11. Bug: esperar a gate-final (en sombra, no es celda): el publish esperaría por un job que no decide.
+        # AC-074.11. Bug: esperar a gate-final (que no es celda): el publish esperaría por un job que no decide.
         servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs() + [job_d("gate-final", None, "in_progress")])
         rc, _, err = self.correr()
         self.assertEqual(rc, 0, err)

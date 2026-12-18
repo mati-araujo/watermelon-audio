@@ -379,7 +379,7 @@ MUTANTES = [
     ("contradicción", "gate-final sale siempre 0 (la sombra de antes)",
      [('    return 1 if ev["bloquea"] else 0', "    return 0")],
      V_("test_un_bloqueo_es_rc_1_y_dice_que_bloquea", "test_contradiccion_es_rc_1_y_nombra_la_celda")),
-    ("contradicción", "sólo la contradicción con el filtro es rc 1 (D59, en sombra)",
+    ("contradicción", "sólo la contradicción con el filtro es rc 1 (D59, cuando gate-final aún no bloqueaba)",
      [('    return 1 if ev["bloquea"] else 0', '    return 1 if ev["contradicciones"] else 0')],
      V_("test_un_bloqueo_es_rc_1_y_dice_que_bloquea", "test_changes_en_failure_bloquea_de_punta_a_punta")),
     ("contradicción", "un pendible que corrió y falló no bloquea",
