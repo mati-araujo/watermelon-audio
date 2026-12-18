@@ -163,7 +163,16 @@ jobs:
           # `true` si el diff toca .github/local-gate.json; vacío hasta que se lee el diff (no saberlo vale «sí»).
           TOCA=""
 
+          # Lo que dijeron el filtro o su traductor es del PR: al log sólo pasa por una lista blanca, con prefijo `> `
+          # (el runner lee `::` al inicio de línea y `##[` como comandos). No toca $GITHUB_OUTPUT.
+          mostrar() {
+            [ -n "${T:-}" ] && [ -s "$T/$1" ] || return 0
+            echo "$1:"
+            { head -c 400 "$T/$1" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
+          }
+
           todas() {
+            mostrar filtro.err; mostrar salidas.err
             { for c in $CELDAS; do echo "$c=true"; done; echo "filtro=$1"; echo "release=true"; echo "ios-en-runner=true"; echo "toca-atestacion=${TOCA:-true}"; } >> "$GITHUB_OUTPUT"
             printf '### Filtro de celdas\n\nEl filtro no se consultó (%s): %s; corren todas las celdas.\n' "$1" "$2" >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -204,6 +213,7 @@ jobs:
           else
             RC=0
             python3 -I scripts/affected-gates.py --base "$BASE" --head "$HEAD" --formato json > "$T/filtro.json" 2> "$T/filtro.err" || RC=$?
+            [ "$RC" -eq 0 ] || mostrar filtro.err
             python3 -I scripts/gate-final.py salidas --json "$T/filtro.json" --rc "$RC" --resumen "$T/resumen.md" > "$T/salidas.txt" 2> "$T/salidas.err" \
               || todas invalido "gate-final.py no pudo traducir la salida del filtro"
           fi
@@ -481,7 +491,8 @@ jobs:
       # REQ-002 · S4 — la clase se ejercita ANTES del merge, y aca.
       #
       # Los tres jobs que la atestacion local hace saltear en el PR (`ios`,
-      # `build`, `cpp-tests-macos`) solo corren enteros en `push: master`. Por eso
+      # `build`, `cpp-tests-macos`) corren en `push: master` por celda, contra su base
+      # (AC-074.9): solo las que ese push afecta. Por eso
       # los tests que sincronizan con el reloj de pared tumbaron master tres veces
       # el 2026-08-20 sin que ningun PR se enterara: eran invisibles antes del
       # merge POR CONSTRUCCION.
@@ -496,9 +507,10 @@ jobs:
       # ---------------------------------------------------------------------
       # MINI-057. En el PR re-corre SOLO los tests que la corrida de arriba trazo
       # (`$BUILD/wait-trace/`, que deja el mismo run-cpp-tests.sh de este job, sobre
-      # el mismo arbol); sin traza valida corre todo y lo dice. En `push: master`
-      # corre la suite ENTERA: la traza es el atajo del PR, no la red (invariante
-      # D4 en el encabezado del script).
+      # el mismo arbol); sin traza valida corre todo y lo dice. Cuando este job corre
+      # en `push: master` (su celda afectada contra su base, no siempre) usa la suite
+      # ENTERA: la traza es el atajo del PR, no la red (invariante D4 en el
+      # encabezado del script).
       - name: Ningun test depende del reloj de pared — REQ-002
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then

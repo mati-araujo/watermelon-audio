@@ -507,7 +507,7 @@ def cmd_veredicto(a):
     changes, salidas, resultados, ajenas = leer_needs(texto)
     propia = evento == "pull_request" and es_de_este_repo(os.environ.get("HEAD_REPO_ID"), os.environ.get("REPO_ID"))
     atestacion = {}
-    if propia:
+    if propia and salidas.get("filtro") == "decidido" and changes == "success":
         atestacion = {c: consultar_atestacion(c) for c in LOCALES}
     ev = evaluar(changes, salidas, resultados, atestacion, evento, ajenas, cabeza_propia=propia)
     md = resumen(ev, evento)

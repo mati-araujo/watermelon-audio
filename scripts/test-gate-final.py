@@ -890,6 +890,19 @@ class TestVeredictoCli(Entorno):
         self.assertIn("atestada", [l for l in md.splitlines() if l.startswith("| build ")][0])
         self.assertEqual(rc, 0)
 
+    def test_sin_filtro_decidido_o_con_changes_roto_no_se_consulta_la_atestacion_AC_074_6(self):
+        # AC-074.6 (D78, D96). Bug: con el filtro en duda o `changes` caído la atestación no es una opinión válida:
+        # consultarla daría `atestada` a un build que nadie decidió.
+        casos = {"guarda": dict(filtro="guarda"), "indeterminado": dict(filtro="indeterminado"),
+                 "changes en failure": dict(changes="failure")}
+        for nombre, kw in casos.items():
+            with self.subTest(nombre):
+                self.setUp()
+                rc, _, _, md = self.veredicto(self.needs(res={"build": "skipped"}, **kw), att=self.vigentes(*LOCALES))
+                self.assertEqual(self.llamadas(), [])
+                self.assertNotIn("atestada", [l for l in md.splitlines() if l.startswith("| build ")][0])
+                self.assertEqual(rc, 1)
+
     def test_un_fork_que_toca_local_gate_json_es_rojo_AC_074_6(self):
         # AC-074.6 (D82). Bug: el sello no es una firma; una vez mergeado, la entrada falsa cuenta como propia.
         for nombre, toca in {"true": "true", "vacío": "", "raro": "talvez"}.items():
@@ -2072,6 +2085,35 @@ class TestCiGuarda(CeldasEnRepo, unittest.TestCase):
             d = self.verificar_diez(out)
             self.assertEqual({d[c] for c in OCHO}, {"true"})
             self.assertEqual((d["release"], d["filtro"]), ("true", esperado))
+
+    VENENO = "::add-mask::x\n##[group]y\n::error::z\n"
+
+    def _sin_comandos(self, log):
+        for l in log.splitlines():
+            self.assertFalse(l.startswith(("::", "##[")), repr(l))
+            if "add-mask" in l or "group" in l or "error" in l:
+                self.assertTrue(l.startswith("> "), repr(l))
+
+    def test_el_stderr_envenenado_del_filtro_sale_saneado_AC_074_8(self):
+        # AC-074.8. Bug: volcar `filtro.err` crudo al log: una línea `::add-mask::` o `##[group]` del filtro (código del PR)
+        # sería un comando del runner.
+        b = self.base(filtro="import sys\nsys.stderr.write(%r)\nsys.exit(3)\n" % self.VENENO)
+        h = self.commit({"docs/a.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        self._sin_comandos(log)
+        self.assertIn("add-mask", log, "el motivo se muestra, saneado")
+        self.assertNotIn("add-mask", out)
+
+    def test_el_stderr_envenenado_del_traductor_sale_saneado_al_caer_a_todas_AC_074_8(self):
+        # AC-074.8. Bug: `salidas.err` sin mostrar (el motivo se pierde) o mostrado crudo.
+        b = self.base(final="import sys\nsys.stderr.write(%r)\nsys.exit(1)\n" % self.VENENO)
+        h = self.commit({"docs/a.md": "x\n"})
+        rc, out, res, log = self.correr(b, h)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(self.salidas(out)["filtro"], "invalido")
+        self._sin_comandos(log)
+        self.assertIn("add-mask", log)
 
     def test_salida_vacia_o_json_invalido_da_todas_AC_074_1(self):
         for cuerpo in ("import sys\nsys.exit(0)\n", "print('esto no es json')\n", "print('{')\n",
