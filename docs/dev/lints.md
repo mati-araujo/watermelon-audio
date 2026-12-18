@@ -295,7 +295,7 @@ ningún archivo trackeado del repo caiga bajo una exclusión del perfil de `--tr
   `entrypoint`, `command`, `cmd`, `run` ni `shell`; una expresión en `shell:` o en `BASH_ENV`, `ENV` y afines es rojo,
   también bajo `env:`. Adentro de un escalar (un `run: |`, aunque imite esas claves) o en cualquier otro sitio cuenta
   como un `run:` y sólo admite `github.event_name` y `github.sha`; un comentario fuera de todo escalar no se interpola.
-  La excepción del paso `filter` de `changes` (tres expresiones exactas) sigue declarada aunque el paso ya no exista. No es un parser de YAML: es un recorrido
+  Sin excepciones (la del paso `filter` de `changes` salió: el paso ya no existe). No es un parser de YAML: es un recorrido
   por indentación y lo que no entiende es rojo: anclas, alias, `<<:`, claves entre comillas, un `$` o `{` armado por
   escape o por continuación de línea, y los saltos U+2028, U+2029 y U+0085. Que ningún job suba de `contents: read`
   ya lo cubre `permissions`.

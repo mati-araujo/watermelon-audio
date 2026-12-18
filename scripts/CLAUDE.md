@@ -65,8 +65,7 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   como clave propia). `with:` no vale para `script`, `args`, `entrypoint`, `command`, `cmd`, `run` ni `shell`;
   ninguna expresión en `shell:` ni en `BASH_ENV`/`ENV` y afines, ni bajo `env:`. Lo que cae dentro de un escalar
   (`run: |`, continuaciones, comentarios incluidos) es texto del `run:` y sólo admite `github.event_name` y
-  `github.sha`. La excepción del paso `filter` de `changes` (tres expresiones) sigue declarada aunque el paso ya no
-  exista en `ci.yml`. Es un recorrido por indentación con una
+  `github.sha`. Sin excepciones (la del paso `filter` de `changes` salió: el paso ya no existe). Es un recorrido por indentación con una
   pila de claves, no un parser de YAML, y lo que no entiende es rojo: anclas, alias, `<<:`, claves entre comillas,
   un `$`/`{` armado por escape o continuación de línea, y U+2028, U+2029 y U+0085.
 
