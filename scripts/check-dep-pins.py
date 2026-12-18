@@ -801,6 +801,9 @@ JOB_CHANGES = (
     "          BASE=\"${{ github.event.pull_request.base.sha }}\"\n"
     "          HEAD=\"${{ github.event.pull_request.head.sha }}\"\n")
 
+# Mismo paso, sin las dos líneas de pull_request: `before` es lo único que lo vuelve rojo.
+JOB_CHANGES_SIN_SHAS = JOB_CHANGES[:JOB_CHANGES.index("          BASE=")]
+
 
 def after_xcode(text):
     return mutate(".github/workflows/ci.yml", RUN_XCODE_IOS, RUN_XCODE_IOS + text)
@@ -1085,7 +1088,7 @@ CASES = [
      "ci-inyeccion"),
     ("un paso id filter que interpola github.event.before en su run ya no es excepcion", mutate(
         ".github/workflows/ci.yml", "jobs:\n",
-        "jobs:\n" + JOB_CHANGES + "          ANTES=\"${{ github.event.before }}\"\n"), "ci-inyeccion"),
+        "jobs:\n" + JOB_CHANGES_SIN_SHAS + "          ANTES=\"${{ github.event.before }}\"\n"), "ci-inyeccion"),
     ("un paso que no es filter dentro de changes no es la excepcion", mutate(
         ".github/workflows/ci.yml", "jobs:\n",
         "jobs:\n" + JOB_CHANGES.replace("id: filter", "id: otro")), "ci-inyeccion"),

@@ -4279,7 +4279,7 @@ class TestWorkflowCorte(WorkflowsBase, unittest.TestCase):
     def test_el_motivo_de_una_lectura_rota_sale_saneado_AC_074_10(self):
         # AC-074.10 (D101). Bug: mandar al log de `verificar` (que no lo tiene) o volcar el .err crudo: una línea
         # `::add-mask::` o `##[group]` del script sería un comando del runner.
-        veneno = "::add-mask::x\n##[group]y\nmotivo-real\n"
+        veneno = "::add-mask::x\n##[group]y\na\r::add-mask::t\nx\r##[group]y\nmotivo-real\n"
         run = wf_run(wf_nombrado(self.pasos("cortar"), self.RECHEQUEO))
         tmp = tempfile.mkdtemp(prefix="wma-rechequeo.")
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -4289,9 +4289,11 @@ class TestWorkflowCorte(WorkflowsBase, unittest.TestCase):
         rc, _, todo = wf_correr_bash(run, {"RUNNER_TEMP": tmp, "CORTE": "true", "SHA": "a" * 40, "GH_TOKEN": "x"}, cwd=tmp)
         self.assertNotEqual(rc, 0)
         self.assertIn("motivo-real", todo)
+        self.assertNotIn("##[", todo)
         for l in todo.splitlines():
             if l.startswith("::error::no se pudo"):
                 continue
+            self.assertFalse(l.startswith("::"), repr(l))
             self.assertFalse(l.startswith(("::", "##[")), repr(l))
             if "add-mask" in l or "group" in l or "motivo-real" in l:
                 self.assertTrue(l.startswith("> "), repr(l))

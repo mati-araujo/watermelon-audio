@@ -2086,10 +2086,13 @@ class TestCiGuarda(CeldasEnRepo, unittest.TestCase):
             self.assertEqual({d[c] for c in OCHO}, {"true"})
             self.assertEqual((d["release"], d["filtro"]), ("true", esperado))
 
-    VENENO = "::add-mask::x\n##[group]y\n::error::z\n"
+    # El runner parte líneas también en `\r`: `a\r::add-mask::t` es un comando si la lista blanca deja pasar el `\r`.
+    VENENO = "::add-mask::x\n##[group]y\n::error::z\na\r::add-mask::t\nx\r##[group]y\n"
 
     def _sin_comandos(self, log):
+        self.assertNotIn("##[", log)
         for l in log.splitlines():
+            self.assertFalse(l.startswith("::"), repr(l))
             self.assertFalse(l.startswith(("::", "##[")), repr(l))
             if "add-mask" in l or "group" in l or "error" in l:
                 self.assertTrue(l.startswith("> "), repr(l))
