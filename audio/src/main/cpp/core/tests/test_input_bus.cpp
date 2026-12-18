@@ -829,3 +829,108 @@ TEST(InputBusFader, AC_065_1_9_AStoppedEngineHonoursAMonitoringVolumeOfZero) {
 
     engine.setInputNode(nullptr);
 }
+
+// ===========================================================================
+// Guardas de no-regresión del camino directo (no-negociable de negocio de S1: lo que hoy suena y la
+// etapa no nombra, suena igual). Corren contra master 96ad6361 y contra la rama.
+// ===========================================================================
+
+namespace {
+
+constexpr int kFadeMs = 20;                    // 960 frames = 5 bloques de kBlock
+constexpr int kFadeBlocks = 6;                 // un bloque más que el fade, para estar en régimen
+
+/// `blocks` bloques por el camino de entrada pedido; devuelve el audio concatenado.
+std::vector<float> renderBlocks(Rig& rig, Delivery d, ToneSource& src, int blocks) {
+    std::vector<float> out, all;
+    for (int b = 0; b < blocks; ++b) {
+        EXPECT_TRUE(rig.step(d, src, out));
+        all.insert(all.end(), out.begin(), out.end());
+    }
+    return all;
+}
+
+}  // namespace
+
+// AC-065.2.1 — INPUT_FX por el camino directo (renderBlock con entrada), una pista sonando: pausar con
+// fade deja la salida en cero EXACTO (la pausa silencia los loops, como hoy) y reanudar los devuelve.
+// Control positivo del mismo test: antes de pausar la pista suena.
+// Atrapa: el fade aplicado antes del looper en el camino directo (la convergencia de D18 dejaba los
+// loops sonando en pausa).
+TEST(InputBusGuard, AC_065_2_1_DirectPathPausedSilencesTheLoops) {
+    Rig rig;
+    rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
+    rig.recordTrack();
+    ToneSource src(kToneHz, 0.0f);   // entrada muda: lo único que suena es el looper
+    renderBlocks(rig, Delivery::Callback, src, 4);
+    ASSERT_GT(rmsOf(renderBlocks(rig, Delivery::Callback, src, 4)), kAudible)
+        << "la pista no suena antes de pausar: el test no mide nada";
+
+    rig.engine.pauseWithFade(kFadeMs);
+    renderBlocks(rig, Delivery::Callback, src, kFadeBlocks);
+    const auto paused = renderBlocks(rig, Delivery::Callback, src, 4);
+    for (size_t i = 0; i < paused.size(); ++i) {
+        ASSERT_EQ(paused[i], 0.0f) << "muestra " << i << ": en pausa el looper no puede sonar";
+    }
+
+    rig.engine.resumeWithFade(kFadeMs);
+    renderBlocks(rig, Delivery::Callback, src, kFadeBlocks);
+    EXPECT_GT(rmsOf(renderBlocks(rig, Delivery::Callback, src, 4)), kAudible)
+        << "al reanudar la pista tiene que volver";
+}
+
+// AC-065.2.1 — la pausa también silencia el micrófono monitoreado del camino directo (sin pista), y el
+// fade cierra la señal: el bloque de la rampa baja y no sube.
+// Atrapa: el fade que no llega al mic en INPUT_FX por callback.
+TEST(InputBusGuard, AC_065_2_1_DirectPathPausedSilencesTheMonitoredInput) {
+    Rig rig;
+    rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
+    ToneSource src(kToneHz, 0.2f);
+    renderBlocks(rig, Delivery::Callback, src, 8);
+    ASSERT_GT(rmsOf(renderBlocks(rig, Delivery::Callback, src, 4)), kAudible);
+
+    rig.engine.pauseWithFade(kFadeMs);
+    renderBlocks(rig, Delivery::Callback, src, kFadeBlocks);
+    const auto paused = renderBlocks(rig, Delivery::Callback, src, 4);
+    for (size_t i = 0; i < paused.size(); ++i) {
+        ASSERT_EQ(paused[i], 0.0f) << "muestra " << i;
+    }
+}
+
+// AC-065.2.1 — el volumen del instrumento NO toca el camino directo (hoy no lo lleva): la salida de
+// INPUT_FX por callback, con mic y pista, es bit a bit la misma con synthVolume 0,5 que con 1,0.
+// Atrapa: el synthVolume aplicado en el camino directo al converger con applyEffectsAndLooper.
+TEST(InputBusGuard, AC_065_2_1_DirectPathIgnoresTheSynthVolume) {
+    auto render = [](float synthVolume) {
+        Rig rig;
+        rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
+        rig.recordTrack();
+        rig.engine.setSynthVolume(synthVolume);
+        ToneSource src(kToneHz, 0.1f);
+        return renderBlocks(rig, Delivery::Callback, src, 16);
+    };
+    const auto full = render(1.0f);
+    ASSERT_GT(rmsOf(full), kAudible);
+    EXPECT_TRUE(bitIdentical(full, render(0.5f)))
+        << "el volumen del instrumento cambió la salida del camino directo";
+}
+
+// AC-065.2.1 — en CHAOS_PAD y en MIX con entrada por callback la pausa NO silencia los loops (el fade
+// va antes del looper, como hoy): la pista sigue sonando con el motor en pausa.
+// Atrapa: arreglar la pausa del camino directo moviendo el fade después del looper para TODOS los
+// caminos (los loops de las escenas de NoisyPad se callarían al cambiar de escena).
+TEST(InputBusGuard, AC_065_2_1_PausedChaosPadAndMixKeepTheLoopsPlaying) {
+    for (Mode mode : {Mode::ChaosPad, Mode::Mix}) {
+        SCOPED_TRACE(name(mode));
+        Rig rig;
+        rig.setScene(mode, /*monitoring=*/true, /*instrument=*/false);
+        rig.recordTrack();
+        ToneSource src(kToneHz, 0.0f);
+        renderBlocks(rig, Delivery::Callback, src, 4);
+
+        rig.engine.pauseWithFade(kFadeMs);
+        renderBlocks(rig, Delivery::Callback, src, kFadeBlocks);
+        EXPECT_GT(rmsOf(renderBlocks(rig, Delivery::Callback, src, 4)), kAudible)
+            << "con el motor en pausa el looper dejó de sonar";
+    }
+}
