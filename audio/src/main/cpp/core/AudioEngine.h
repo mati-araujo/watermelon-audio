@@ -1024,6 +1024,9 @@ private:
     /** Render INPUT_FX mode: input through effect chain */
     void renderInputFx(float* output, int32_t numFrames);
 
+    /** Bloque sin fuente: buffer temporal en cero y por la cadena y el looper (REQ-065 D5/D27) */
+    void renderSilentBlock(float* output, int32_t numFrames);
+
     /** Render SOUNDFONT mode: SoundFont engine + arp + effects */
     void renderSoundFont(float* output, int32_t numFrames);
 

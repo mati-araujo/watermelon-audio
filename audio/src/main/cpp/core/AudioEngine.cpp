@@ -1363,6 +1363,15 @@ void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames) {
     // was, whatever the ticket said.
 }
 
+void AudioEngine::renderSilentBlock(float* output, int32_t numFrames) {
+    // REQ-065 D5 — un camino sin fuente (oscilador apagado, sin datos de entrada, sin engine) NO
+    // sale con la salida en ceros: pone en cero el buffer TEMPORAL y pasa por la cadena. Asi el
+    // looper y el tick del transport corren una vez por bloque y las colas de reverb/delay decaen.
+    // La salida la escribe applyEffectsAndLooper; ponerla en cero aca la dejaba sin looper.
+    simd::clearBuffer(mOutputStage.getTempBuffer(), numFrames * 2);
+    applyEffectsAndLooper(output, numFrames);
+}
+
 void AudioEngine::captureMonitoringBlock(InputNode* inputNode, int32_t numFrames,
                                          bool hasInputMonitoring) {
     mMonitoringFramesRead = 0;
@@ -1468,7 +1477,7 @@ void AudioEngine::renderInputFx(float* output, int32_t numFrames) {
             // DC block + effects + fade + output
             applyEffectsAndLooper(output, numFrames);
         } else {
-            std::fill_n(output, totalSamples, 0.0f);
+            renderSilentBlock(output, numFrames);
         }
     } else {
         std::fill_n(output, totalSamples, 0.0f);
@@ -1478,7 +1487,7 @@ void AudioEngine::renderInputFx(float* output, int32_t numFrames) {
 void AudioEngine::renderSoundFont(float* output, int32_t numFrames) {
     auto* sfEngine = mEngineDispatcher.getSoundFontEngine();
     if (!sfEngine) {
-        std::fill_n(output, numFrames * 2, 0.0f);
+        renderSilentBlock(output, numFrames);
         return;
     }
 
@@ -1586,7 +1595,7 @@ void AudioEngine::renderSingleTouch(float* output, int32_t numFrames,
         applyEffectsAndLooper(output, numFrames);
 
     } else {
-        std::fill_n(output, totalSamples, 0.0f);
+        renderSilentBlock(output, numFrames);
     }
 }
 
@@ -1649,7 +1658,7 @@ void AudioEngine::renderDualTouch(float* output, int32_t numFrames,
 
     } else {
         mDualTouch.abandonSlotVoices();
-        std::fill_n(output, totalSamples, 0.0f);
+        renderSilentBlock(output, numFrames);
     }
 }
 

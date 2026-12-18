@@ -39,12 +39,9 @@ constexpr int kDryTrack = 1;
 /// El motor sin instrumento: sólo se oye lo que ponga el looper. Es lo que
 /// permite atribuir cada muestra a la pista y no al synth.
 ///
-/// 🔴 El silencio se hace por AMPLITUD, no con `setOscillatorEnabled(false)`.
-/// Medido: con el oscilador deshabilitado, `renderVoiceSystem` hace
-/// `std::fill_n(output, 0)` y **no llama a `applyEffectsAndLooper`** — o sea que
-/// el looper entero enmudece con el instrumento apagado. Ese camino es anterior a
-/// este REQ y queda anotado en las Notas de la etapa; acá sólo hay que no
-/// pisarlo, porque si no el test mide silencio y cualquier aserción floja pasa.
+/// El silencio se hace por AMPLITUD y se deja el oscilador habilitado: es el modo más simple de
+/// atribuir cada muestra a la pista. Con el oscilador apagado el looper también suena (REQ-065 D5:
+/// ese camino ya no sale con la salida en ceros), pero eso lo cubre `test_input_bus.cpp`.
 void silenceTheInstrument(AudioEngine& engine) {
     engine.setOscillatorEnabled(true);
     engine.setMasterVolume(1.0f);
