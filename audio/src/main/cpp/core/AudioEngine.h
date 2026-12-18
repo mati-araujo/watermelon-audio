@@ -1025,7 +1025,8 @@ private:
     void renderInputFx(float* output, int32_t numFrames);
 
     /** Bloque sin fuente: buffer temporal en cero y por la cadena y el looper (REQ-065 D5/D27) */
-    void renderSilentBlock(float* output, int32_t numFrames);
+    void renderSilentBlock(float* output, int32_t numFrames,
+                           float monitorGainStart = 1.0f, float monitorGainEnd = 1.0f);
 
     /** Render SOUNDFONT mode: SoundFont engine + arp + effects */
     void renderSoundFont(float* output, int32_t numFrames);
@@ -1076,7 +1077,15 @@ private:
      * the monitored input is summed after every render path has returned. See
      * applyMasterAndProtectOutput().
      */
-    void applyEffectsAndLooper(float* output, int32_t numFrames);
+    void applyEffectsAndLooper(float* output, int32_t numFrames,
+                               float monitorGainStart = 1.0f, float monitorGainEnd = 1.0f);
+
+    /**
+     * REQ-065 D22 — rampa del fader de monitoreo de ESTE bloque, una vez por bloque. Lee el
+     * volumen del nodo y rampea desde el del bloque anterior (como `mSynthVolumePrev`).
+     * Con el monitoreo apagado sigue el volumen sin rampa: encender no hace un fade-in.
+     */
+    void beginMonitorFader(InputNode* inputNode, bool monitoringEnabled);
 
     /**
      * The tail of every block: master volume, then the output protection chain,
@@ -1251,6 +1260,12 @@ private:
     // applyEffectsAndLooper.
     std::atomic<float> mSynthVolume{1.0f};
     float mSynthVolumePrev{1.0f};
+
+    // Fader del volumen de monitoreo (REQ-065 D22), estado del thread de audio. `Prev` es el valor
+    // del bloque anterior; Start/End la rampa del bloque en curso (beginMonitorFader).
+    float mMonitorVolumePrev{1.0f};
+    float mMonitorFaderStart{1.0f};
+    float mMonitorFaderEnd{1.0f};
 
     FadeController mFadeCtrl;  // Phase 1E: Extracted fade/pause management
 

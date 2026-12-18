@@ -337,16 +337,11 @@ void InputNode::processCapturedBlock(float* stereo, int numFrames,
     if (!mMonitoringEnabled.load(std::memory_order_relaxed)) {
         return;
     }
-    const float monitorVolume = mMonitoringVolume.load(std::memory_order_relaxed);
-    const float* toWrite = stereo;
-    if (std::abs(monitorVolume - 1.0f) > 0.001f) {
-        for (size_t i = 0; i < numSamples; ++i) {
-            mMonitorTempBuffer[i] = stereo[i] * monitorVolume;
-        }
-        toWrite = mMonitorTempBuffer.data();
-    }
+    // REQ-065 D17 — el ring lleva la entrada SECA (despues de ganancia, DC y compuerta): el
+    // volumen de monitoreo es un fader del thread de salida (AudioEngine), no parte de la
+    // senal. Escalarla aca hacia que la cadena de efectos viera la entrada ya bajada.
     if (mMonitoringBuffer.availableToWrite() >= numSamples) {
-        mMonitoringBuffer.write(toWrite, numSamples);
+        mMonitoringBuffer.write(stereo, numSamples);
     } else {
         // WD-1.1 — era un LOGW, y los macros de este archivo NO son
         // condicionales: sobrevivia a release. Ademas un overflow de monitoring

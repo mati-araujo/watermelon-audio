@@ -1275,7 +1275,8 @@ int AudioEngine::getWaveformSamples(float* buffer, int size) {
 
 // ========== RENDER SUB-METHODS (Step 8 decomposition) ==========
 
-void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames) {
+void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames,
+                                        float monitorGainStart, float monitorGainEnd) {
     // DC block
     mOutputStage.dcBlock(mOutputStage.getTempBuffer(), numFrames);
 
@@ -1349,7 +1350,8 @@ void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames) {
     // Captures the faded synth/FX signal for recording; then mixes the loop
     // playback into `output`. Loop playback is intentionally NOT scaled by
     // the engine fade so loops remain audible during scene changes.
-    mAudioLooper.process(output, numFrames, playFrameAtBlockStart);
+    // El fader de monitoreo (REQ-065 D22) va DENTRO de process(), entre el tap y la suma de pistas.
+    mAudioLooper.process(output, numFrames, playFrameAtBlockStart, monitorGainStart, monitorGainEnd);
 
     // The master volume and the output protection chain used to live here, and
     // that is exactly what made the master miss the monitored input: this
@@ -1363,13 +1365,25 @@ void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames) {
     // was, whatever the ticket said.
 }
 
-void AudioEngine::renderSilentBlock(float* output, int32_t numFrames) {
+void AudioEngine::beginMonitorFader(InputNode* inputNode, bool monitoringEnabled) {
+    mMonitorFaderStart = 1.0f;
+    mMonitorFaderEnd = 1.0f;
+    if (inputNode == nullptr) return;
+
+    const float volume = inputNode->getMonitoringVolume();
+    mMonitorFaderStart = monitoringEnabled ? mMonitorVolumePrev : volume;
+    mMonitorFaderEnd = volume;
+    mMonitorVolumePrev = volume;
+}
+
+void AudioEngine::renderSilentBlock(float* output, int32_t numFrames,
+                                    float monitorGainStart, float monitorGainEnd) {
     // REQ-065 D5 — un camino sin fuente (oscilador apagado, sin datos de entrada, sin engine) NO
     // sale con la salida en ceros: pone en cero el buffer TEMPORAL y pasa por la cadena. Asi el
     // looper y el tick del transport corren una vez por bloque y las colas de reverb/delay decaen.
     // La salida la escribe applyEffectsAndLooper; ponerla en cero aca la dejaba sin looper.
     simd::clearBuffer(mOutputStage.getTempBuffer(), numFrames * 2);
-    applyEffectsAndLooper(output, numFrames);
+    applyEffectsAndLooper(output, numFrames, monitorGainStart, monitorGainEnd);
 }
 
 void AudioEngine::captureMonitoringBlock(InputNode* inputNode, int32_t numFrames,
@@ -1432,6 +1446,11 @@ watermelon_audio::IAudioCallback::Result AudioEngine::handleNotRunning(
             output[i] = 0.0f;
         }
 
+        // Fader de monitoreo (REQ-065 D22): el ring ya no trae el volumen.
+        if (mMonitorFaderStart != 1.0f || mMonitorFaderEnd != 1.0f) {
+            simd::applyStereoGainRamp(output, numFrames, mMonitorFaderStart, mMonitorFaderEnd);
+        }
+
         // A stopped engine is still an output path, and it used to be the only
         // one that handed the microphone to the device raw: no master, and no
         // protection at all, with the default +12 dB of input gain in front of
@@ -1474,10 +1493,10 @@ void AudioEngine::renderInputFx(float* output, int32_t numFrames) {
                             totalSamples - samplesRead, 0.0f);
             }
 
-            // DC block + effects + fade + output
-            applyEffectsAndLooper(output, numFrames);
+            // DC block + effects + fade + fader de monitoreo + output
+            applyEffectsAndLooper(output, numFrames, mMonitorFaderStart, mMonitorFaderEnd);
         } else {
-            renderSilentBlock(output, numFrames);
+            renderSilentBlock(output, numFrames, mMonitorFaderStart, mMonitorFaderEnd);
         }
     } else {
         std::fill_n(output, totalSamples, 0.0f);
@@ -1688,6 +1707,14 @@ void AudioEngine::handleMixMonitoring(float* output, int32_t numFrames,
     // Only mix input in MIX mode (oscillator enabled + input monitoring enabled)
     if (!oscillatorEnabled || !hasInputMonitoring) return;
 
+    // Fader de monitoreo (REQ-065 D22) sobre el snapshot, EN SU LUGAR y despues de que el vocoder
+    // tomo su copia (feedVocoderModulator corre antes, en el render): el modulador recibe la
+    // entrada sin fader. Una sola pasada, y ninguna con el fader en 1,0.
+    if (mMonitoringFramesRead > 0 && (mMonitorFaderStart != 1.0f || mMonitorFaderEnd != 1.0f)) {
+        simd::applyStereoGainRamp(mMonitoringBuffer.data(), mMonitoringFramesRead,
+                                  mMonitorFaderStart, mMonitorFaderEnd);
+    }
+
     if (mMixerNode) {
         // 1. Copy the instrument bus to mOscillatorBuffer (non-interleaved).
         //    NOT the oscillator, despite the name: by this point `output` is the
@@ -1806,6 +1833,8 @@ watermelon_audio::IAudioCallback::Result AudioEngine::processAudioBlock(
         // stopped path below does too.
         const bool monitoringEnabled = inputNode && inputNode->isMonitoringEnabled();
         captureMonitoringBlock(inputNode, numFrames, monitoringEnabled);
+        // El ring lleva la entrada SECA (D17): el volumen de monitoreo es un fader de este thread.
+        beginMonitorFader(inputNode, monitoringEnabled);
 
         // Not-Running: silence + monitoring
         if (state != EngineState::Running) {
