@@ -17,7 +17,7 @@ El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md)
   != 'false'` (D95): el valor vacío de una salida (un `changes` caído) hace CORRER el job, sólo un `false` explícito lo
   saltea, y un job no necesario queda `skipped`, nunca ausente. `build` y `cpp-tests-macos` suman `atestada-<celda> !=
   'true'`; `ios` suma `ios-en-runner != 'false'` (`changes` lo pone en `false` sólo en un `pull_request` con el filtro
-  `decidido`: ahí `ios` no corre en el runner y queda pendiente, D10). `lints` corre siempre y `gate-final` bloquea.
+  `decidido`: ahí `ios` no corre en el runner y queda pendiente, D10, salvo en un PR de release: ahí falta y bloquea). `lints` corre siempre y `gate-final` bloquea.
 - El paso `celdas` NO lleva `continue-on-error` (D96): si no decide, `changes` falla, todo corre y `gate-final` queda rojo.
   Que el filtro no pueda decidir (base inalcanzable, salida inválida) no es un paso fallido: da las 8 en `true` (`todas`).
 - Un push a master mide cada celda contra SU base, no contra `event.before` (AC-074.9, D97): `gate-final.py salidas-push` toma los
