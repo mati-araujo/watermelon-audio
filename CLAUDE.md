@@ -66,8 +66,9 @@ su tipo como entrada del CHANGELOG público (`docs/dev/commits-y-changelog.md`).
 ## Comandos
 
 `[gate]` = lo corre `bash scripts/gate.sh`, que si da verde atesta **por celda** (`build`, `ios`, `cpp-tests-macos`,
-`windows-cross`). En un PR, `changes` corre sólo las celdas que el filtro afecta y, con la atestación de una celda
-vigente, el CI no la repite; en push a master corre lo afectado, con base por celda, y la atestación no cuenta
+`windows-cross`). En un PR, `changes` corre sólo las celdas que el filtro afecta; `build` y `cpp-tests-macos` con atestación
+vigente quedan `skipped`, `ios` no corre en el runner (sin atestación vigente queda pendiente) y `windows-cross` corre si está
+afectada aunque esté atestada. En push a master corre lo afectado, con base por celda, y la atestación no cuenta
 (`docs/ci/local_first.md` §7). `gate-final` decide. `--only <gate>` itera sin atestar; `--with-sanitizers` suma
 ASan/UBSan, tampoco atesta. Los jobs de ubuntu (`cpp-tests`, `-asan`, `-tsan`) nunca se atestan: **el TSan de Linux es la única
 autoridad sobre carreras** (`docs/ci/local_first.md`).

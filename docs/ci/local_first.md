@@ -83,8 +83,7 @@ Linux-only:             cpp-tests (162s) + asan (238s) + tsan (295s)         =  
 > **La conclusión de §7.1 —los tres de ubuntu no se atestan— NO cambia, pero ahora se apoya
 > en una sola pata: la de arriba.** El TSan de Linux/libstdc++ es irreemplazable *porque es
 > otro sanitizer*, no porque sea barato. Atestarlos sería cambiar un chequeo fuerte por uno
-> más débil y registrarlo como prueba, que es exactamente lo que el verificador de la
-> atestación declara no ser (`verify-attestation.sh` hasta REQ-074 S5; hoy `gate-attestation.py verificar`). La única forma en que tendría sentido es que la corrida local fuera la
+> más débil y registrarlo como prueba. La única forma en que tendría sentido es que la corrida local fuera la
 > **misma toolchain** (los sanitizers en un contenedor con la imagen del CI), no los mismos
 > tests — y en un Mac ARM eso obliga a emular x86 o a cambiar de arquitectura respecto del
 > runner, con lo que la equivalencia se rompe de nuevo.
@@ -193,10 +192,10 @@ leyendo el código.
 
 ### 7.1 El reparto: qué se atesta y qué no
 
-`ios`, `build` y `cpp-tests-macos` se atestan. Los tres de ubuntu **nunca**, por §2 y §3.
+`build`, `ios`, `cpp-tests-macos` y `windows-cross` se atestan (`CELDAS_LOCALES`, `gate-attestation.py:31`). Los tres de ubuntu **nunca**, por §2 y §3.
 
-Y la atestación vale **sólo en `pull_request`**. En `push: master` el CI paga su costo entero,
-siempre. Eso resuelve de un plumazo la pregunta 5 —el disparador del camino "release"— porque
+Y la atestación vale **sólo en `pull_request`**. En `push: master` la atestación no cuenta y el CI corre
+lo afectado, cada celda contra su base (§7.5). Eso resuelve de un plumazo la pregunta 5 —el disparador del camino "release"— porque
 todo commit tageable **es** un commit de master, así que ya está verificado de forma
 independiente y con el mismo toolchain que después construye el artefacto.
 
@@ -286,8 +285,9 @@ runner; `ios` no corre en el runner de un PR con el filtro decidido (`ios-en-run
 > **Por qué es seguro:** el paso lleva `continue-on-error` y un techo de 1 min, así que no puede poner rojo a `changes`, y
 > un output ausente (paso caído, vencido o que no llegó) es «el job corre». Lo que `verificar` imprime es del PR: va a un
 > archivo y al log sólo llega saneado. Cualquier cosa inesperada hace que el gate CORRA, y si el código está mal el gate lo
-> pone rojo. Si falla el JOB `changes` (no el paso), los jobs quedan `skipped` sin que nadie los haya atestado; lo que lo
-> frena es `gate-final`, que trata un `changes` que no terminó en `success` como bloqueo. Que el job ya atestado figure
+> pone rojo. Si falla el JOB `changes` (no el paso), sus salidas quedan vacías y los jobs CORREN: cada `if:` sólo saltea con un
+> `false` explícito (`ci.yml:89-90`, `:133-134`). `gate-final` además bloquea un `changes` que no terminó en `success`
+> (`gate-final.py:393-394`). Que el job ya atestado figure
 > `skipped` y no `success` lo explica `gate-final` (`atestada-<celda>` más la atestación por celda vigente): un `success`
 > siempre corrió de verdad.
 
@@ -295,9 +295,10 @@ runner; `ios` no corre en el runner de un PR con el filtro decidido (`ios-en-run
 falló). Los checks de un PR son `lints`, `windows-cross` y `gate-final` (esa lista es de la protección de rama, un ajuste del
 repo que el árbol no muestra). En un push la atestación no cuenta (`_nota_atestacion`): `success` significa que corrió, y
 la celda no afectada se mide contra su propia base, el último ancestro first-parent cuyo run `push` la tiene en `success`
-(`gate-final.py salidas-push`; sin base, no se sabe y bloquea). Una celda en `cancelled` bloquea (`cancelada`, esté
-afectada o no); un resultado que `gate-final` no conoce, como `abandoned` (no está en `CONOCIDOS`), cae en «no se sabe» y
-también bloquea.
+(`gate-final.py salidas-push`). Una celda sin base se marca afectada y corre, y con la API ilegible corren las ocho
+(`combinar_push`, `calcular_push`). Una celda en `cancelled` bloquea (`cancelada`, esté afectada o no); un resultado que
+`gate-final` no reconoce, como `abandoned`, cae en la última rama de la cadena de `elif` de `evaluar` («no se sabe») y
+también bloquea (`CONOCIDOS` no se lee en ningún lado).
 
 ### Riesgos conocidos del flujo de release
 
@@ -306,8 +307,9 @@ también bloquea.
   commit: `wait-for-ci.sh` espera sus jobs y `probada` exige las ocho celdas sobre S antes de tagear. No hay un check de PR
   que lo impida.
 - **M3: release-please reescribe su rama.** Si se vuelve a disparar y la rama del PR se rehace (force-push), se lleva el
-  commit de la atestación. Procedimiento: repetir el paso 3 de `docs/release.md` sobre la rama nueva, o mergear y atestar
-  por `atestacion/<S>`.
+  commit de la atestación. Procedimiento: repetir el paso 3 de `docs/release.md` (re-atestar la rama nueva con `gate.sh`). Mergear sin
+  re-atestar no sirve con `gate-final` requerido: el PR de release tiene `release=true`, no admite pendientes, e `ios`
+  no corre en el runner de un PR, así que queda «falta» y bloquea.
 
 ### 7.6 `strict: true` se apagó
 

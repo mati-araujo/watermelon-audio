@@ -57,11 +57,13 @@ Si corriera en cada push, cualquier merge abriría un PR de release y arrastrar�
    git push origin HEAD:release-please--branches--master
    ```
    Sin el `.sf3`, `cpp-tests-macos` se atesta pero para un release **no vale** (lo que depende de él no se
-   probó). Después de pushear se espera el CI del PR: su `gate-final` informa en el resumen qué dice «probada
-   para un release» sobre el árbol del PR, sin bloquear.
+   probó). Después de pushear se espera el CI del PR: su `gate-final` agrega al resumen qué dice «probada
+   para un release» sobre el árbol del PR (esa sección es informativa), pero `gate-final` sí bloquea: sin atestación
+   vigente de `ios` (no corre en el runner de un PR) el PR de release no se puede mergear.
 
    > Si `Release Please` reescribe la rama del PR (otro merge a `master` y un nuevo disparo), el commit de
-   > atestación se pierde. Se repite el paso, o se mergea y se atesta con `atestacion/<S>` (abajo).
+   > atestación se pierde. Se repite el paso: re-atestar la rama nueva. Mergear sin eso no sirve con `gate-final`
+   > requerido (el PR de release no admite pendientes).
 4. Mergear el PR de release.
 5. **Disparar `Release Please` otra vez.** `verificar` toma el merge commit del PR como S, espera los jobs
    del run `push` del CI sobre S (`scripts/wait-for-ci.sh`) y corre `gate-attestation.py probada` sobre S. Si
