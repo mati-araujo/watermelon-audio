@@ -1022,7 +1022,7 @@ private:
     watermelon_audio::IAudioCallback::Result handleNotRunning(float* output, int32_t numFrames);
 
     /** Render INPUT_FX mode: input through effect chain */
-    void renderInputFx(float* output, int32_t numFrames, InputNode* inputNode);
+    void renderInputFx(float* output, int32_t numFrames);
 
     /** Render SOUNDFONT mode: SoundFont engine + arp + effects */
     void renderSoundFont(float* output, int32_t numFrames);

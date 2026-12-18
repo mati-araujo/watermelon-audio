@@ -1441,7 +1441,7 @@ watermelon_audio::IAudioCallback::Result AudioEngine::handleNotRunning(
     return watermelon_audio::IAudioCallback::Result::CONTINUE;
 }
 
-void AudioEngine::renderInputFx(float* output, int32_t numFrames, InputNode* inputNode) {
+void AudioEngine::renderInputFx(float* output, int32_t numFrames) {
     const int32_t totalSamples = numFrames * 2;
 
     // WD-1.1 — aca vivian DOS `wma::logMessage` directos mas, que la auditoria
@@ -1449,14 +1449,18 @@ void AudioEngine::renderInputFx(float* output, int32_t numFrames, InputNode* inp
     // los bloques de onAudioReady —llamada directa, saltea los macros, sobrevive
     // a NDEBUG— y en un path que corre por bloque en modo INPUT_FX de Oboe.
 
-    // 1. Read input samples into temp buffer
+    // REQ-065 D6 — la entrada sale del snapshot que dejo captureMonitoringBlock(), NO del ring:
+    // el ring ya se leyo una vez en este bloque y una segunda lectura lo encontraba vacio (el
+    // bloque salia mudo y el looper no corria). Nadie mas que captureMonitoringBlock lee el ring
+    // en el thread de salida.
     if (mOutputStage.getTempBufferSize() >= static_cast<size_t>(totalSamples)) {
-        int framesRead = inputNode->getMonitoringSamples(mOutputStage.getTempBuffer(), numFrames);
+        const int framesRead = std::min(mMonitoringFramesRead, numFrames);
 
         if (framesRead > 0) {
+            const int32_t samplesRead = framesRead * 2;
+            std::copy_n(mMonitoringBuffer.data(), samplesRead, mOutputStage.getTempBuffer());
             // Zero-pad if fewer frames than requested
             if (framesRead < numFrames) {
-                int32_t samplesRead = framesRead * 2;
                 std::fill_n(mOutputStage.getTempBuffer() + samplesRead,
                             totalSamples - samplesRead, 0.0f);
             }
@@ -1822,7 +1826,7 @@ watermelon_audio::IAudioCallback::Result AudioEngine::processAudioBlock(
         // Render per mode
         bool rendersDual = false;
         if (!oscillatorEnabled && hasInputMonitoring) {
-            renderInputFx(outputData, numFrames, inputNode);
+            renderInputFx(outputData, numFrames);
 
         } else if (cachedEngineType == static_cast<int>(EngineTypeId::SOUNDFONT)
                    && mEngineDispatcher.getSoundFontEngine() && oscillatorEnabled) {
