@@ -117,7 +117,7 @@ jobs:
           if ! python3 -I scripts/gate-attestation.py pr-de-release > "$SALIDA" 2> "$RUNNER_TEMP/pr-de-release.err"; then
             echo "::error::no se pudo volver a leer el PR de release: no se corta (el motivo, saneado, va abajo)"
             # Lo que dijo el script es del PR: lista blanca y prefijo `> ` (el runner lee `::` y `##[` como comandos).
-            { head -c 400 "$RUNNER_TEMP/pr-de-release.err" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
+            { tail -c 400 "$RUNNER_TEMP/pr-de-release.err" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
             exit 1
           fi
           CORTE_AHORA="$(sed -n 's/^corte=//p' "$SALIDA")"

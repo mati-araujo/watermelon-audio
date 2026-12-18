@@ -168,7 +168,7 @@ jobs:
           mostrar() {
             [ -n "${T:-}" ] && [ -s "$T/$1" ] || return 0
             echo "$1:"
-            { head -c 400 "$T/$1" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
+            { tail -c 400 "$T/$1" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
           }
 
           todas() {
@@ -285,7 +285,7 @@ jobs:
               python3 -I scripts/gate-attestation.py verificar "$celda" > "$T/$celda.log" 2>&1 || RC=$?
               [ "$RC" -ne 0 ] || valor=true
               echo "verificar $celda: rc=$RC"
-              { head -c 400 "$T/$celda.log" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
+              { tail -c 400 "$T/$celda.log" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
             fi
             echo "atestada-$celda=$valor" >> "$GITHUB_OUTPUT"
           done
