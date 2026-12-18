@@ -5,7 +5,7 @@
 # scripts/test-gate-attestation.py y los mutantes de scripts/mutate-gate-attestation.py; que el paso `atestadas`
 # de ci.yml lo llame bien, scripts/test-gate-final.py.
 #
-# Corre en segundos, sin toolchain: solo git y python3. Por eso vive en el job `cpp-tests` de ubuntu y no en
+# Corre en segundos, sin toolchain: solo git y python3. Por eso vive en el job `lints` de ubuntu y no en
 # ninguno de macOS.
 #
 #   bash scripts/test-attestation.sh
@@ -29,8 +29,8 @@ FAIL=0
 cd "$REPO_ROOT"
 
 # La atestacion es segura porque `push: master`
-# corre el gate entero — es la segunda linea que respalda al camino rapido. Pero
-# eso sólo vale si el CI de master no se puede cancelar, y con el grupo de
+# corre cada celda afectada contra su base (AC-074.9) — es la segunda linea que
+# respalda al camino rapido. Pero eso sólo vale si el CI de master no se puede cancelar, y con el grupo de
 # concurrencia derivado del ref se cancelaba el 21% de las veces (ver el
 # comentario del bloque `concurrency:` en ci.yml, que trae la medición).
 #
