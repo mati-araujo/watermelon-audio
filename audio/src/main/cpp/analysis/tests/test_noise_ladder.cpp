@@ -3,8 +3,9 @@
  *
  * El instrumento vive en `support/NoiseLadder.h` (ver su cabecera). Aca:
  *   · los CONTROLES, que corren siempre y sin corpus: el escalon ∞ es el clip limpio bit a bit, el SNR
- *     sale contra la ventana del ataque, a 10 dB las metricas difieren de ∞, y el remuestreo de las tomas
- *     reales conserva nivel y zumbido;
+ *     sale contra la ventana del ataque, a 10 dB las metricas difieren de ∞, el remuestreo de las tomas
+ *     reales conserva nivel y zumbido, un golpe en el ruido previo cuenta como ataque aunque el modo
+ *     rapido reapunte despues, y una lectura del zumbido no cuenta como sustain;
  *   · la LINEA DE BASE en el subconjunto de la suite (6 clips × {∞, 30, 20, 10} dB, ruido blanco + 50 Hz),
  *     contra `tests/baseline/escalera-snr.tsv`. Se regenera con
  *     `WMA_NOISE_LADDER_BASELINE_UPDATE=1 bash scripts/run-cpp-tests.sh -R NoiseLadder` y su diff ES la
@@ -20,6 +21,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -90,7 +93,7 @@ TEST(NoiseLadder, TheInfiniteStepIsTheCleanClipBitForBit) {
     const double f0 = 110.0;
     const std::vector<float> clip = syntheticPluck(rate, f0, 4.0, 0.2);
     const corpus::Entry e = syntheticEntry(f0);
-    const LadderCell inf = runCell(clip, rate, 0, e, Noise::kWhiteHum, kSnrInfinite, 7u);
+    const LadderCell inf = runCell(clip, rate, 0, e, nullptr, Noise::kWhiteHum, kSnrInfinite, 7u);
 
     const int64_t pre = static_cast<int64_t>(std::llround(kPrerollSeconds * rate));
     std::vector<float> clean(static_cast<size_t>(pre), 0.0f);
@@ -127,8 +130,8 @@ TEST(NoiseLadder, TenDecibelsIsNotInfinity) {
     const double f0 = 110.0;
     const std::vector<float> clip = syntheticPluck(rate, f0, 4.0, 0.2);
     const corpus::Entry e = syntheticEntry(f0);
-    const LadderCell inf = runCell(clip, rate, 0, e, Noise::kWhiteHum, kSnrInfinite, 7u);
-    const LadderCell ten = runCell(clip, rate, 0, e, Noise::kWhiteHum, 10.0, 7u);
+    const LadderCell inf = runCell(clip, rate, 0, e, nullptr, Noise::kWhiteHum, kSnrInfinite, 7u);
+    const LadderCell ten = runCell(clip, rate, 0, e, nullptr, Noise::kWhiteHum, 10.0, 7u);
     EXPECT_GT(ten.noiseRms, 0.0);
     std::string why;
     EXPECT_FALSE(samePublications(inf.run, ten.run, &why)) << cellTsv(inf) << "\n" << cellTsv(ten);
@@ -163,6 +166,69 @@ TEST(NoiseLadder, TheResamplerKeepsLevelAndHum) {
     EXPECT_LT(toneAmplitude(y, to, 54.4), 0.1 * humAmp) << "el tono se corrio (razon invertida)";
 }
 
+TEST(NoiseLadder, TheAttackCounterSurvivesResets) {
+    // `attacksDetected()` vuelve a 0 con cada `setTarget`. Mutante: quedarse con el ultimo valor leido
+    // (lo que hacia la escalera antes de MINI-071 revision 2) ⇒ 1 en vez de 4.
+    AttackCounter c;
+    for (int v : {0, 1, 2, 0, 0, 1, 0, 1}) c.observe(v);
+    EXPECT_EQ(c.total(), 4);
+}
+
+TEST(NoiseLadder, AKnockInThePrerollCountsAsAnAttack) {
+    // Control positivo de `ataques_previo`: sin el, un 0 en las 615 celdas no distingue "el ruido no
+    // dispara ataques" de "el conteo no ve nada". Un punteo corto de G3 sobre el ruido previo, con el
+    // objetivo en A2 y las cuerdas de la guitarra como candidatos: el strobe cuenta el ataque y despues
+    // el modo rapido reapunta a G3, lo que reinicia `attacksDetected()`. Se exige el reapunte (si no, el
+    // control no ejerce el reinicio) y el ataque contado a traves de el.
+    constexpr int rate = 44100;
+    const int64_t pre = static_cast<int64_t>(std::llround(kPrerollSeconds * rate));
+    std::vector<double> n = unitNoise(Noise::kWhite, static_cast<int>(pre + 2 * rate), rate, 5u);
+    std::vector<float> mono(n.size());
+    for (size_t i = 0; i < n.size(); ++i) mono[i] = static_cast<float>(0.002 * n[i]);
+    const std::vector<float> knock = syntheticPluck(rate, 196.0, 1.2, 0.3);
+    const int64_t at = rate / 2;
+    for (size_t i = 0; i < knock.size(); ++i) mono[static_cast<size_t>(at) + i] += knock[i];
+    const std::vector<double> guitar = {82.41, 110.0, 146.83, 196.0, 246.94, 329.63};
+    const LadderRun r = feedLadder(mono, rate, 110.0, guitar, pre);
+    std::printf("  [MINI-071] golpe en el previo: ataques=%d reapuntes=%d\n", r.attacksInPreroll, r.retargetsInPreroll);
+    EXPECT_GE(r.retargetsInPreroll, 1) << "el modo rapido no reapunto: el control no ejerce el reinicio";
+    EXPECT_GE(r.attacksInPreroll, 1);
+}
+
+TEST(NoiseLadder, AHumReadingIsNotSustain) {
+    // El bloqueante de la revision: el sustain contaba hasta el ultimo tick con cents de CUALQUIER origen.
+    // Una corrida armada a mano: lecturas de la nota hasta el tick 10 y despues lecturas a 50 Hz (lo que
+    // da el modo rapido reapuntado a A1). El sustain termina en el tick 10, y una CONVERGED a 50 Hz cuenta
+    // como lejos, no como convergencia ni como tiempo a CONVERGED.
+    constexpr int rate = 44100;
+    LadderTake t;
+    t.rate = rate;
+    t.pre = 0;
+    t.t0 = 0;
+    t.clean.assign(static_cast<size_t>(30 * kTickFrames), 0.5f);
+    LadderRun r;
+    const double trueHz = 98.0;
+    for (int k = 1; k <= 25; ++k) {
+        latch::Publication p;
+        p.pos = static_cast<int64_t>(k) * kTickFrames;
+        p.hz = k <= 10 ? trueHz : 50.0;
+        p.state = k >= 20 ? wma::analysis::kStateConverged : wma::analysis::kStateMeasuring;
+        p.sigmaCents = 0.05;
+        std::array<float, wma::analysis::kSnapshotValueCount> v{};
+        v[wma::analysis::kSnapCents] = 0.0f;
+        r.pubs.push_back(p);
+        r.snaps.push_back(v);
+    }
+    scoreLadder(r, t, trueHz, nullptr);
+    EXPECT_EQ(r.sustainTicks, 10);
+    EXPECT_EQ(r.converged, 0);
+    EXPECT_EQ(r.convergedFar, 6);
+    EXPECT_TRUE(std::isnan(r.tConvSec));
+    EXPECT_GT(r.convMaxErrCents, 1000.0) << "el max sigue diciendo que convergio en otra nota";
+    EXPECT_EQ(r.convEvaluable, 6);
+    EXPECT_EQ(r.convWithin2Sigma, 0);
+}
+
 // --- la linea de base de hoy (corpus) ----------------------------------------------------------------
 
 std::vector<LadderCell> runSuiteSubset(const std::string& dir) {
@@ -178,12 +244,13 @@ std::vector<LadderCell> runSuiteSubset(const std::string& dir) {
         std::vector<float> mono;
         int rate = 0;
         int64_t t0 = 0;
-        if (!loadClip(dir, name, &mono, &rate, &t0)) {
-            ADD_FAILURE() << "no se pudo leer " << name << " o su ataque del oraculo";
+        ClipOracle oracle;
+        if (!loadClip(dir, name, &mono, &rate, &t0, &oracle)) {
+            ADD_FAILURE() << "no se pudo leer " << name << ", su ataque o su f0 del oraculo";
             continue;
         }
         for (double snr : kSuiteSteps)
-            cells.push_back(runCell(mono, rate, t0, it->second, Noise::kWhiteHum, snr, seedFor(name)));
+            cells.push_back(runCell(mono, rate, t0, it->second, &oracle, Noise::kWhiteHum, snr, seedFor(name)));
     }
     return cells;
 }
@@ -242,13 +309,14 @@ TEST(NoiseLadder, FullMeasurement) {
         std::vector<float> mono;
         int rate = 0;
         int64_t t0 = 0;
-        if (!loadClip(dir, e.name, &mono, &rate, &t0)) {
-            std::fprintf(f, "# %s: sin WAV o sin ataque del oraculo\n", e.name.c_str());
+        ClipOracle oracle;
+        if (!loadClip(dir, e.name, &mono, &rate, &t0, &oracle)) {
+            std::fprintf(f, "# %s: sin WAV, sin ataque o sin f0 del oraculo\n", e.name.c_str());
             continue;
         }
         for (Noise n : {Noise::kWhite, Noise::kWhiteHum, Noise::kPink})
             for (double snr : kFullSteps) {
-                const LadderCell c = runCell(mono, rate, t0, e, n, snr, seedFor(e.name));
+                const LadderCell c = runCell(mono, rate, t0, e, &oracle, n, snr, seedFor(e.name));
                 std::fprintf(f, "%s\n", cellTsv(c).c_str());
                 std::fflush(f);
             }
@@ -264,18 +332,14 @@ TEST(NoiseLadder, RealRoomNoiseTakes) {
         GTEST_SKIP() << "AC-M071.6: sin tomas de sala (WMA_ROOM_NOISE_DIR + " << roomNoiseManifestPath() << ")";
     ASSERT_EQ(state, corpus::State::kVerified) << "tomas de sala: " << corpus::describe(state);
     // Con tomas verificadas: cada toma, llevada al rate del clip y a rms 1, reemplaza al sintetico en el
-    // subconjunto de la suite, y se exige lo de AC-M071.4 (ningun tick con cents sobre el ruido previo).
+    // subconjunto de la suite. AC-M071.6 no exige 0 cents sobre el ruido previo (el motor de hoy da 4
+    // con zumbido sintetico): exige que la toma real NO SEA PEOR que el peor sintetico en el mismo clip y
+    // escalon. Si lo es, la sala real contradice al sintetico, y por D9 eso pasa a REQ.
     const std::string cdir = corpus::defaultCorpusDir();
     ASSERT_TRUE(corpus::shouldRunRobustness(corpus::stateOf(cdir, corpus::manifestPath())));
-    std::FILE* m = std::fopen(roomNoiseManifestPath().c_str(), "rb");
-    ASSERT_NE(m, nullptr);
-    char line[1024];
     std::vector<std::string> takes;
-    while (std::fgets(line, sizeof(line), m) != nullptr) {
-        char name[512];
-        if (line[0] != '#' && std::sscanf(line, "%511s", name) == 1) takes.push_back(name);
-    }
-    std::fclose(m);
+    ASSERT_TRUE(roomNoiseTakes(&takes)) << "el manifiesto de tomas trae un nombre con '/', barra invertida o '..'";
+    ASSERT_FALSE(takes.empty());
     std::map<std::string, corpus::Entry> byName;
     for (const corpus::Entry& e : corpus::entriesOf(corpus::manifestPath())) byName[e.name] = e;
     for (const std::string& tk : takes) {
@@ -283,13 +347,17 @@ TEST(NoiseLadder, RealRoomNoiseTakes) {
         ASSERT_GT(nd.numFrames, 0) << tk;
         const std::vector<float> nm = take::takeMonoOf(nd);
         for (const char* name : kSuiteClips) {
+            const auto it = byName.find(name);
+            ASSERT_NE(it, byName.end()) << "el manifiesto no declara " << name;
+            const corpus::Entry& e = it->second;
             std::vector<float> mono;
             int rate = 0;
             int64_t t0 = 0;
-            ASSERT_TRUE(loadClip(cdir, name, &mono, &rate, &t0)) << name;
+            ClipOracle oracle;
+            ASSERT_TRUE(loadClip(cdir, name, &mono, &rate, &t0, &oracle)) << name;
             std::vector<double> n(nm.begin(), nm.end());
             n = resampleSinc(n, nd.sampleRate, rate);
-            const size_t need = mono.size() + static_cast<size_t>(kPrerollSeconds * rate);
+            const size_t need = mono.size() + static_cast<size_t>(std::llround(kPrerollSeconds * rate));
             ASSERT_GE(n.size(), need) << tk << " es mas corta que la toma armada de " << name;
             double acc = 0.0;
             for (size_t i = 0; i < need; ++i) acc += n[i] * n[i];
@@ -298,13 +366,20 @@ TEST(NoiseLadder, RealRoomNoiseTakes) {
             for (double& v : n) v /= r;
             for (double snr : {30.0, 20.0, 10.0}) {
                 const LadderTake t = buildTake(mono, rate, t0, snr, n);
-                LadderRun run = feedLadder(t.mixed, rate, byName[name].trueHz, byName[name].candidatesHz,
-                                           static_cast<int64_t>(std::llround(kPrerollSeconds * rate)));
-                scoreLadder(run, t, byName[name].trueHz);
-                std::printf("  [MINI-071 AC-6] %s %s %.0f dB: previo_cents=%d ataques_previo=%d t_conv=%.3f err_max=%.3f\n",
-                            tk.c_str(), name, snr, run.prerollWithCents, run.attacksInPreroll, run.tConvSec,
-                            run.convMaxErrCents);
-                EXPECT_EQ(run.prerollWithCents, 0) << tk << " " << name << " " << snr << " dB";
+                LadderRun run = feedLadder(t.mixed, rate, e.trueHz, e.candidatesHz, t.pre);
+                scoreLadder(run, t, e.trueHz, &oracle);
+                int worstPrevio = 0, worstFar = 0;
+                for (Noise kind : {Noise::kWhite, Noise::kWhiteHum, Noise::kPink}) {
+                    const LadderCell s = runCell(mono, rate, t0, e, &oracle, kind, snr, seedFor(name));
+                    worstPrevio = std::max(worstPrevio, s.run.prerollWithCents);
+                    worstFar = std::max(worstFar, s.run.convergedFar);
+                }
+                std::printf("  [MINI-071 AC-6] %s %s %.0f dB: previo_cents=%d (sintetico <= %d) lejos=%d (<= %d) "
+                            "t_conv=%.3f sustain=%d\n",
+                            tk.c_str(), name, snr, run.prerollWithCents, worstPrevio, run.convergedFar, worstFar,
+                            run.tConvSec, run.sustainTicks);
+                EXPECT_LE(run.prerollWithCents, worstPrevio) << tk << " " << name << " " << snr << " dB";
+                EXPECT_LE(run.convergedFar, worstFar) << tk << " " << name << " " << snr << " dB";
             }
         }
     }

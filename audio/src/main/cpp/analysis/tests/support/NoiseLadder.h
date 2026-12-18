@@ -19,11 +19,21 @@
  *   · un tick es SONORO si el clip limpio tiene rms >= `kVoicedRms` en ese tick (el `kNoteFloor` del
  *     barrido): la verdad sale del clip, no de lo que el motor publico;
  *   · deteccion = ticks sonoros con cents / ticks sonoros; falsa alarma = ticks no sonoros con cents;
- *   · tiempo a `CONVERGED` = primera publicacion CONVERGED desde t0, en segundos;
- *   · error de `CONVERGED` = |cents absolutos contra el hz del manifiesto| (el objetivo de ESA publicacion,
- *     como en `TakeFeeder`); cobertura 2σ = fraccion de CONVERGED con |error| <= 2σ;
- *   · sustain util = ticks desde t0 hasta el ULTIMO tick con cents;
- *   · falsos ataques = los que el strobe conto sobre el ruido previo (`attacksDetected()` al cerrarlo).
+ *   · una lectura es DE LA NOTA si su altura absoluta (el objetivo de ESA publicacion, como en
+ *     `TakeFeeder`) cae a <= `kNearCents` del hz del manifiesto. Sobre 50 Hz el modo rapido reapunta
+ *     (G2 → A1) y lee el zumbido con cents perfectamente formados: eso no es la nota;
+ *   · `CONVERGED` de la nota = las CONVERGED desde t0 que son de la nota; las otras se cuentan aparte
+ *     (`convergidas_lejos`). Tiempo a `CONVERGED` = la primera DE LA NOTA, en segundos;
+ *   · error de `CONVERGED` = |cents contra el hz del manifiesto|, max y mediana sobre TODAS las CONVERGED
+ *     (las lejos incluidas: el max es el que dice que el motor convergio en otra nota);
+ *   · cobertura 2σ CONTRA EL ORACULO (D8): |cents contra el f0 del oraculo corto en ese instante| <=
+ *     2·√(σ² + σ_or²), con σ_or el de la clase y la fase (`corpus-v1-sigma-oraculo-f0.tsv`, el criterio de
+ *     REQ-058 D50). Se cuentan solo las CONVERGED evaluables (el oraculo tiene f0 a <= un hop de ahi);
+ *   · sustain util = ticks desde t0 hasta el ULTIMO tick con una lectura DE LA NOTA;
+ *   · falsos ataques = los que el strobe conto sobre el ruido previo. `attacksDetected()` vuelve a 0 con
+ *     cada `setTarget`, y el modo rapido reapunta adentro del ruido previo: el conteo se acumula a traves
+ *     de los reinicios, leyendolo despues de cada `drainOnce()`. Es una COTA INFERIOR: un ataque que cierra
+ *     en la misma vuelta que un reapunte (`AnalysisThread.cpp`, `process` y despues `setTarget`) se pierde.
  *
  * LOS RUIDOS. Sinteticos y deterministas: el blanco de `test_noise_control.cpp` (xorshift32 uniforme),
  * con o sin zumbido de red de 50 Hz y armonicos al nivel del ruido, y rosa (filtro de Kellet, el de
@@ -50,7 +60,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -66,6 +75,11 @@ inline constexpr double kSnrInfinite = std::numeric_limits<double>::infinity();
 inline constexpr double kVoicedRms = static_cast<double>(wma_test::corpus::kNoteFloor);
 /// El tick del motor (REQ-057): una publicacion cada 1024 frames.
 inline constexpr int kTickFrames = 1024;
+/// Una lectura es de la nota si cae a <= esto del hz del manifiesto: medio tono, lejos de toda afinacion
+/// real del corpus y de toda nota vecina.
+inline constexpr double kNearCents = 50.0;
+/// Una CONVERGED es evaluable contra el oraculo si su tramo termina a <= esto (el hop del oraculo corto).
+inline constexpr double kOracleHopSeconds = 0.05;
 
 enum class Noise {
     kWhite,       ///< xorshift32 uniforme, el de `test_noise_control.cpp`
@@ -144,6 +158,70 @@ inline int64_t oracleAttackFrame(const std::string& oracleTsv, const std::string
 inline std::string oracleShortTsv() {
     return std::string(WMA_ANALYSIS_GOLDEN_DIR) + "/../corpus-v1-oraculo-corto.tsv";
 }
+inline std::string oracleShortF0Tsv() {
+    return std::string(WMA_ANALYSIS_GOLDEN_DIR) + "/../corpus-v1-oraculo-corto-f0.tsv";
+}
+inline std::string oracleSigmaTsv() {
+    return std::string(WMA_ANALYSIS_GOLDEN_DIR) + "/../corpus-v1-sigma-oraculo-f0.tsv";
+}
+
+/// Un tramo del oraculo corto de f0, en segundos del CLIP. `hz` NaN = sin f0 en ese tramo.
+struct OracleSegment {
+    double tIni = 0.0;
+    double tFin = 0.0;
+    double hz = std::numeric_limits<double>::quiet_NaN();
+};
+
+/// La verdad de un clip para la cobertura 2σ: su f0 por tramo y el σ_or de su clase.
+struct ClipOracle {
+    std::vector<OracleSegment> segs;
+    double sigmaAttack = 0.0;    ///< σ_or de la fase «ataque»: (0, 1] s desde t0
+    double sigmaSettled = 0.0;   ///< σ_or de la fase «asentada»: > 1 s
+};
+
+/// El oraculo de f0 y el σ_or de `name`. `segs` vacio si el clip no esta en el oraculo, o si falta su
+/// clase en la tabla de σ_or: no hay contra que juzgar.
+inline ClipOracle loadClipOracle(const std::string& name) {
+    ClipOracle o;
+    const std::string cls = name.substr(0, name.find('_'));
+    bool haveA = false, haveS = false;
+    if (std::FILE* f = std::fopen(oracleSigmaTsv().c_str(), "rb")) {
+        char line[1024];
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            if (line[0] == '#') continue;
+            char c[256] = {0}, ph[64] = {0};
+            int n = 0;
+            double sg = 0.0;
+            if (std::sscanf(line, "%255s %63s %d %lf", c, ph, &n, &sg) != 4 || cls != c) continue;
+            if (std::string(ph) == "asentada") { o.sigmaSettled = sg; haveS = true; }
+            else { o.sigmaAttack = sg; haveA = true; }
+        }
+        std::fclose(f);
+    }
+    if (!haveA || !haveS) return o;
+    if (std::FILE* f = std::fopen(oracleShortF0Tsv().c_str(), "rb")) {
+        char line[1024];
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            if (line[0] == '#') continue;
+            char file[512] = {0}, hz[64] = {0};
+            double a = 0.0, b = 0.0;
+            if (std::sscanf(line, "%511s %lf %lf %63s", file, &a, &b, hz) != 4 || name != file) continue;
+            o.segs.push_back(OracleSegment{a, b, std::strtod(hz, nullptr)});   // "nan" → NaN
+        }
+        std::fclose(f);
+    }
+    return o;
+}
+
+/// El f0 del oraculo en el tramo que termina mas cerca de `clipSec`; NaN si ninguno termina a <= un hop o
+/// si ese tramo no tiene f0.
+inline double oracleHzAt(const ClipOracle& o, double clipSec) {
+    const OracleSegment* best = nullptr;
+    for (const OracleSegment& s : o.segs)
+        if (best == nullptr || std::fabs(s.tFin - clipSec) < std::fabs(best->tFin - clipSec)) best = &s;
+    if (best == nullptr || std::fabs(best->tFin - clipSec) > kOracleHopSeconds) return std::numeric_limits<double>::quiet_NaN();
+    return best->hz;
+}
 
 /// Una toma de la escalera: el mono que ve el ring y donde cae el ataque.
 struct LadderTake {
@@ -151,6 +229,7 @@ struct LadderTake {
     std::vector<float> clean;   ///< el clip limpio, con el silencio previo (la verdad de "sonoro")
     std::vector<float> mixed;   ///< lo que se alimenta
     int64_t t0 = 0;             ///< el ataque, en frames de la toma
+    int64_t pre = 0;            ///< frames de ruido previo: el frame 0 del clip en la toma
     double noiseRms = 0.0;      ///< el rms del ruido que se sumo (0 en el escalon ∞)
 };
 
@@ -164,6 +243,7 @@ inline LadderTake buildTake(const std::vector<float>& clipMono, int rate, int64_
     t.rate = rate;
     const int64_t pre = static_cast<int64_t>(std::llround(kPrerollSeconds * rate));
     t.t0 = pre + clipT0;
+    t.pre = pre;
     t.clean.assign(static_cast<size_t>(pre), 0.0f);
     t.clean.insert(t.clean.end(), clipMono.begin(), clipMono.end());
     const double sig = rmsOf(clipMono, clipT0, clipT0 + static_cast<int64_t>(std::llround(kSnrWindowSeconds * rate)));
@@ -182,23 +262,39 @@ inline LadderTake buildTake(const std::vector<float>& clipMono, int rate, int64_
 struct LadderRun {
     std::vector<latch::Publication> pubs;
     std::vector<std::array<float, wma::analysis::kSnapshotValueCount>> snaps;
-    int attacksInPreroll = 0;
-    int attacksTotal = 0;
+    int attacksInPreroll = 0;         ///< acumulado a traves de los reinicios (cota inferior: ver arriba)
+    int retargetsInPreroll = 0;       ///< veces que el objetivo del strobe cambio sobre el ruido previo
 
     int voicedTicks = 0;
     int voicedWithCents = 0;
     int unvoicedTicks = 0;
     int unvoicedWithCents = 0;
     int prerollWithCents = 0;
-    double tConvSec = std::numeric_limits<double>::quiet_NaN();   ///< NaN: no convergio
-    int converged = 0;
-    double convMaxErrCents = 0.0;     ///< max |error| de las CONVERGED (0 si ninguna)
+    double tConvSec = std::numeric_limits<double>::quiet_NaN();   ///< NaN: no convergio EN LA NOTA
+    int converged = 0;                ///< CONVERGED de la nota (a <= kNearCents)
+    int convergedFar = 0;             ///< CONVERGED en otra nota (el zumbido, una octava)
+    double convMaxErrCents = 0.0;     ///< max |error| de TODAS las CONVERGED (0 si ninguna)
     double convMedianErrCents = std::numeric_limits<double>::quiet_NaN();
-    int convWithin2Sigma = 0;
-    int sustainTicks = 0;             ///< desde t0 hasta el ultimo tick con cents
+    int convEvaluable = 0;            ///< CONVERGED con f0 del oraculo en ese instante
+    int convWithin2Sigma = 0;         ///< de las evaluables, las cubiertas por 2·√(σ² + σ_or²)
+    int sustainTicks = 0;             ///< desde t0 hasta el ultimo tick con una lectura de la nota
 };
 
-/// Pasa `mono` por el motor como lo haria el thread: tandas de 256, drenado hasta vacio en cada una.
+/// `attacksDetected()` vuelve a 0 con cada `setTarget`: el total es lo contado antes de cada reinicio mas
+/// lo de ahora. Se observa despues de CADA `drainOnce()`.
+struct AttackCounter {
+    int base = 0;
+    int last = 0;
+    void observe(int now) {
+        if (now < last) base += last;
+        last = now;
+    }
+    int total() const { return base + last; }
+};
+
+/// Pasa `mono` por el motor como lo haria el thread: tandas de 256 alineadas a la grilla de `TakeFeeder`
+/// (la que cruza el fin del ruido previo se parte ahi y la siguiente vuelve a la grilla), drenado hasta
+/// vacio en cada una.
 inline LadderRun feedLadder(const std::vector<float>& mono, int rate, double targetHz,
                             const std::vector<double>& candidates, int64_t prerollFrames) {
     LadderRun r;
@@ -215,30 +311,41 @@ inline LadderRun feedLadder(const std::vector<float>& mono, int rate, double tar
     std::vector<float> st(static_cast<size_t>(take::kTakeChunkFrames) * 2);
     const int64_t frames = static_cast<int64_t>(mono.size());
     bool prerollClosed = prerollFrames <= 0;
+    AttackCounter attacks;
+    double lastTarget = analysis.strobe().targetHz();
+    int retargets = 0;
+    const auto onDrain = [&] {
+        attacks.observe(analysis.strobe().attacksDetected());
+        const double now = analysis.strobe().targetHz();
+        if (now != lastTarget) ++retargets;
+        lastTarget = now;
+    };
     for (int64_t f = 0; f < frames;) {
-        // La tanda que cruza el fin del ruido previo se parte ahi, para leer el conteo de ataques EXACTO.
-        int64_t end = std::min<int64_t>(frames, f + take::kTakeChunkFrames);
+        // La tanda que cruza el fin del ruido previo se parte ahi, para cerrar el conteo de ataques en el
+        // borde exacto; la siguiente vuelve a la grilla de 256, como `TakeFeeder` despues de un corte.
+        int64_t end = std::min<int64_t>(frames, (f / take::kTakeChunkFrames + 1) * take::kTakeChunkFrames);
         if (!prerollClosed && end > prerollFrames) end = prerollFrames;
         const int n = static_cast<int>(end - f);
         for (int i = 0; i < n; ++i) st[2 * i] = st[2 * i + 1] = mono[static_cast<size_t>(f + i)];
         ring.writeStereo(st.data(), n);
-        take::drainTakeRing(ring, snapshot, analysis, &sink);
+        take::drainTakeRing(ring, snapshot, analysis, &sink, onDrain);
         f = end;
         if (!prerollClosed && f >= prerollFrames) {
-            r.attacksInPreroll = analysis.strobe().attacksDetected();
+            r.attacksInPreroll = attacks.total();
+            r.retargetsInPreroll = retargets;
             prerollClosed = true;
         }
     }
-    r.attacksTotal = analysis.strobe().attacksDetected();
     r.pubs = std::move(sink.pubs);
     r.snaps = std::move(sink.snaps);
     return r;
 }
 
-/// Las metricas de D8 sobre una corrida ya alimentada.
-inline void scoreLadder(LadderRun& r, const LadderTake& t, double trueHz) {
+/// Las metricas de D8 sobre una corrida ya alimentada. `oracle` nulo (los sinteticos): la verdad es
+/// `trueHz` constante con σ_or 0.
+inline void scoreLadder(LadderRun& r, const LadderTake& t, double trueHz, const ClipOracle* oracle) {
     std::vector<double> errs;
-    int64_t lastCentsPos = -1;
+    int64_t lastNearPos = -1;
     for (size_t i = 0; i < r.pubs.size(); ++i) {
         const latch::Publication& p = r.pubs[i];
         const bool hasCents = !std::isnan(r.snaps[i][wma::analysis::kSnapCents]);
@@ -251,18 +358,32 @@ inline void scoreLadder(LadderRun& r, const LadderTake& t, double trueHz) {
             if (hasCents) ++r.unvoicedWithCents;
         }
         if (p.pos <= t.t0 && hasCents) ++r.prerollWithCents;
-        if (p.pos > t.t0 && hasCents) lastCentsPos = p.pos;
+        const bool ofTheNote = hasCents && !std::isnan(p.hz) && std::fabs(1200.0 * std::log2(p.hz / trueHz)) <= kNearCents;
+        if (p.pos > t.t0 && ofTheNote) lastNearPos = p.pos;
         if (p.state == wma::analysis::kStateConverged && !std::isnan(p.hz) && p.pos > t.t0) {
-            ++r.converged;
             const double err = 1200.0 * std::log2(p.hz / trueHz);
             errs.push_back(std::fabs(err));
             r.convMaxErrCents = std::max(r.convMaxErrCents, std::fabs(err));
-            if (std::fabs(err) <= 2.0 * p.sigmaCents) ++r.convWithin2Sigma;
-            if (std::isnan(r.tConvSec)) r.tConvSec = static_cast<double>(p.pos - t.t0) / t.rate;
+            if (std::fabs(err) <= kNearCents) {
+                ++r.converged;
+                if (std::isnan(r.tConvSec)) r.tConvSec = static_cast<double>(p.pos - t.t0) / t.rate;
+            } else {
+                ++r.convergedFar;
+            }
+            // La cobertura contra el oraculo, con su ruido propio sumado (REQ-058 D50).
+            const double clipSec = static_cast<double>(p.pos - t.pre) / t.rate;
+            const double sinceT0 = static_cast<double>(p.pos - t.t0) / t.rate;
+            const double truth = oracle != nullptr ? oracleHzAt(*oracle, clipSec) : trueHz;
+            const double sigmaOr = oracle == nullptr ? 0.0 : (sinceT0 <= 1.0 ? oracle->sigmaAttack : oracle->sigmaSettled);
+            if (!std::isnan(truth) && truth > 0.0) {
+                ++r.convEvaluable;
+                const double e = std::fabs(1200.0 * std::log2(p.hz / truth));
+                if (e <= 2.0 * std::sqrt(p.sigmaCents * p.sigmaCents + sigmaOr * sigmaOr)) ++r.convWithin2Sigma;
+            }
         }
     }
     if (!errs.empty()) r.convMedianErrCents = latch::median(errs);
-    r.sustainTicks = lastCentsPos < 0 ? 0 : static_cast<int>((lastCentsPos - t.t0 + kTickFrames - 1) / kTickFrames);
+    r.sustainTicks = lastNearPos < 0 ? 0 : static_cast<int>((lastNearPos - t.t0 + kTickFrames - 1) / kTickFrames);
 }
 
 /// Una celda de la tabla: clip × ruido × escalon.
@@ -275,20 +396,21 @@ struct LadderCell {
 };
 
 /// El clip del corpus (la NOTA entera, cola incluida: el decaimiento sobre el ruido es parte de lo que se
-/// mide) con su ataque del oraculo. false si falta el WAV o el ataque.
+/// mide) con su ataque y su f0 del oraculo. false si falta el WAV, el ataque o el f0.
 inline bool loadClip(const std::string& dir, const std::string& name, std::vector<float>* mono, int* rate,
-                     int64_t* t0) {
+                     int64_t* t0, ClipOracle* oracle) {
     const wav::WavData data = wav::readWav((dir + "/" + name).c_str());
     if (data.numFrames <= 0 || data.sampleRate <= 0) return false;
     *mono = take::takeMonoOf(data);
     *rate = data.sampleRate;
     *t0 = oracleAttackFrame(oracleShortTsv(), name);
-    return *t0 >= 0;
+    *oracle = loadClipOracle(name);
+    return *t0 >= 0 && !oracle->segs.empty();
 }
 
 /// La corrida de una celda. `noiseSeed` fija el ruido (el mismo para todos los escalones de un clip).
 inline LadderCell runCell(const std::vector<float>& clipMono, int rate, int64_t clipT0, const corpus::Entry& e,
-                          Noise noise, double snrDb, uint32_t noiseSeed) {
+                          const ClipOracle* oracle, Noise noise, double snrDb, uint32_t noiseSeed) {
     LadderCell c;
     c.clip = e.name;
     c.noise = noise;
@@ -298,14 +420,15 @@ inline LadderCell runCell(const std::vector<float>& clipMono, int rate, int64_t 
     const LadderTake t = buildTake(clipMono, rate, clipT0, snrDb, n);
     c.noiseRms = t.noiseRms;
     c.run = feedLadder(t.mixed, rate, e.trueHz, e.candidatesHz, pre);
-    scoreLadder(c.run, t, e.trueHz);
+    scoreLadder(c.run, t, e.trueHz, oracle);
     return c;
 }
 
 /// Una fila TSV (la de la linea de base y la de la medicion completa).
 inline std::string cellTsvHeader() {
     return "clip\truido\tsnr_db\truido_rms\tsonoros\tsonoros_cents\tno_sonoros\tno_sonoros_cents\tprevio_cents\t"
-           "ataques_previo\tt_conv_s\tconvergidas\terr_max_c\terr_med_c\tdentro_2sigma\tsustain_ticks";
+           "ataques_previo\treapuntes_previo\tt_conv_s\tconvergidas\tconvergidas_lejos\terr_max_c\terr_med_c\t"
+           "evaluables_2sigma\tdentro_2sigma\tsustain_ticks";
 }
 
 inline std::string fmtD(double v, const char* fmt) {
@@ -319,60 +442,44 @@ inline std::string fmtD(double v, const char* fmt) {
 inline std::string cellTsv(const LadderCell& c) {
     const LadderRun& r = c.run;
     char b[512];
-    std::snprintf(b, sizeof(b), "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%s\t%s\t%d\t%d", c.clip.c_str(),
-                  noiseName(c.noise), fmtD(c.snrDb, "%.0f").c_str(), fmtD(c.noiseRms, "%.6g").c_str(), r.voicedTicks,
-                  r.voicedWithCents, r.unvoicedTicks, r.unvoicedWithCents, r.prerollWithCents, r.attacksInPreroll,
-                  fmtD(r.tConvSec, "%.4f").c_str(), r.converged, fmtD(r.convMaxErrCents, "%.4f").c_str(),
-                  fmtD(r.convMedianErrCents, "%.4f").c_str(), r.convWithin2Sigma, r.sustainTicks);
+    std::snprintf(b, sizeof(b), "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%s\t%s\t%d\t%d\t%d",
+                  c.clip.c_str(), noiseName(c.noise), fmtD(c.snrDb, "%.0f").c_str(), fmtD(c.noiseRms, "%.6g").c_str(),
+                  r.voicedTicks, r.voicedWithCents, r.unvoicedTicks, r.unvoicedWithCents, r.prerollWithCents,
+                  r.attacksInPreroll, r.retargetsInPreroll, fmtD(r.tConvSec, "%.4f").c_str(), r.converged,
+                  r.convergedFar, fmtD(r.convMaxErrCents, "%.4f").c_str(), fmtD(r.convMedianErrCents, "%.4f").c_str(),
+                  r.convEvaluable, r.convWithin2Sigma, r.sustainTicks);
     return b;
-}
-
-/// Una fila de la linea de base leida del TSV commiteado.
-struct BaselineRow {
-    int voicedWithCents = 0;
-    int unvoicedWithCents = 0;
-    int prerollWithCents = 0;
-    int attacksInPreroll = 0;
-    double tConvSec = std::numeric_limits<double>::quiet_NaN();
-    int converged = 0;
-    double convMaxErrCents = 0.0;
-    int convWithin2Sigma = 0;
-    int sustainTicks = 0;
-};
-
-inline std::string cellKey(const std::string& clip, const std::string& noise, const std::string& snr) {
-    return clip + "|" + noise + "|" + snr;
-}
-
-/// La linea de base: clave `clip|ruido|snr` → fila. Vacio si no hay archivo.
-inline std::map<std::string, BaselineRow> readBaseline(const std::string& path) {
-    std::map<std::string, BaselineRow> out;
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) return out;
-    char line[2048];
-    while (std::fgets(line, sizeof(line), f) != nullptr) {
-        if (line[0] == '#' || line[0] == '\n' || std::string(line).rfind("clip\t", 0) == 0) continue;
-        char clip[256], noise[64], snr[32], nrms[64], tconv[64], emax[64], emed[64];
-        BaselineRow r;
-        int voiced = 0, unvoiced = 0;
-        if (std::sscanf(line, "%255s %63s %31s %63s %d %d %d %d %d %d %63s %d %63s %63s %d %d", clip, noise, snr, nrms,
-                        &voiced, &r.voicedWithCents, &unvoiced, &r.unvoicedWithCents, &r.prerollWithCents,
-                        &r.attacksInPreroll, tconv, &r.converged, emax, emed, &r.convWithin2Sigma, &r.sustainTicks) != 16)
-            continue;
-        r.tConvSec = std::strtod(tconv, nullptr);   // "nan" → NaN
-        r.convMaxErrCents = std::strtod(emax, nullptr);
-        out[cellKey(clip, noise, snr)] = r;
-    }
-    std::fclose(f);
-    return out;
 }
 
 // --- tomas reales de sala (MINI-070, AC-M071.6) --------------------------------------------------------
 
 /// El manifiesto de las tomas de sala: `nombre  sha256  descripcion`, al estilo de `corpus-manifest.txt`.
+/// Se lee con los MISMOS dos campos que `corpus::stateOf`, y un nombre con `/` o `..` no se acepta: el
+/// manifiesto no puede mandar a leer fuera de `WMA_ROOM_NOISE_DIR`.
 /// Las tomas pueden traer voces: van como asset de release privado con SHA y NUNCA se commitean (D10).
 inline std::string roomNoiseManifestPath() {
     return std::string(WMA_ANALYSIS_GOLDEN_DIR) + "/../room-noise-manifest.txt";
+}
+
+/// Los nombres del manifiesto de tomas, en orden. false si alguno trae `/`, una barra invertida o `..`.
+inline bool roomNoiseTakes(std::vector<std::string>* out) {
+    std::FILE* m = std::fopen(roomNoiseManifestPath().c_str(), "rb");
+    if (m == nullptr) return false;
+    bool ok = true;
+    char line[1024];
+    while (std::fgets(line, sizeof(line), m) != nullptr) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+        char name[512] = {0}, want[256] = {0};
+        if (std::sscanf(line, "%511s %255s", name, want) != 2) continue;
+        const std::string n(name);
+        if (n.find('/') != std::string::npos || n.find('\\') != std::string::npos || n.find("..") != std::string::npos) {
+            ok = false;
+            continue;
+        }
+        out->push_back(n);
+    }
+    std::fclose(m);
+    return ok;
 }
 
 /// El directorio de las tomas: `WMA_ROOM_NOISE_DIR`, o "" si no esta (entonces todo sale SKIPPED).
