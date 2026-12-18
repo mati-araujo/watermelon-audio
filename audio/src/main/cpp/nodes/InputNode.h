@@ -356,7 +356,27 @@ public:
     // as native microphone input (INPUT_FX mode, vocoder, etc.)
     void feedExternalInput(const float* inputData, int numFrames);
 
+    /**
+     * @brief REQ-065 D18 — el DSP de entrada para el camino DIRECTO (entrada por callback en INPUT_FX).
+     *
+     * Copia `numFrames` frames estereo de `inputData` a `out` y los procesa IN PLACE con el mismo DSP
+     * que el resto de los caminos: ganancia, DC blocker, compuerta, medidor y ring del afinador.
+     * NO escribe el ring de monitoreo ni el de captura: la salida va a la cadena del thread de
+     * salida, y un ring que nadie lee dejaria entrada vieja para el primer bloque de MIX.
+     *
+     * Devuelve los frames procesados (menos que `numFrames` si hubo que recortar al buffer de
+     * trabajo; el llamador completa con ceros). Corre en el thread de SALIDA: RT-safe.
+     */
+    int processDirectInputBlock(const float* inputData, int numFrames, float* out);
+
 private:
+    /// Ganancia, DC blocker, compuerta y medidor, IN PLACE. Lo comparten `processCapturedBlock` y
+    /// `processDirectInputBlock`.
+    void applyInputDsp(float* stereo, int numFrames);
+
+    /// El ring del afinador recibe el bloque ya procesado (REQ-001 S1 1.11).
+    void publishToAnalysisRing(const float* stereo, int numFrames);
+
     // Abren y cierran el stream propio SIN tocar los dueños. Privados a proposito: nadie
     // abre ni cierra salteando el registro. Requieren `mCaptureMutex` tomado.
     bool startInputStream();

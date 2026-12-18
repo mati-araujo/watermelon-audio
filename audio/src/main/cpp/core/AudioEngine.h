@@ -1026,7 +1026,8 @@ private:
 
     /** Bloque sin fuente: buffer temporal en cero y por la cadena y el looper (REQ-065 D5/D27) */
     void renderSilentBlock(float* output, int32_t numFrames,
-                           float monitorGainStart = 1.0f, float monitorGainEnd = 1.0f);
+                           float monitorGainStart = 1.0f, float monitorGainEnd = 1.0f,
+                           bool fadeDownstream = false);
 
     /** Render SOUNDFONT mode: SoundFont engine + arp + effects */
     void renderSoundFont(float* output, int32_t numFrames);
@@ -1078,7 +1079,8 @@ private:
      * applyMasterAndProtectOutput().
      */
     void applyEffectsAndLooper(float* output, int32_t numFrames,
-                               float monitorGainStart = 1.0f, float monitorGainEnd = 1.0f);
+                               float monitorGainStart = 1.0f, float monitorGainEnd = 1.0f,
+                               bool fadeDownstream = false);
 
     /**
      * REQ-065 D22 — rampa del fader de monitoreo de ESTE bloque, una vez por bloque. Lee el

@@ -287,10 +287,8 @@ int InputNode::clampToWorkBuffers(int numFrames) {
     return static_cast<int>(room / 2);
 }
 
-void InputNode::processCapturedBlock(float* stereo, int numFrames,
-                                     wma::RtCounter& monitorOverflowCounter) {
+void InputNode::applyInputDsp(float* stereo, int numFrames) {
     const size_t numSamples = static_cast<size_t>(numFrames) * 2;
-
     // Ganancia de entrada
     const float gain = mInputGainLinear.load(std::memory_order_relaxed);
     if (std::abs(gain - 1.0f) > 0.001f) {
@@ -311,12 +309,9 @@ void InputNode::processCapturedBlock(float* stereo, int numFrames,
     // Medicion de nivel — publica atomicos que lee el thread de control
     // (getInputLevel / isNoiseGateOpen). WD-1.1: era ademas un log periodico.
     mLevelMeter.process(stereo, numFrames);
+}
 
-    // Ring de captura, para el grafo de audio.
-    if (mRingBuffer.availableToWrite() >= numSamples) {
-        mRingBuffer.write(stereo, numSamples);
-    }
-
+void InputNode::publishToAnalysisRing(const float* stereo, int numFrames) {
     // REQ-001 S1 (1.11) — el ring del afinador. Va DESPUES del DSP de entrada
     // (ganancia, DC blocker, gate) porque el afinador tiene que analizar lo
     // mismo que el usuario escucha, no la senal cruda del conversor.
@@ -332,6 +327,20 @@ void InputNode::processCapturedBlock(float* stereo, int numFrames,
         ring->setCaptureRate(mCaptureSampleRate.load(std::memory_order_relaxed));
         ring->writeStereo(stereo, numFrames);
     }
+}
+
+void InputNode::processCapturedBlock(float* stereo, int numFrames,
+                                     wma::RtCounter& monitorOverflowCounter) {
+    const size_t numSamples = static_cast<size_t>(numFrames) * 2;
+
+    applyInputDsp(stereo, numFrames);
+
+    // Ring de captura, para el grafo de audio.
+    if (mRingBuffer.availableToWrite() >= numSamples) {
+        mRingBuffer.write(stereo, numSamples);
+    }
+
+    publishToAnalysisRing(stereo, numFrames);
 
     // Ring de monitoreo.
     if (!mMonitoringEnabled.load(std::memory_order_relaxed)) {
@@ -651,6 +660,20 @@ void InputNode::feedExternalInput(const float* inputData, int numFrames) {
 
     std::copy(inputData, inputData + numSamples, mTempBuffer.data());
     processCapturedBlock(mTempBuffer.data(), numFrames, mUsbFeedDrops);
+}
+
+int InputNode::processDirectInputBlock(const float* inputData, int numFrames, float* out) {
+    if (inputData == nullptr || out == nullptr || numFrames <= 0) {
+        return 0;
+    }
+    numFrames = clampToWorkBuffers(numFrames);
+    if (numFrames <= 0) {
+        return 0;
+    }
+    std::copy(inputData, inputData + static_cast<size_t>(numFrames) * 2, out);
+    applyInputDsp(out, numFrames);
+    publishToAnalysisRing(out, numFrames);
+    return numFrames;
 }
 
 // ========== REQ-012 S2 — RE-PREPARAR AL RATE REAL ==========
