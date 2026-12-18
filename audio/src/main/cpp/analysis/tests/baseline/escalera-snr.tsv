@@ -1,17 +1,17 @@
 # MINI-071 commit 1: la escalera de SNR sobre el motor de hoy (96ad636), ruido blanco + 50 Hz.
 # Regenerar: WMA_NOISE_LADDER_BASELINE_UPDATE=1 bash scripts/run-cpp-tests.sh -R NoiseLadder
 clip	ruido	snr_db	ruido_rms	sonoros	sonoros_cents	no_sonoros	no_sonoros_cents	previo_cents	ataques_previo	reapuntes_previo	t_conv_s	convergidas	convergidas_lejos	err_max_c	err_med_c	evaluables_2sigma	dentro_2sigma	sustain_ticks
-bajo-acustico_E1.wav	blanco+50Hz	inf	0	194	181	257	21	0	0	0	1.5366	150	0	1.6300	0.3690	150	10	216
-bajo-acustico_E1.wav	blanco+50Hz	30	0.00230121	194	173	257	7	0	0	0	1.7224	116	0	1.2719	0.4135	116	1	198
+bajo-acustico_E1.wav	blanco+50Hz	inf	0	194	181	257	21	0	0	0	1.5366	150	0	1.6300	0.3690	150	11	216
+bajo-acustico_E1.wav	blanco+50Hz	30	0.00230121	194	173	257	7	0	0	0	1.7224	116	0	1.2719	0.4135	116	3	198
 bajo-acustico_E1.wav	blanco+50Hz	20	0.00727708	194	120	257	4	0	0	0	1.3508	60	0	2.2036	0.6982	60	0	154
 bajo-acustico_E1.wav	blanco+50Hz	10	0.0230121	194	64	257	4	0	0	0	1.3508	12	0	2.3569	1.2554	12	0	90
 bajo-fretless_G2.wav	blanco+50Hz	inf	0	186	176	251	30	0	0	0	1.7369	142	0	0.0416	0.0077	142	142	216
 bajo-fretless_G2.wav	blanco+50Hz	30	0.00237063	186	132	251	4	4	0	1	1.7369	68	0	0.0484	0.0201	68	68	142
 bajo-fretless_G2.wav	blanco+50Hz	20	0.0074966	186	72	251	4	4	0	1	1.7369	8	0	0.1072	0.0657	8	8	82
 bajo-fretless_G2.wav	blanco+50Hz	10	0.0237063	186	20	251	4	4	0	1	nan	0	0	0.0000	nan	0	0	30
-guitarra-limpia_E2.wav	blanco+50Hz	inf	0	217	207	228	1	0	0	0	1.7369	144	0	0.0852	0.0156	144	55	218
-guitarra-limpia_E2.wav	blanco+50Hz	30	0.00100763	217	207	228	4	0	0	0	1.7369	147	0	0.1004	0.0117	147	59	221
-guitarra-limpia_E2.wav	blanco+50Hz	20	0.00318639	217	184	228	0	0	0	0	1.7369	120	0	0.1330	0.0103	120	50	198
+guitarra-limpia_E2.wav	blanco+50Hz	inf	0	217	207	228	1	0	0	0	1.7369	144	0	0.0852	0.0156	144	54	218
+guitarra-limpia_E2.wav	blanco+50Hz	30	0.00100763	217	207	228	4	0	0	0	1.7369	147	0	0.1004	0.0117	147	57	221
+guitarra-limpia_E2.wav	blanco+50Hz	20	0.00318639	217	184	228	0	0	0	0	1.7369	120	0	0.1330	0.0103	120	49	198
 guitarra-limpia_E2.wav	blanco+50Hz	10	0.0100763	217	40	228	0	0	0	0	nan	0	0	0.0000	nan	0	0	62
 guitarra-acero_G3.wav	blanco+50Hz	inf	0	137	127	307	35	0	0	0	1.1709	102	0	0.0618	0.0136	102	102	173
 guitarra-acero_G3.wav	blanco+50Hz	30	0.000805201	137	127	307	9	0	0	0	1.1709	76	0	0.0474	0.0071	76	76	146
@@ -21,7 +21,7 @@ guitarra-nylon_E4.wav	blanco+50Hz	inf	0	98	89	346	22	0	0	0	1.7340	47	0	0.0003	0.
 guitarra-nylon_E4.wav	blanco+50Hz	30	0.00106837	98	89	346	11	0	0	0	1.7340	36	0	0.0095	0.0038	36	36	110
 guitarra-nylon_E4.wav	blanco+50Hz	20	0.00337847	98	68	346	0	0	0	0	1.7340	4	0	0.0165	0.0165	4	4	78
 guitarra-nylon_E4.wav	blanco+50Hz	10	0.0106837	98	24	346	0	0	0	0	nan	0	0	0.0000	nan	0	0	34
-ukelele_A4.wav	blanco+50Hz	inf	0	64	51	374	16	0	0	0	1.8239	3	0	0.0013	0.0013	3	2	81
-ukelele_A4.wav	blanco+50Hz	30	0.000690572	64	51	374	21	0	0	0	1.8239	8	0	0.0071	0.0057	5	2	86
+ukelele_A4.wav	blanco+50Hz	inf	0	64	51	374	16	0	0	0	1.8239	3	0	0.0013	0.0013	3	3	81
+ukelele_A4.wav	blanco+50Hz	30	0.000690572	64	51	374	21	0	0	0	1.8239	8	0	0.0071	0.0057	6	4	86
 ukelele_A4.wav	blanco+50Hz	20	0.00218378	64	44	374	0	0	0	0	nan	0	0	0.0000	nan	0	0	58
 ukelele_A4.wav	blanco+50Hz	10	0.00690572	64	16	374	0	0	0	0	nan	0	0	0.0000	nan	0	0	30

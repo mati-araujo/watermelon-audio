@@ -28,7 +28,10 @@
  *     (las lejos incluidas: el max es el que dice que el motor convergio en otra nota);
  *   · cobertura 2σ CONTRA EL ORACULO (D8): |cents contra el f0 del oraculo corto en ese instante| <=
  *     2·√(σ² + σ_or²), con σ_or el de la clase y la fase (`corpus-v1-sigma-oraculo-f0.tsv`, el criterio de
- *     REQ-058 D50). Se cuentan solo las CONVERGED evaluables (el oraculo tiene f0 a <= un hop de ahi);
+ *     REQ-058 D50). El tramo es el CAUSAL del ataque, como `attackSegmentFor` de REQ-055/058: el de mayor
+ *     t_fin <= la publicacion entre los que empiezan en t0 o despues (solo audio que el motor ya vio y
+ *     que no mezcla lo previo). Se cuentan solo las CONVERGED evaluables (ese tramo existe, termina a
+ *     <= un hop de la publicacion y tiene f0);
  *   · sustain util = ticks desde t0 hasta el ULTIMO tick con una lectura DE LA NOTA;
  *   · falsos ataques = los que el strobe conto sobre el ruido previo. `attacksDetected()` vuelve a 0 con
  *     cada `setTarget`, y el modo rapido reapunta adentro del ruido previo: el conteo se acumula a traves
@@ -213,13 +216,13 @@ inline ClipOracle loadClipOracle(const std::string& name) {
     return o;
 }
 
-/// El f0 del oraculo en el tramo que termina mas cerca de `clipSec`; NaN si ninguno termina a <= un hop o
-/// si ese tramo no tiene f0.
-inline double oracleHzAt(const ClipOracle& o, double clipSec) {
+/// El f0 del oraculo en el tramo causal del ataque: el de mayor t_fin <= `clipSec` entre los que empiezan
+/// en `t0Sec` o despues. NaN si no hay, si termina a mas de un hop de `clipSec` o si no tiene f0.
+inline double oracleHzAt(const ClipOracle& o, double clipSec, double t0Sec) {
     const OracleSegment* best = nullptr;
     for (const OracleSegment& s : o.segs)
-        if (best == nullptr || std::fabs(s.tFin - clipSec) < std::fabs(best->tFin - clipSec)) best = &s;
-    if (best == nullptr || std::fabs(best->tFin - clipSec) > kOracleHopSeconds) return std::numeric_limits<double>::quiet_NaN();
+        if (s.tIni >= t0Sec && s.tFin <= clipSec && (best == nullptr || s.tFin > best->tFin)) best = &s;
+    if (best == nullptr || clipSec - best->tFin > kOracleHopSeconds) return std::numeric_limits<double>::quiet_NaN();
     return best->hz;
 }
 
@@ -264,6 +267,7 @@ struct LadderRun {
     std::vector<std::array<float, wma::analysis::kSnapshotValueCount>> snaps;
     int attacksInPreroll = 0;         ///< acumulado a traves de los reinicios (cota inferior: ver arriba)
     int retargetsInPreroll = 0;       ///< veces que el objetivo del strobe cambio sobre el ruido previo
+    int attackResetsInPreroll = 0;    ///< reinicios del conteo con ataques adentro (el control lo exige)
 
     int voicedTicks = 0;
     int voicedWithCents = 0;
@@ -285,8 +289,12 @@ struct LadderRun {
 struct AttackCounter {
     int base = 0;
     int last = 0;
+    int resetsWithCount = 0;   ///< reinicios que se llevaron un conteo distinto de 0
     void observe(int now) {
-        if (now < last) base += last;
+        if (now < last) {
+            base += last;
+            ++resetsWithCount;
+        }
         last = now;
     }
     int total() const { return base + last; }
@@ -333,6 +341,7 @@ inline LadderRun feedLadder(const std::vector<float>& mono, int rate, double tar
         if (!prerollClosed && f >= prerollFrames) {
             r.attacksInPreroll = attacks.total();
             r.retargetsInPreroll = retargets;
+            r.attackResetsInPreroll = attacks.resetsWithCount;
             prerollClosed = true;
         }
     }
@@ -373,7 +382,8 @@ inline void scoreLadder(LadderRun& r, const LadderTake& t, double trueHz, const 
             // La cobertura contra el oraculo, con su ruido propio sumado (REQ-058 D50).
             const double clipSec = static_cast<double>(p.pos - t.pre) / t.rate;
             const double sinceT0 = static_cast<double>(p.pos - t.t0) / t.rate;
-            const double truth = oracle != nullptr ? oracleHzAt(*oracle, clipSec) : trueHz;
+            const double t0Sec = static_cast<double>(t.t0 - t.pre) / t.rate;
+            const double truth = oracle != nullptr ? oracleHzAt(*oracle, clipSec, t0Sec) : trueHz;
             const double sigmaOr = oracle == nullptr ? 0.0 : (sinceT0 <= 1.0 ? oracle->sigmaAttack : oracle->sigmaSettled);
             if (!std::isnan(truth) && truth > 0.0) {
                 ++r.convEvaluable;
@@ -461,10 +471,11 @@ inline std::string roomNoiseManifestPath() {
     return std::string(WMA_ANALYSIS_GOLDEN_DIR) + "/../room-noise-manifest.txt";
 }
 
-/// Los nombres del manifiesto de tomas, en orden. false si alguno trae `/`, una barra invertida o `..`.
+/// Los nombres del manifiesto de tomas, en orden (ninguno si no hay manifiesto). false si alguno trae `/`,
+/// una barra invertida o `..`.
 inline bool roomNoiseTakes(std::vector<std::string>* out) {
     std::FILE* m = std::fopen(roomNoiseManifestPath().c_str(), "rb");
-    if (m == nullptr) return false;
+    if (m == nullptr) return true;
     bool ok = true;
     char line[1024];
     while (std::fgets(line, sizeof(line), m) != nullptr) {
@@ -489,9 +500,13 @@ inline std::string roomNoiseDir() {
 }
 
 /// La MISMA decision que el corpus (`Corpus.h`): ausente → SKIPPED, checksum que no coincide → FAIL.
+/// Un nombre con `/`, barra invertida o `..` es un manifiesto CORRUPTO, y se decide ANTES de que `stateOf`
+/// abra nada: si no, `../x.wav` sin archivo daria «ausente» y el test saldria SKIPPED en vez de rojo.
 inline corpus::State roomNoiseState() {
     const std::string dir = roomNoiseDir();
     if (dir.empty()) return corpus::State::kAbsent;
+    std::vector<std::string> names;
+    if (!roomNoiseTakes(&names)) return corpus::State::kCorrupt;
     return corpus::stateOf(dir, roomNoiseManifestPath());
 }
 

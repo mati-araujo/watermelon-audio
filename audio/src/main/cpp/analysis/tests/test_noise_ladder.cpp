@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -190,8 +191,12 @@ TEST(NoiseLadder, AKnockInThePrerollCountsAsAnAttack) {
     for (size_t i = 0; i < knock.size(); ++i) mono[static_cast<size_t>(at) + i] += knock[i];
     const std::vector<double> guitar = {82.41, 110.0, 146.83, 196.0, 246.94, 329.63};
     const LadderRun r = feedLadder(mono, rate, 110.0, guitar, pre);
-    std::printf("  [MINI-071] golpe en el previo: ataques=%d reapuntes=%d\n", r.attacksInPreroll, r.retargetsInPreroll);
+    std::printf("  [MINI-071] golpe en el previo: ataques=%d reapuntes=%d reinicios_con_conteo=%d\n", r.attacksInPreroll,
+                r.retargetsInPreroll, r.attackResetsInPreroll);
     EXPECT_GE(r.retargetsInPreroll, 1) << "el modo rapido no reapunto: el control no ejerce el reinicio";
+    // Que el reinicio se haya llevado un conteo distinto de 0: si el modo rapido reapuntara ANTES del
+    // golpe (un motor distinto), el mutante «sin acumular» tambien veria el ataque y el control no mediria.
+    EXPECT_GE(r.attackResetsInPreroll, 1) << "ningun reinicio se llevo un ataque: el control no ejerce la acumulacion";
     EXPECT_GE(r.attacksInPreroll, 1);
 }
 
@@ -227,6 +232,46 @@ TEST(NoiseLadder, AHumReadingIsNotSustain) {
     EXPECT_GT(r.convMaxErrCents, 1000.0) << "el max sigue diciendo que convergio en otra nota";
     EXPECT_EQ(r.convEvaluable, 6);
     EXPECT_EQ(r.convWithin2Sigma, 0);
+}
+
+TEST(NoiseLadder, CoverageIsJudgedAgainstTheCausalOracleSegmentOfTheClip) {
+    // La cobertura va contra el tramo CAUSAL del oraculo, en tiempo del CLIP (la toma trae `pre` frames de
+    // ruido previo). Oraculo armado a mano: tramos de 0,1 s cada 0,05 s, con el f0 subiendo 10 c en el
+    // tramo que empieza en 0,3 s; el motor publica CONVERGED a f0 + 10 c todo el tiempo. Cubiertas son
+    // exactamente las publicaciones con un tramo causal que ya empezo en 0,3 s, o sea clipSec >= 0,4.
+    // Mutantes que mueren: olvidar `pre` (clipSec = pos/rate), y el tramo mas cercano en vez del causal
+    // (clipSec 0,3947 toma el tramo que termina en 0,4).
+    constexpr int rate = 44100;
+    const double f0 = 100.0, high = f0 * std::pow(2.0, 10.0 / 1200.0);
+    ClipOracle o;
+    for (int i = 0; i <= 13; ++i) {
+        const double a = 0.05 * i;
+        o.segs.push_back(OracleSegment{a, a + 0.1, a >= 0.3 - 1e-9 ? high : f0});
+    }
+    LadderTake t;
+    t.rate = rate;
+    t.pre = 10 * kTickFrames;
+    t.t0 = t.pre;
+    t.clean.assign(static_cast<size_t>(41 * kTickFrames), 0.5f);
+    LadderRun r;
+    int wantCovered = 0, wantEvaluable = 0;
+    for (int k = 11; k <= 40; ++k) {
+        latch::Publication p;
+        p.pos = static_cast<int64_t>(k) * kTickFrames;
+        p.hz = high;
+        p.state = wma::analysis::kStateConverged;
+        p.sigmaCents = 0.05;
+        std::array<float, wma::analysis::kSnapshotValueCount> v{};
+        r.pubs.push_back(p);
+        r.snaps.push_back(v);
+        const double clipSec = static_cast<double>((k - 10) * kTickFrames) / rate;
+        if (clipSec >= 0.1) ++wantEvaluable;
+        if (clipSec >= 0.4) ++wantCovered;
+    }
+    scoreLadder(r, t, f0, &o);
+    EXPECT_EQ(wantCovered, 13);
+    EXPECT_EQ(r.convEvaluable, wantEvaluable);
+    EXPECT_EQ(r.convWithin2Sigma, wantCovered);
 }
 
 // --- la linea de base de hoy (corpus) ----------------------------------------------------------------
@@ -368,18 +413,32 @@ TEST(NoiseLadder, RealRoomNoiseTakes) {
                 const LadderTake t = buildTake(mono, rate, t0, snr, n);
                 LadderRun run = feedLadder(t.mixed, rate, e.trueHz, e.candidatesHz, t.pre);
                 scoreLadder(run, t, e.trueHz, &oracle);
-                int worstPrevio = 0, worstFar = 0;
+                // El peor sintetico en cada metrica de AC-2 a AC-4. t_conv NaN (no convergio) es el peor.
+                int worstPrevio = 0, worstFar = 0, worstAttacks = 0, worstSustain = std::numeric_limits<int>::max();
+                double worstTConv = 0.0, worstErr = 0.0;
                 for (Noise kind : {Noise::kWhite, Noise::kWhiteHum, Noise::kPink}) {
-                    const LadderCell s = runCell(mono, rate, t0, e, &oracle, kind, snr, seedFor(name));
-                    worstPrevio = std::max(worstPrevio, s.run.prerollWithCents);
-                    worstFar = std::max(worstFar, s.run.convergedFar);
+                    const LadderRun& s = runCell(mono, rate, t0, e, &oracle, kind, snr, seedFor(name)).run;
+                    worstPrevio = std::max(worstPrevio, s.prerollWithCents);
+                    worstFar = std::max(worstFar, s.convergedFar);
+                    worstAttacks = std::max(worstAttacks, s.attacksInPreroll);
+                    worstSustain = std::min(worstSustain, s.sustainTicks);
+                    worstTConv = std::isnan(s.tConvSec) || std::isnan(worstTConv) ? std::numeric_limits<double>::quiet_NaN()
+                                                                                    : std::max(worstTConv, s.tConvSec);
+                    worstErr = std::max(worstErr, s.convMaxErrCents);
                 }
-                std::printf("  [MINI-071 AC-6] %s %s %.0f dB: previo_cents=%d (sintetico <= %d) lejos=%d (<= %d) "
-                            "t_conv=%.3f sustain=%d\n",
-                            tk.c_str(), name, snr, run.prerollWithCents, worstPrevio, run.convergedFar, worstFar,
-                            run.tConvSec, run.sustainTicks);
-                EXPECT_LE(run.prerollWithCents, worstPrevio) << tk << " " << name << " " << snr << " dB";
-                EXPECT_LE(run.convergedFar, worstFar) << tk << " " << name << " " << snr << " dB";
+                std::printf("  [MINI-071 AC-6] %s %s %.0f dB: previo_cents=%d (<= %d) ataques=%d (<= %d) lejos=%d (<= %d) "
+                            "sustain=%d (>= %d) t_conv=%.3f (<= %.3f) err_max=%.3f (<= %.3f)\n",
+                            tk.c_str(), name, snr, run.prerollWithCents, worstPrevio, run.attacksInPreroll, worstAttacks,
+                            run.convergedFar, worstFar, run.sustainTicks, worstSustain, run.tConvSec, worstTConv,
+                            run.convMaxErrCents, worstErr);
+                const std::string at = tk + " " + name + " " + std::to_string(static_cast<int>(snr)) + " dB";
+                EXPECT_LE(run.prerollWithCents, worstPrevio) << at;                  // AC-4
+                EXPECT_LE(run.attacksInPreroll, worstAttacks) << at;                 // AC-4
+                EXPECT_LE(run.convergedFar, worstFar) << at;                         // AC-2
+                EXPECT_LE(run.convMaxErrCents, worstErr) << at;                      // AC-2
+                EXPECT_GE(run.sustainTicks, worstSustain - 1) << at;                 // AC-3 (±1 tick)
+                if (!std::isnan(worstTConv))                                         // AC-2
+                    EXPECT_LE(run.tConvSec, worstTConv) << at << " (NaN: no convergio)";
             }
         }
     }
