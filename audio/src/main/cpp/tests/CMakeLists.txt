@@ -195,6 +195,15 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../usb/tests/libusb libusb_descript
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../core/tests    core_tests)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../analysis/tests analysis_tests)
 
+# El canario de los sanitizers locales (MINI-056 D5): solo con sanitizers, fuera de ctest. Siembra
+# una carrera y un desborde de heap a pedido; scripts/test-sanitizer-builds.sh lo corre contra un
+# build-san/<config> reusado para probar que el build incremental sigue instrumentado.
+if(WMA_TESTS_SANITIZE)
+    find_package(Threads REQUIRED)
+    add_executable(sanitizer_canary sanitizer_canary.cpp)
+    target_link_libraries(sanitizer_canary PRIVATE Threads::Threads)
+endif()
+
 # Fuzzing (REQ-048 S3): opcional, fuera del build normal y de gate.sh. Necesita un clang con
 # libFuzzer; lo corre .github/workflows/fuzz.yml.
 option(WMA_FUZZ "Build the libFuzzer targets (needs a clang with libFuzzer)" OFF)

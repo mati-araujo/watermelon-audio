@@ -83,8 +83,7 @@ Linux-only:             cpp-tests (162s) + asan (238s) + tsan (295s)         =  
 > **La conclusión de §7.1 —los tres de ubuntu no se atestan— NO cambia, pero ahora se apoya
 > en una sola pata: la de arriba.** El TSan de Linux/libstdc++ es irreemplazable *porque es
 > otro sanitizer*, no porque sea barato. Atestarlos sería cambiar un chequeo fuerte por uno
-> más débil y registrarlo como prueba, que es exactamente lo que `verify-attestation.sh`
-> declara no ser. La única forma en que tendría sentido es que la corrida local fuera la
+> más débil y registrarlo como prueba. La única forma en que tendría sentido es que la corrida local fuera la
 > **misma toolchain** (los sanitizers en un contenedor con la imagen del CI), no los mismos
 > tests — y en un Mac ARM eso obliga a emular x86 o a cambiar de arquitectura respecto del
 > runner, con lo que la equivalencia se rompe de nuevo.
@@ -193,10 +192,10 @@ leyendo el código.
 
 ### 7.1 El reparto: qué se atesta y qué no
 
-`ios`, `build` y `cpp-tests-macos` se atestan. Los tres de ubuntu **nunca**, por §2 y §3.
+`build`, `ios`, `cpp-tests-macos` y `windows-cross` se atestan (`CELDAS_LOCALES`, `gate-attestation.py:31`). Los tres de ubuntu **nunca**, por §2 y §3.
 
-Y la atestación vale **sólo en `pull_request`**. En `push: master` el CI paga su costo entero,
-siempre. Eso resuelve de un plumazo la pregunta 5 —el disparador del camino "release"— porque
+Y la atestación vale **sólo en `pull_request`**. En `push: master` la atestación no cuenta y el CI corre
+lo afectado, cada celda contra su base (§7.5). Eso resuelve de un plumazo la pregunta 5 —el disparador del camino "release"— porque
 todo commit tageable **es** un commit de master, así que ya está verificado de forma
 independiente y con el mismo toolchain que después construye el artefacto.
 
@@ -240,8 +239,10 @@ calculado sigue siendo correcto.
 ### 7.3 El conjunto de inputs: no se enumera
 
 La pregunta 3 decía "hay que enumerarlo, no aproximarlo". **Se resolvió no necesitando la
-enumeración.** Un solo digest sha256 sobre los **685 archivos trackeados no-prosa** — el
-complemento exacto del filtro que ya usa el job `changes`.
+enumeración.** Un digest sha256 **por celda local** (`build`, `ios`, `cpp-tests-macos`, `windows-cross`) sobre los
+archivos trackeados que el filtro `scripts/affected-gates.py` asigna a esa celda, más las rutas `SIEMPRE`
+(`affected-gates.py` y `gate-attestation.py`), que entran en las cuatro (`gate-attestation.py:40,215`). La prosa no
+mueve ninguno. Antes de REQ-074 era un solo digest sobre los 685 archivos no-prosa.
 
 El replanteo que lo habilita: **el digest no es una clave de caché, es una prueba de
 frescura.** No sirve para reusar resultados entre árboles distintos; sirve para probar "esto
@@ -251,13 +252,14 @@ archivo que olvidar. Sobre-cubrir cuesta re-correr un gate que ibas a correr igu
 
 Los hashes salen del **índice de git** (`git ls-files -s`), no de leer el disco: es exactamente
 el contenido que el CI va a checkoutear, y no depende de que el runner tenga `sha256sum` o
-`shasum`. Implementación única en `scripts/gate-digest.py`, usada por el emisor y por el
+`shasum`. Implementación única en `scripts/gate-attestation.py` (el digest por celda es de REQ-074 S2, commit `1afbca29`; S5,
+`6d74700f`, sacó el global y `gate-digest.py`), usada por el emisor y por el
 verificador — si hubiera dos, el día que diverjan el CI acepta una atestación que no
 corresponde y nadie se entera.
 
-**Propiedad que sale gratis:** como `gate-digest.py` y `verify-attestation.sh` están *dentro*
-de los 685, cambiar el algoritmo del digest invalida automáticamente toda atestación vieja.
-No hace falta versionar el formato a mano.
+**Propiedad que sale gratis:** como `gate-attestation.py` y `affected-gates.py` están en `SIEMPRE`, tocar
+cualquiera de los dos —el algoritmo del digest o el reparto de archivos por celda— cambia las cuatro huellas e
+invalida toda atestación vieja. La cabecera `wma-gate-digest 2` y el `schema` del JSON versionan el formato.
 
 ### 7.4 Los pins de toolchain
 
@@ -269,25 +271,45 @@ Los pins **nunca restringen al CI**: sin atestación válida, el CI corre con el
 tenga, como siempre. Bumpear el archivo cambia el digest y fuerza una corrida completa, que es
 el comportamiento correcto ante un cambio de toolchain.
 
-### 7.5 El verificador vive DENTRO de cada job
+### 7.5 El verificador vive en `changes`
 
-Los jobs `ios`, `build` y `cpp-tests-macos` conservan su nombre y ganan un paso justo después
-del checkout. Si valida, los pasos siguientes se saltean por `if:` y el job termina en
-**`success`** en segundos. **Cero cambios en la protección de rama**, así que la trampa de
-§4.2 no aplica.
+Hasta REQ-074 S5 el verificador (`verify-attestation.sh`) era un paso adentro de `ios`, `build` y `cpp-tests-macos`: el
+job tomaba su runner (en macOS, hasta 10 min de espera, o cancelado por GitHub) sólo para saltear sus pasos. Hoy lo corre
+el job `changes`, de ubuntu: el paso `atestadas` (`ci.yml`, id `atestadas`) llama a
+`python3 -I scripts/gate-attestation.py verificar <celda>` para `build`, `cpp-tests-macos` e `ios`, y publica
+`atestada-<celda>` en `true` sólo si ese comando salió 0. Decide por el rc: sin trap de EXIT y sin `valid=true`. Sólo
+consulta en un `pull_request` de este repo (el id de la cabeza igual al del repo) con el filtro `decidido`; si no, las tres
+son `false`. El `if:` de `build` y de `cpp-tests-macos` lee el suyo y, si es `true`, el job queda **`skipped`** sin pedir
+runner; `ios` no corre en el runner de un PR con el filtro decidido (`ios-en-runner`). `skipped` lo acepta la protección de rama, así que la trampa de §4.2 no aplica.
 
-> **Lo que se descartó:** un job `attest` separado que saltee a los tres. Ahorraba la
-> asignación del runner de macOS, pero pone la lógica fail-closed en expresiones `if:` con
-> `always()` y `needs.*.result` — y **un fallo del job verificador saltearía los tres jobs**,
-> que es un falso verde. Adentro del job, cualquier cosa inesperada hace que el gate CORRA, y
-> si el código está mal el gate lo pone rojo. El rojo lo pone el trabajo real, no el
-> verificador.
+> **Por qué es seguro:** el paso lleva `continue-on-error` y un techo de 1 min, así que no puede poner rojo a `changes`, y
+> un output ausente (paso caído, vencido o que no llegó) es «el job corre». Lo que `verificar` imprime es del PR: va a un
+> archivo y al log sólo llega saneado. Cualquier cosa inesperada hace que el gate CORRA, y si el código está mal el gate lo
+> pone rojo. Si falla el JOB `changes` (no el paso), sus salidas quedan vacías y los jobs CORREN: cada `if:` sólo saltea con un
+> `false` explícito (`ci.yml:89-90`, `:133-134`). `gate-final` además bloquea un `changes` que no terminó en `success`
+> (`gate-final.py:393-394`). Que el job ya atestado figure
+> `skipped` y no `success` lo explica `gate-final` (`atestada-<celda>` más la atestación por celda vigente): un `success`
+> siempre corrió de verdad.
 
-El contrato de `verify-attestation.sh` es corto y no se negocia: **siempre sale 0**, y emite
-`valid=true` únicamente si todo cerró. Hay **una sola escritura** del output, hecha por un trap
-de EXIT — deliberadamente no se escribe `false` al principio y `true` al final, porque eso
-dependería de que Actions se quede con la última escritura de una misma clave, y todo el
-esquema cuelga de ese valor.
+**`gate-final` decide y bloquea** (`gate-final.py`, `resumen`: «Este veredicto bloquea»; rc 1 si alguna celda exigible falta o
+falló). Los checks de un PR son `lints`, `windows-cross` y `gate-final` (esa lista es de la protección de rama, un ajuste del
+repo que el árbol no muestra). En un push la atestación no cuenta (`_nota_atestacion`): `success` significa que corrió, y
+la celda no afectada se mide contra su propia base, el último ancestro first-parent cuyo run `push` la tiene en `success`
+(`gate-final.py salidas-push`). Una celda sin base se marca afectada y corre, y con la API ilegible corren las ocho
+(`combinar_push`, `calcular_push`). Una celda en `cancelled` bloquea (`cancelada`, esté afectada o no); un resultado que
+`gate-final` no reconoce, como `abandoned`, cae en la última rama de la cadena de `elif` de `evaluar` («no se sabe») y
+también bloquea (`CONOCIDOS` no se lee en ningún lado).
+
+### Riesgos conocidos del flujo de release
+
+- **I9: un PR de release entra sin haber corrido sobre la punta real.** Sin `strict: true` (§7.6), si master avanzó después
+  de que el PR de release corrió su CI, el merge commit contiene código que ese run no vio. Lo acota el run `push` sobre ese
+  commit: `wait-for-ci.sh` espera sus jobs y `probada` exige las ocho celdas sobre S antes de tagear. No hay un check de PR
+  que lo impida.
+- **M3: release-please reescribe su rama.** Si se vuelve a disparar y la rama del PR se rehace (force-push), se lleva el
+  commit de la atestación. Procedimiento: repetir el paso 3 de `docs/release.md` (re-atestar la rama nueva con `gate.sh`). Mergear sin
+  re-atestar no sirve con `gate-final` requerido: el PR de release tiene `release=true`, no admite pendientes, e `ios`
+  no corre en el runner de un PR, así que queda «falta» y bloquea.
 
 ### 7.6 `strict: true` se apagó
 
@@ -296,8 +318,8 @@ cambia el árbol. Mirando el ritmo real de merges de este repo —varios PRs por
 rápido habría servido sólo cuando master está quieto.
 
 Lo que `strict` protegía —el conflicto semántico entre dos PRs— lo caza igual el `push: master`,
-que ahora corre el CI completo siempre. Queda un reparto limpio: **PR = rápido con prueba
-local, master = verificación independiente completa**.
+que corre lo afectado contra la base de cada celda (§7.5). Queda un reparto limpio: **PR = rápido con prueba
+local, master = verificación independiente de lo que cambió**.
 
 ### 7.7 El modelo de confianza, sin maquillaje
 
@@ -371,8 +393,8 @@ protegía nada:
 Qué cambió: el detector lee una **traza** que deja `sleepFixed` y re-corre en paralelo sólo esos
 tests (en `push: master` corre la suite entera, y también sin traza válida); la suite compila a
 `-O1 -g` con asserts vivos. Mismos tests, mismos sanitizers, mismo detector; no se sacó un chequeo.
-Cómo funciona y su invariante: `scripts/CLAUDE.md`. Las excepciones al `-O1` (TSan, D6; Windows, D29, y macOS, D23, quedan a `-O0`, idénticos a master: Windows porque su suite no se puede verificar desde la PC de desarrollo, macOS por `SongMix`) y por
-qué: `audio/src/main/cpp/CLAUDE.md`.
+Cómo funciona: `docs/dev/lints.md`; su invariante, también en `scripts/CLAUDE.md`. Las excepciones al `-O1` (TSan, D6; Windows, D29, y macOS, D23, quedan a `-O0`, idénticos a master: Windows porque su suite no se puede verificar desde la PC de desarrollo, macOS por `SongMix`) y por
+qué: `docs/dev/motor-cpp.md`.
 
 **Medición base** (run 42848245291, PR `stage/REQ-055.3-espiga-mac`, a `-O0`):
 
@@ -522,7 +544,7 @@ donde esos tres se ejecutan.
 > **No fue un falso verde**: la corrida figura `cancelled`, no `success`, y `wait-for-ci.sh` la
 > habría rechazado. Lo que era falso es la **invariante escrita** —"en `push: master` el CI paga
 > su costo entero siempre, sin excepción"— que aparece en `CLAUDE.md` y en el encabezado de
-> `verify-attestation.sh`. Era falsa el 21% de las veces y nada avisaba.
+> `verify-attestation.sh` (que salió en REQ-074 S5). Era falsa el 21% de las veces y nada avisaba.
 
 El arreglo es un grupo por SHA en `push` (ver el comentario del bloque en `ci.yml`).
 `cancel-in-progress: false` **no** alcanzaba: deja sobrevivir al run en curso, pero GitHub
@@ -604,8 +626,9 @@ corriendo el gate con una mutación en el medio, que es como se verificó a mano
 ## Apéndice — el gate local, cronometrado
 
 Medido el 2026-07-29 en el M2 Pro, **pasada incremental** (árbol ya construido, que es el caso
-real al preparar un PR). Los dos runs de sanitizer siempre reconstruyen desde cero porque
-`run-cpp-tests.sh` hace `rm -rf` de `build-san`.
+real al preparar un PR). Los dos runs de sanitizer reconstruían desde cero porque
+`run-cpp-tests.sh` hacía `rm -rf` de `build-san`; desde MINI-056 cada configuración tiene su
+`build-san/<config>` y es incremental (ver la nota al pie).
 
 | comando | local | job de CI equivalente | CI (mediana) |
 |---|---:|---|---:|
@@ -617,7 +640,7 @@ real al preparar un PR). Los dos runs de sanitizer siempre reconstruyen desde ce
 | `gradle testDebugUnitTest` | 3 s | (paso de `build`) | — |
 | `gradle assembleDebug` | **13 s** | (paso de `build`) | ~132 s |
 | `gradle assembleRelease` | **16 s** | (paso de `build`) | ~145 s |
-| `gradle compileIosMainKotlinMetadata` | 14 s | — (no está en CI) | — |
+| `gradle compileIosMainKotlinMetadata` | 14 s | (paso de `ios`, desde REQ-074 AC-074.12; antes no estaba en CI) | — |
 | `gradle iosSimulatorArm64Test` | 62 s | (paso de `ios`) | 13–69 s |
 | `gradle assembleWatermelonReleaseXCFramework` | 117 s | (paso de `ios`) | 126–359 s |
 | `build-harness.sh` (Android + iOS + arranque) | **56 s** | (partido entre `ios` y `build`) | 90–325 s |
@@ -656,8 +679,13 @@ después: local 379 s (6,3 min, antes de pushear)  +  CI = los 3 de ubuntu en pa
 
 **Condiciones de la medición:** Apple M2 Pro (10 núcleos: 6P + 4E), 16 GB, Xcode 26.6,
 simulador iPhone 17 / iOS 26.4 ya booteado, árbol ya construido (pasada incremental, que es el
-caso real al preparar un PR). Los dos runs de sanitizer son la excepción: `run-cpp-tests.sh`
-hace `rm -rf` de `build-san`, así que **siempre** reconstruyen desde cero.
+caso real al preparar un PR). Los dos runs de sanitizer eran la excepción: `run-cpp-tests.sh`
+hacía `rm -rf` de `build-san`, así que reconstruían desde cero. **Desde MINI-056 ya no**:
+`build-san/address-undefined` y `build-san/thread` se reusan y CMake recompila sólo lo cambiado
+(`CLEAN=1` fuerza el desde-cero). Que el build reusado siga instrumentado y detectando lo prueba
+`scripts/test-sanitizer-builds.sh` (pesado, a mano) con un canario que siembra una carrera y un
+desborde de heap. Los tiempos por paso de cada gate quedan en `$GATE_TIMINGS_FILE` si se la define
+(cabecera de `gate.sh`).
 
 > Las filas de ASan+UBSan y TSan son anteriores a MINI-057: se midieron a `-O0`. ASan+UBSan va a
 > `-O1` en Linux (GCC); en macOS toda la suite, sanitizers incluidos, va a `-O0` (D23), así que las corridas locales de macOS de esta tabla son `-O0`. TSan sigue a `-O0` (D6), y Windows (D29) también (§7.14).

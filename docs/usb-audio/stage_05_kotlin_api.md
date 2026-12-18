@@ -1,5 +1,8 @@
 # Etapa 5 — API Kotlin, observabilidad y lifecycle
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-04-10. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Estado:** propuesta — no iniciada.
 **Dependencias:** stages 1, 2, 3, 4 mergeados. Consolida todo lo expuesto en etapas anteriores en una superficie Kotlin pulida y coherente.
 **Duración estimada:** 3–5 días.

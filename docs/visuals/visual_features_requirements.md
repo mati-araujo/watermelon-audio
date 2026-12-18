@@ -1,5 +1,8 @@
 # Requerimiento: Visual Features — soporte del motor para Pad Visual Evolution
 
+> [!NOTE]
+> **Propuesta previa al flujo de specs — congelada.** Último cambio: 2026-09-17. Lo que se tomó de acá vive como REQ/MINI en las specs; lo que no, sigue siendo sólo una propuesta. Mapa: [docs/README.md](../README.md).
+
 **Proyecto:** watermelon-audio (motor C++/Kotlin)
 **Documento hermano:** `NoisyPad/docs/korg-req/phase17_pad_visual_evolution.md` (pad, cursores, video arte)
 **Relacionado:** `docs/kmp/kmp_requirements.md` (reglas KMP), `docs/looper/looper_evolution_requirements.md` (Phase 16 — varios requerimientos se comparten)

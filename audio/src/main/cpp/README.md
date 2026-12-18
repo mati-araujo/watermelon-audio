@@ -2,6 +2,9 @@
 
 Real-time audio synthesis and effects engine. Lock-free, zero-allocation audio path.
 
+> File counts are not written here (they drift): see «Conteos medidos» in the root `CLAUDE.md`
+> and the per-file map in [`docs/dev/arquitectura.md`](../../../../docs/dev/arquitectura.md).
+
 ---
 
 ## Architecture
@@ -20,9 +23,9 @@ AudioEngine : IAudioCallback
   |-- processAudioBlock() — main RT-safe DSP path (~120 LOC)
   |-- 7 subsystems: WaveformCapture, OutputStage, FadeController,
   |     DualTouchManager, ChordHarmony, OscillatorBank, SynthEngineDispatcher
-  |-- EffectChain (6 routing modes, 20 effects, dynamic registry)
-  |-- VoiceManager / VoicePool (16 voices, ADSR, stealing)
-  |-- AudioLooper (8 tracks, loop regions, peak metering)
+  |-- EffectChain (6 routing modes, 23 effects, dynamic registry)
+  |-- VoiceManager / VoicePool (default 8 voices, ADSR, stealing)
+  |-- AudioLooper (16 tracks, loop regions, peak metering)
   '-- ArpSequencer (10 patterns, swing, gate, latch)
 ```
 
@@ -30,20 +33,20 @@ AudioEngine : IAudioCallback
 
 ```
 cpp/
-  api/            C API — watermelon_audio.h (181 functions, pure C, platform-agnostic)
+  api/            C API — watermelon_audio.h(pure C, platform-agnostic)
                   watermelon_audio.cpp, watermelon_audio_internal.h (WmaEngine struct)
   platform/       Logger.h (callback-based), Platform.h (denormals, SIMD detection)
 
-  dsp/            watermelon-dsp sub-library (30 files, zero deps, host-compilable)
+  dsp/            watermelon-dsp sub-library (zero deps, host-compilable)
                   BiquadFilter, FDN, LFO, ADSR, DelayLine, FFT, StereoTools...
-  effects/        watermelon-effects sub-library (53 files)
-                  EffectChain + EffectRegistry + 20 effects
-  engines/        watermelon-engines sub-library (9 files)
+  effects/        watermelon-effects sub-library
+                  EffectChain + EffectRegistry + one class per EffectType
+  engines/        watermelon-engines sub-library
                   7 synth engines: Classic, FM, KarplusStrong, Supersaw,
                   Wavetable, Granular, SoundFont (TinySoundFont)
-  voice/          watermelon-voice sub-library (10 files)
+  voice/          watermelon-voice sub-library
                   VoiceManager, VoicePool, polyphony, ADSR
-  looper/         watermelon-looper sub-library (3 files, header-only)
+  looper/         watermelon-looper sub-library (header-only salvo LooperExporter.cpp)
                   AudioLooper, TrackBuffer, WavFile
 
   core/           AudioEngine facade + 7 subsystem classes
@@ -65,8 +68,8 @@ cpp/
 
 | Library | Files | Deps | Description |
 |---------|-------|------|-------------|
-| **watermelon-dsp** | 30 | none | DSP primitives (host-compilable) |
-| **watermelon-effects** | 53 | dsp | 20 effects + EffectChain + EffectRegistry |
+| **watermelon-dsp** | — | none | DSP primitives (host-compilable) |
+| **watermelon-effects** | — | dsp | one class per EffectType + EffectChain + EffectRegistry |
 | **watermelon-engines** | 9 | dsp, tsf | 7 synth engines + SoundFont |
 | **watermelon-voice** | 10 | engines, dsp | VoiceManager, VoicePool, polyphony |
 | **watermelon-looper** | 3 | dsp | AudioLooper, TrackBuffer, WavFile (header-only) |
@@ -93,7 +96,7 @@ Registered dynamically via `EffectRegistry` (no switch statements).
 
 ## C API
 
-`watermelon_audio.h` — 181 functions, 21 categories, pure C header.
+`watermelon_audio.h` — pure C header; its size is in the «Conteos medidos» table of the root CLAUDE.md.
 
 ```c
 WmaEngine* wma_engine_create(void);

@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-05-22. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
  # Etapa 7 — Android 14 bit-perfect y fast path AAudio MMAP
 
 **Estado:** propuesta — no iniciada.

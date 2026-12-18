@@ -23,7 +23,7 @@
     "El cruce a Windows (REQ-061): `mingw_w64_gcc` es el GCC de Homebrew mingw-w64 en la Mac (el",
     "gate lo observa y va a la atestacion como cualquier otra clave). `_windows_cross` lleva el",
     "resto (MSYS2 UCRT64 nativo, imagen del contenedor, formula de Homebrew): empieza con `_`",
-    "porque ESTA maquina no los puede observar, y verify-attestation.sh salta las claves con `_`.",
+    "porque ESTA maquina no los puede observar, y gate-attestation.py salta las claves con `_`.",
     "Los leen scripts/windows-cross/{check.py,build-image.sh} y scripts/run-cpp-tests.ps1, y cada",
     "valor vive SOLO aca (scripts/check-dep-pins.py, regla windows-cross): el Dockerfile los recibe",
     "por --build-arg. `prefix` es el prefijo del compilador y `gcc` su -dumpfullversion exacto."

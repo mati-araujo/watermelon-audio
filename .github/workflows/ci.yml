@@ -83,64 +83,339 @@ permissions:
 # anotado), y `scripts/check-dep-pins.py` falla si una action aparece sin SHA o
 # con dos SHA distintos. Dependabot las actualiza de a grupo, SHA y comentario.
 jobs:
-  # ¿El cambio toca algo que se compile? Es el reemplazo de `paths-ignore`, y la
-  # diferencia que importa es que ESTE JOB SÍ CORRE SIEMPRE: los cinco de abajo se
-  # saltean por `if:`, y un job salteado reporta conclusión `skipped`, que la
-  # protección de rama acepta. Un workflow salteado por filtro de paths, en
-  # cambio, no reporta nada y deja el check colgado para siempre.
+  # ¿Qué celdas afecta el cambio? Es el reemplazo de `paths-ignore`, y la diferencia que importa es que ESTE JOB SÍ
+  # CORRE SIEMPRE: los demás se saltean por `if:`, y un job salteado reporta conclusión `skipped`, que la protección
+  # de rama acepta. Un workflow salteado por filtro de paths, en cambio, no reporta nada y deja el check colgado para
+  # siempre. Cada `if:` de abajo se escribe para que el valor vacío de una salida (un `changes` caído) haga CORRER el
+  # job: el único valor que saltea es un `false` explícito.
   #
-  # El ahorro es el mismo que antes —un PR de prosa no gasta un minuto de macOS—
-  # a cambio de un job de ubuntu de ~15 s.
+  # El ahorro es el de siempre —un PR de prosa no gasta un minuto de macOS— a cambio de un job de ubuntu de ~15 s.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5  # peor medido: 0.1 min
+    # `actions: read` es para la base por celda de un push a master (AC-074.9: la API de runs y jobs); nada más.
+    permissions:
+      actions: read
+      contents: read
     outputs:
-      code: ${{ steps.filter.outputs.code }}
+      lints: ${{ steps.celdas.outputs.lints }}
+      cpp-tests: ${{ steps.celdas.outputs.cpp-tests }}
+      cpp-tests-asan: ${{ steps.celdas.outputs.cpp-tests-asan }}
+      cpp-tests-tsan: ${{ steps.celdas.outputs.cpp-tests-tsan }}
+      build: ${{ steps.celdas.outputs.build }}
+      windows-cross: ${{ steps.celdas.outputs.windows-cross }}
+      cpp-tests-macos: ${{ steps.celdas.outputs.cpp-tests-macos }}
+      ios: ${{ steps.celdas.outputs.ios }}
+      filtro: ${{ steps.celdas.outputs.filtro }}
+      release: ${{ steps.celdas.outputs.release }}
+      ios-en-runner: ${{ steps.celdas.outputs.ios-en-runner }}
+      toca-atestacion: ${{ steps.celdas.outputs.toca-atestacion }}
+      base-lints: ${{ steps.celdas.outputs.base-lints }}
+      base-cpp-tests: ${{ steps.celdas.outputs.base-cpp-tests }}
+      base-cpp-tests-asan: ${{ steps.celdas.outputs.base-cpp-tests-asan }}
+      base-cpp-tests-tsan: ${{ steps.celdas.outputs.base-cpp-tests-tsan }}
+      base-build: ${{ steps.celdas.outputs.base-build }}
+      base-windows-cross: ${{ steps.celdas.outputs.base-windows-cross }}
+      base-cpp-tests-macos: ${{ steps.celdas.outputs.base-cpp-tests-macos }}
+      base-ios: ${{ steps.celdas.outputs.base-ios }}
+      atestada-build: ${{ steps.atestadas.outputs.atestada-build }}
+      atestada-cpp-tests-macos: ${{ steps.atestadas.outputs.atestada-cpp-tests-macos }}
+      atestada-ios: ${{ steps.atestadas.outputs.atestada-ios }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - id: filter
-        name: ¿Hay archivos que no sean prosa?
+      # Qué celdas exige este PR (o este push), con `scripts/affected-gates.py`: es el único que decide (AC-074.1) y
+      # alimenta el `if:` de cada job de abajo y a `gate-final`. Publica las ocho celdas, `filtro` (decidido, guarda,
+      # indeterminado o invalido), `release`, `ios-en-runner` y `toca-atestacion`. NO lleva `continue-on-error`: un paso
+      # que no decide pone rojo a `changes`, y con él todo corre (las salidas vacías no saltean nada) y `gate-final`
+      # queda rojo (AC-074.7). Un filtro que no puede decidir NO es un paso fallido: `todas` escribe las ocho en true.
+      #
+      # La guarda es de ESTE paso y no de Python a propósito: si el diff toca el filtro, su traductor o el verificador
+      # de la atestación, no se ejecuta ninguno (un filtro roto no puede decir «no toca» sobre su propio cambio) y salen
+      # las ocho celdas con `filtro=guarda`, sin consultar la atestación: es la salida de un PR de fork que toca la
+      # guarda (D78). Mismo resultado ante base inalcanzable, sin merge-base o diff ilegible.
+      # `ios-en-runner=false` sólo en un `pull_request` con el filtro `decidido` (D10): `ios` no corre en el runner de
+      # un PR cuyo diff se pudo leer; en un push, con guarda o sin decisión, corre. `toca-atestacion` dice si el diff
+      # toca `.github/local-gate.json` (D82); si no se pudo leer el diff, es `true`.
+      # En un push a master (AC-074.9) la base no es `github.event.before`: cada celda se mide contra su último ancestro
+      # first-parent con el job en success (`gate-final.py salidas-push`, que lee la API por `gate-attestation.py`; por eso
+      # `changes` pide `actions: read`). Imprime las mismas diez líneas y `base-<celda>=` (un sha de 40 o vacío), que
+      # `gate-final` usa para decir qué celda no afectada corrió en qué base (AC-074.8). La API ilegible da las ocho.
+      # Los datos del evento entran por `env:`, nunca dentro del `run:`. Sin pipes ni sustituciones que tapen un
+      # error: toda salida del filtro va a un archivo, se valida entera (las diez líneas, en orden, con su vocabulario)
+      # y recién ahí se agrega a $GITHUB_OUTPUT de una vez, con las dos propias.
+      - id: celdas
+        name: Celdas que exige este cambio
+        timeout-minutes: 3
+        env:
+          EVENTO: ${{ github.event_name }}
+          BASE_PR: ${{ github.event.pull_request.base.sha }}
+          HEAD_PR: ${{ github.event.pull_request.head.sha }}
+          BASE_PUSH: ${{ github.event.before }}
+          HEAD_PUSH: ${{ github.sha }}
+          # Sólo un push lee la API (la base por celda); un PR, de un fork o no, no lleva el token en su entorno.
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-            HEAD="${{ github.event.pull_request.head.sha }}"
-          else
-            BASE="${{ github.event.before }}"
-            HEAD="${{ github.sha }}"
-          fi
+          CELDAS="lints cpp-tests cpp-tests-asan cpp-tests-tsan build windows-cross cpp-tests-macos ios"
+          # `true` si el diff toca .github/local-gate.json; vacío hasta que se lee el diff (no saberlo vale «sí»).
+          TOCA=""
 
-          # Ante cualquier duda sobre el rango —primer push a una rama, historia
-          # incompleta, base desaparecida— se corre TODO. El default seguro es
-          # gastar de más, nunca saltear un gate.
-          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            echo "base $BASE inalcanzable — se corre el gate completo"
-            echo "code=true" >> "$GITHUB_OUTPUT"
+          # Lo que dijeron el filtro o su traductor es del PR: al log sólo pasa por una lista blanca, con prefijo `> `
+          # (el runner lee `::` al inicio de línea y `##[` como comandos). No toca $GITHUB_OUTPUT.
+          mostrar() {
+            [ -n "${T:-}" ] && [ -s "$T/$1" ] || return 0
+            echo "$1:"
+            { tail -c 400 "$T/$1" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
+          }
+
+          todas() {
+            mostrar filtro.err; mostrar salidas.err
+            { for c in $CELDAS; do echo "$c=true"; done; echo "filtro=$1"; echo "release=true"; echo "ios-en-runner=true"; echo "toca-atestacion=${TOCA:-true}"; } >> "$GITHUB_OUTPUT"
+            printf '### Filtro de celdas\n\nEl filtro no se consultó (%s): %s; corren todas las celdas.\n' "$1" "$2" >> "$GITHUB_STEP_SUMMARY"
             exit 0
-          fi
+          }
 
-          CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
-          echo "--- archivos cambiados ---"
-          echo "$CHANGED"
-
-          if [ -z "$CHANGED" ]; then
-            echo "sin cambios: no hay nada que compilar"
-            echo "code=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # `grep -v` acá contesta "¿hay ALGUNA línea que NO sea prosa?". Con que
-          # haya una, corre todo — igual que el `paths-ignore` de antes, que sólo
-          # salteaba si TODOS los archivos macheaban.
-          if printf '%s\n' "$CHANGED" | grep -qvE '(\.md$|^docs/|^\.gitignore$|^LICENSE$)'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
+          if [ "$EVENTO" = "pull_request" ]; then
+            BASE="${BASE_PR:-}"; HEAD="${HEAD_PR:-}"
           else
-            echo "sólo prosa: se saltean los cinco jobs de build"
-            echo "code=false" >> "$GITHUB_OUTPUT"
+            BASE="${BASE_PUSH:-}"; HEAD="${HEAD_PUSH:-}"
           fi
+          T="$(mktemp -d "${TMPDIR:-/tmp}/celdas.XXXXXX")" || todas guarda "sin directorio temporal"
+          trap 'rm -rf "$T"' EXIT
+
+          # Sólo shas de 40 (o 64) hexadecimales: nada que git pueda leer como opción o como nombre de rama.
+          HEX='^[0-9a-f]{40}([0-9a-f]{24})?$'
+          [[ "$BASE" =~ $HEX ]] || todas guarda "la base no es un sha"
+          [[ "$HEAD" =~ $HEX ]] || todas guarda "la cabeza no es un sha"
+          # Falla si la base o la cabeza no están en el clon (primer push, historia incompleta) o no comparten ancestro.
+          MB="$(git merge-base "$BASE" "$HEAD" 2>/dev/null)" || todas guarda "base inalcanzable o sin merge-base"
+
+          # Merge-base contra HEAD (nunca dos puntos), con borrados y sin detectar renombres: renombrar
+          # el filtro lista el nombre viejo Y el nuevo. -z: un salto de línea en una ruta no parte nombres.
+          git diff --name-only --no-renames -z "$MB" "$HEAD" > "$T/rutas" 2>/dev/null || todas guarda "diff ilegible"
+          TOCA=false; GUARDA=false
+          while IFS= read -r -d '' ruta; do
+            case "$ruta" in
+              scripts/affected-gates.py|scripts/gate-final.py|scripts/gate-attestation.py) GUARDA=true ;;
+              .github/local-gate.json) TOCA=true ;;
+            esac
+          done < "$T/rutas"
+          [ "$GUARDA" = "false" ] || todas guarda "el diff toca el filtro, su traductor o el verificador de la atestación"
+
+          if [ "$EVENTO" = "push" ]; then
+            # La base de CADA celda es su último ancestro de master con el job en success (AC-074.9): el rango no es el
+            # del push. Imprime además `base-<celda>=` (un sha o vacío). Lo mismo que `salidas`, más las bases.
+            python3 -I scripts/gate-final.py salidas-push --resumen "$T/resumen.md" > "$T/salidas.txt" 2> "$T/salidas.err" \
+              || todas invalido "gate-final.py no pudo calcular la base por celda"
+          else
+            RC=0
+            python3 -I scripts/affected-gates.py --base "$BASE" --head "$HEAD" --formato json > "$T/filtro.json" 2> "$T/filtro.err" || RC=$?
+            [ "$RC" -eq 0 ] || mostrar filtro.err
+            python3 -I scripts/gate-final.py salidas --json "$T/filtro.json" --rc "$RC" --resumen "$T/resumen.md" > "$T/salidas.txt" 2> "$T/salidas.err" \
+              || todas invalido "gate-final.py no pudo traducir la salida del filtro"
+          fi
+
+          exec 3< "$T/salidas.txt"
+          FALSAS=0; FILTRO=""
+          # `guarda` sólo la dice `salidas-push` (el push que toca un script de la guarda); la de un PR la escribe `todas`.
+          FILTROS="decidido|indeterminado|invalido"
+          [ "$EVENTO" != "push" ] || FILTROS="$FILTROS|guarda"
+          for clave in $CELDAS filtro release; do
+            IFS= read -r linea <&3 || todas invalido "la salida del filtro está incompleta"
+            case "$clave" in
+              filtro) [[ "$linea" =~ ^filtro=($FILTROS)$ ]] || todas invalido "valor de filtro inválido"
+                      FILTRO="${linea#filtro=}" ;;
+              *)      if [ "$linea" = "$clave=false" ]; then
+                        FALSAS=$((FALSAS + 1))
+                        [ "$clave" != "lints" ] || todas invalido "lints no puede ser false"
+                      elif [ "$linea" != "$clave=true" ]; then
+                        todas invalido "línea inesperada en la salida del filtro"
+                      fi ;;
+            esac
+          done
+          if [ "$EVENTO" = "push" ]; then
+            for c in $CELDAS; do
+              IFS= read -r linea <&3 || todas invalido "faltan las bases por celda"
+              [[ "$linea" =~ ^base-$c=([0-9a-f]{40})?$ ]] || todas invalido "base por celda inválida"
+            done
+          fi
+          if IFS= read -r linea <&3 || [ -n "$linea" ]; then todas invalido "sobran líneas en la salida del filtro"; fi
+          exec 3<&-
+          if [ "$FILTRO" != "decidido" ] && [ "$FALSAS" -ne 0 ]; then todas invalido "filtro sin decidir con celdas en false"; fi
+
+          IOS_EN_RUNNER=true
+          if [ "$EVENTO" = "pull_request" ] && [ "$FILTRO" = "decidido" ]; then IOS_EN_RUNNER=false; fi
+          { cat "$T/salidas.txt"; echo "ios-en-runner=$IOS_EN_RUNNER"; echo "toca-atestacion=$TOCA"; } >> "$GITHUB_OUTPUT"
+          if [ -f "$T/resumen.md" ]; then cat "$T/resumen.md" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      # ¿Ya corrió el gate local sobre este contenido exacto? (`gate-attestation.py verificar`, scripts/CLAUDE.md)
+      # Se pregunta ACÁ, en un runner de ubuntu, para que un job ya atestado quede `skipped` sin esperar un runner de
+      # macOS (hasta 10 min, o cancelado) sólo para saltear sus pasos. Sólo se consulta en un `pull_request` cuya
+      # cabeza es de ESTE repo (el id de la cabeza contra el del repo: nulo o vacío es ajena) y con el filtro
+      # `decidido`; si no, las tres son `false`. `atestada-<celda>` es `true` sólo si `verificar` salió 0, y es lo
+      # único que se mira de él. Lo que imprime es del PR (el `local-gate.json`, los pins): va a un archivo y al log sólo
+      # pasa por una lista blanca con prefijo `> ` (el runner lee `::` al inicio de línea y `##[` como comandos).
+      # Los datos del evento entran por `env:`. `continue-on-error` y el techo corto: un fallo acá no puede poner
+      # rojo a `changes`, y un output ausente significa «el job corre».
+      - id: atestadas
+        name: ¿Ya corrió el gate local? (build, cpp-tests-macos, ios)
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          EVENTO: ${{ github.event_name }}
+          REPO_ID: ${{ github.repository_id }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          FILTRO: ${{ steps.celdas.outputs.filtro }}
+        run: |
+          T="$(mktemp -d "${TMPDIR:-/tmp}/atestadas.XXXXXX")" || exit 1
+          trap 'rm -rf "$T"' EXIT
+          ID='^[0-9]+$'
+          CONSULTAR=false
+          if [ "$EVENTO" = "pull_request" ] && [ "$FILTRO" = "decidido" ] && [[ "$REPO_ID" =~ $ID ]] \
+             && [ "${HEAD_REPO_ID:-}" = "$REPO_ID" ]; then
+            CONSULTAR=true
+          fi
+          for celda in build cpp-tests-macos ios; do
+            valor=false
+            if [ "$CONSULTAR" = "true" ]; then
+              RC=0
+              python3 -I scripts/gate-attestation.py verificar "$celda" > "$T/$celda.log" 2>&1 || RC=$?
+              [ "$RC" -ne 0 ] || valor=true
+              echo "verificar $celda: rc=$RC"
+              { tail -c 400 "$T/$celda.log" | LC_ALL=C tr -c 'A-Za-z0-9 ._=,/\n-' '?'; echo; } | sed 's/^/> /'
+            fi
+            echo "atestada-$celda=$valor" >> "$GITHUB_OUTPUT"
+          done
+
+  # La celda `lints`. Corre SIEMPRE: sin `needs` y sin `if`, para que ni un job `changes` roto ni un PR de prosa la
+  # saltee, y sin `continue-on-error`. Lleva todo lo que `gate_guardrails` de scripts/gate.sh corre, los lints y tests
+  # de scripts que antes se copiaban en `cpp-tests` (D102: ya no están allá), y los tests y mutantes de los scripts del
+  # gate. Lo único de `cpp-tests` que no está acá: la suite (necesita el toolchain), el bloque de 32 bits y
+  # check-time-dependence.sh (necesita la suite compilada y su traza). Tampoco está check-no-ui-in-library.sh:
+  # resuelve el classpath con Gradle (JDK, SDK de Android y NDK) y es un paso del job `build`, su celda en la tabla.
+  # En Linux los mutantes de --trazar de mutate-affected-gates.py son «no evaluables acá», no rojos. Los baratos
+  # primero; cada lint con su --self-test ANTES: un parser roto deja el lint verde para siempre. scripts/CLAUDE.md.
+  lints:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25  # peor medido: 8.7 min en el runner (run 48793944082, 2026-12-11); 4.7 min en el contenedor ubuntu:24.04 --cpus 4, sin checkout (2026-12-10)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Portabilidad — self-test
+        run: bash scripts/check-cpp-portability.sh --self-test
+
+      - name: Portabilidad
+        run: bash scripts/check-cpp-portability.sh
+
+      - name: Lo que no corre en Windows está declarado — self-test
+        run: python3 scripts/check-windows-not-run.py --self-test
+
+      - name: Lo que no corre en Windows está declarado
+        run: python3 scripts/check-windows-not-run.py
+
+      - name: RT-safety — self-test
+        run: python3 scripts/check-rt-safety.py --self-test
+
+      - name: RT-safety
+        run: python3 scripts/check-rt-safety.py
+
+      - name: Esperas crudas clasificadas — self-test
+        run: python3 scripts/check-test-waits.py --self-test
+
+      - name: Esperas crudas clasificadas
+        run: python3 scripts/check-test-waits.py
+
+      - name: Rate literal — self-test
+        run: python3 scripts/check-literal-rate.py --self-test
+
+      - name: Rate literal
+        run: python3 scripts/check-literal-rate.py
+
+      - name: El contrato de ITuner ejerce toda implementación — self-test
+        run: python3 scripts/check-ituner-implementations.py --self-test
+
+      - name: El contrato de ITuner ejerce toda implementación
+        run: python3 scripts/check-ituner-implementations.py
+
+      - name: Reservas de la carga de un SoundFont — self-test
+        run: python3 scripts/check-tsf-load-alloc.py --self-test
+
+      - name: Reservas de la carga de un SoundFont
+        run: python3 scripts/check-tsf-load-alloc.py
+
+      - name: Mecanismos que sólo llaman los tests — self-test
+        run: python3 scripts/check-mechanism-callers.py --self-test
+
+      - name: Mecanismos que sólo llaman los tests
+        run: python3 scripts/check-mechanism-callers.py
+
+      - name: Conteos de CLAUDE.md — self-test
+        run: python3 scripts/check-doc-counts.py --self-test
+
+      - name: Conteos de CLAUDE.md
+        run: python3 scripts/check-doc-counts.py
+
+      - name: Rutas de los docs vigentes — self-test
+        run: python3 scripts/check-doc-links.py --self-test
+
+      - name: Rutas de los docs vigentes
+        run: python3 scripts/check-doc-links.py
+
+      - name: Firmas del cruce JNI — self-test
+        run: python3 scripts/check-jni-signatures.py --self-test
+
+      - name: Firmas del cruce JNI
+        run: python3 scripts/check-jni-signatures.py
+
+      - name: WmaResult en el cruce JNI — self-test
+        run: python3 scripts/check-jni-results.py --self-test
+
+      - name: WmaResult en el cruce JNI
+        run: python3 scripts/check-jni-results.py
+
+      - name: Configuración pre-init del cruce JNI — self-test
+        run: python3 scripts/check-jni-preinit.py --self-test
+
+      - name: Configuración pre-init del cruce JNI
+        run: python3 scripts/check-jni-preinit.py
+
+      - name: Acceso al backend USB desde la JNI — self-test
+        run: python3 scripts/check-jni-usb-access.py --self-test
+
+      - name: Acceso al backend USB desde la JNI
+        run: python3 scripts/check-jni-usb-access.py
+
+      - name: Un lugar por pin — self-test
+        run: python3 scripts/check-dep-pins.py --self-test
+
+      - name: Un lugar por pin
+        run: python3 scripts/check-dep-pins.py
+
+      - name: Diff del artefacto publicado — self-test
+        run: python3 scripts/diff-published-artifact.py --self-test
+
+      - name: Clasificador de código nativo (touches-native)
+        run: bash scripts/test-touches-native.sh
+
+      - name: Tests del filtro de celdas
+        run: python3 scripts/test-affected-gates.py
+
+      - name: Tests de gate-final y del YAML
+        run: python3 scripts/test-gate-final.py
+
+      - name: Verificador de atestaciones (tests)
+        run: bash scripts/test-attestation.sh
+
+      - name: Mutantes del filtro de celdas
+        run: python3 scripts/mutate-affected-gates.py
+
+      - name: Mutantes de gate-final y del YAML
+        run: python3 scripts/mutate-gate-final.py
 
   # Fast host C++ unit tests (dsp + effects + looper + usb) via googletest.
   # No Android SDK / NDK / device needed — pure x86_64. Single configure +
@@ -149,48 +424,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # peor medido: 8.0 min (run 43206186559, 5 intentos, 2026-11-12; en modo PR, detector con traza: en push a master corre --full y ese camino no se midio)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.cpp-tests != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # WA-0.4 — pure grep, no toolchain. Runs here rather than in the `ios`
-      # job on purpose: macOS minutes cost 10x, and a forbidden include is just
-      # as red when Linux says so.
-      - name: Portability guardrail — self-test (WA-0.4)
-        run: bash scripts/check-cpp-portability.sh --self-test
-
-      - name: Portability guardrail (WA-0.4)
-        run: bash scripts/check-cpp-portability.sh
-
-      # REQ-061 AC-061.1 — lo que no corre en Windows se declara (python3 y nada mas). El --self-test primero,
-      # misma razon que los de abajo. El diff de registro (nm) lo corre windows-cross; los resultados, el .ps1.
-      - name: Lo que no corre en Windows esta declarado — self-test
-        run: python3 scripts/check-windows-not-run.py --self-test
-
-      - name: Lo que no corre en Windows esta declarado
-        run: python3 scripts/check-windows-not-run.py
-
-      # WD-1.1 — mismo criterio que el de portabilidad: python3 y nada mas, y
-      # una violacion de RT-safety es igual de roja dicha por Linux. El
-      # --self-test va primero: si el parser del lint se rompe, el lint queda en
-      # verde permanente y deja de proteger nada.
-      - name: RT-safety guardrail — self-test (WD-1.1)
-        run: python3 scripts/check-rt-safety.py --self-test
-
-      - name: RT-safety guardrail (WD-1.1)
-        run: python3 scripts/check-rt-safety.py
-
-      # El verificador de atestaciones, contra arboles mutados. Corre ACA —en el
-      # unico job que nunca se atesta— por dos razones: no necesita toolchain
-      # (git y python3 y nada mas, ~10 s), y si viviera en un job atestable se
-      # saltearia justo cuando la atestacion es valida, o sea siempre que el
-      # camino rapido esta activo.
-      #
-      # Lo que cubre no lo cubre nada mas: que un refactor futuro convierta
-      # verify-attestation.sh en un pasa-todo. El experimento manual de #94
-      # probo el cableado UNA VEZ; esto es lo que sigue vivo despues.
-      - name: El verificador de atestaciones no da falsos verdes
-        run: bash scripts/test-attestation.sh
+        with:
+          persist-credentials: false
 
       # Instala SOLO lo que falte. La imagen de ubuntu-latest ya trae varias de
       # estas herramientas, y `apt-get update` es la linea mas fragil de todo el
@@ -227,7 +465,12 @@ jobs:
       # (armeabi-v7a y x86 shippean): en 64 bits su test pasa con y sin el parche. Una TU suelta,
       # sin gtest; detalle en el encabezado del .cpp. Como el paso de herramientas de arriba, toca
       # apt (la linea mas fragil del CI) SOLO si g++-multilib no viene en la imagen.
-      - name: stb_vorbis con buffer acotado en 32 bits — REQ-048
+      # Y el lector de moduladores (S5, D12): `findHydra` sumaba offsets con un size_t que en 32 bits da la vuelta (un chunk de
+      # largo 0xFFFFFFF0 lo dejaba sin terminar o con un `pgen` fuera del buffer); `modulator_reader_32.cpp` arma los dos escenarios.
+      # Y la cuarta revision: `tsf_riffchunk_read` (y su espejo en el lector) sumaba `8 + size` en un size_t que en 32 bits da la
+      # vuelta con un largo >= 0xFFFFFFF8; el mismo TU incluye tsf (con stb_vorbis, de ahi el -I y el -lm) y compara los escenarios con
+      # lo que da el host.
+      - name: stb_vorbis con buffer acotado y lector de moduladores en 32 bits — REQ-048
         timeout-minutes: 10
         run: |
           if dpkg -s g++-multilib >/dev/null 2>&1; then
@@ -240,18 +483,22 @@ jobs:
           g++ -m32 -std=c++20 -O1 -w -I"$cpp/thirdparty/tinysoundfont" -I"$cpp/core/tests" \
             "$cpp/core/tests/tools/stb_alloc_buffer_32.cpp" -o "$RUNNER_TEMP/stb_alloc_buffer_32"
           "$RUNNER_TEMP/stb_alloc_buffer_32"
+          g++ -m32 -std=c++20 -O1 -w -I"$cpp/engines" -I"$cpp/thirdparty/tinysoundfont" -I"$cpp/core/tests" \
+            "$cpp/core/tests/tools/modulator_reader_32.cpp" -o "$RUNNER_TEMP/modulator_reader_32" -lm
+          "$RUNNER_TEMP/modulator_reader_32"
 
       # ---------------------------------------------------------------------
       # REQ-002 · S4 — la clase se ejercita ANTES del merge, y aca.
       #
       # Los tres jobs que la atestacion local hace saltear en el PR (`ios`,
-      # `build`, `cpp-tests-macos`) solo corren enteros en `push: master`. Por eso
+      # `build`, `cpp-tests-macos`) corren en `push: master` por celda, contra su base
+      # (AC-074.9): solo las que ese push afecta. Por eso
       # los tests que sincronizan con el reloj de pared tumbaron master tres veces
       # el 2026-08-20 sin que ningun PR se enterara: eran invisibles antes del
       # merge POR CONSTRUCCION.
       #
-      # Este job (`cpp-tests`) NUNCA se saltea y ya tiene la suite construida, asi
-      # que cerrar el agujero cuesta una corrida extra y ningun build.
+      # Este job (`cpp-tests`) corre en todo PR que toca C++ (D14) y ya tiene la suite
+      # construida, asi que cerrar el agujero cuesta una corrida extra y ningun build.
       #
       # OJO CON LO QUE NO HACE: no carga la maquina. Se midio en S1 que la
       # contencion NO reproduce esta clase —40 quemadores sobre 10 nucleos dieron
@@ -260,9 +507,10 @@ jobs:
       # ---------------------------------------------------------------------
       # MINI-057. En el PR re-corre SOLO los tests que la corrida de arriba trazo
       # (`$BUILD/wait-trace/`, que deja el mismo run-cpp-tests.sh de este job, sobre
-      # el mismo arbol); sin traza valida corre todo y lo dice. En `push: master`
-      # corre la suite ENTERA: la traza es el atajo del PR, no la red (invariante
-      # D4 en el encabezado del script).
+      # el mismo arbol); sin traza valida corre todo y lo dice. Cuando este job corre
+      # en `push: master` (su celda afectada contra su base, no siempre) usa la suite
+      # ENTERA: la traza es el atajo del PR, no la red (invariante D4 en el
+      # encabezado del script).
       - name: Ningun test depende del reloj de pared — REQ-002
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
@@ -270,89 +518,6 @@ jobs:
           else
             bash scripts/check-time-dependence.sh
           fi
-
-      - name: Toda espera cruda en un test esta clasificada — self-test
-        run: python3 scripts/check-test-waits.py --self-test
-
-      - name: Toda espera cruda en un test esta clasificada
-        run: python3 scripts/check-test-waits.py
-
-      - name: Ningun subsistema se prepara con un rate literal — self-test
-        run: python3 scripts/check-literal-rate.py --self-test
-
-      - name: Ningun subsistema se prepara con un rate literal — REQ-006.4
-        run: python3 scripts/check-literal-rate.py
-
-      # REQ-013 — un mecanismo que solo llaman los tests no esta entregado.
-      # Va en ESTE job y no en `build` a proposito: `cpp-tests` (ubuntu) nunca
-      # se saltea por atestacion, y el lint no necesita toolchain (python3 y
-      # nada mas, ~1,2 s). El --self-test primero, misma razon que los de
-      # arriba.
-      - name: Ningun mecanismo de produccion lo llaman solo los tests — self-test
-        run: python3 scripts/check-mechanism-callers.py --self-test
-
-      - name: Ningun mecanismo de produccion lo llaman solo los tests — REQ-013
-        run: python3 scripts/check-mechanism-callers.py
-
-      # REQ-025 — la FIRMA de cada cruce JNI, de los dos lados. check-jni-symbols
-      # compara solo NOMBRES: un `Int` declarado donde el C++ espera `jlong`
-      # compila, linkea, pasa ese gate y corrompe memoria en el device. Va aca
-      # (ubuntu, que nunca se saltea por atestacion) y es source-only: no necesita
-      # .so ni NDK. El --self-test primero, misma razon que los de arriba.
-      - name: Las firmas del cruce JNI coinciden — self-test
-        run: python3 scripts/check-jni-signatures.py --self-test
-
-      - name: Las firmas del cruce JNI coinciden — REQ-025
-        run: python3 scripts/check-jni-signatures.py
-
-      # REQ-045 — ninguna JNIEXPORT descarta el WmaResult que la C API devolvio. Es la
-      # cuarta pregunta del cruce, y las otras tres no la ven: un resultado tirado al
-      # piso pasa el gate de nombres Y el de firmas, y le devuelve `Result.success` al
-      # consumidor con el motor diciendo que no. Source-only; --self-test primero.
-      - name: Ningun cruce JNI descarta el WmaResult — self-test
-        run: python3 scripts/check-jni-results.py --self-test
-
-      - name: Ningun cruce JNI descarta el WmaResult — REQ-045
-        run: python3 scripts/check-jni-results.py
-
-      # REQ-045 S2 — la configuracion llamada antes del init LLEGA (crea el motor sin
-      # abrir stream). Quinta pregunta del cruce: un setter con nombre, firma y
-      # resultado impecables puede seguir siendo un no-op mudo, y no deja rastro de
-      # ninguna clase. Eran 50. Source-only; --self-test primero.
-      - name: La configuracion pre-init llega — self-test
-        run: python3 scripts/check-jni-preinit.py --self-test
-
-      - name: La configuracion pre-init llega — REQ-045
-        run: python3 scripts/check-jni-preinit.py
-
-      # MINI-042 (D8) — cada JNIEXPORT entra al LibusbBackend por su accesor: start/stop/
-      # select bajo mOpMutex, lo corto bajo mMutex. Un start() bajo el lock de estado congela
-      # a Main y ningun test de host lo ve (el arnes JNI usa un backend vacio). Source-only;
-      # --self-test primero.
-      - name: Acceso al backend USB desde la JNI — self-test
-        run: python3 scripts/check-jni-usb-access.py --self-test
-
-      - name: Acceso al backend USB desde la JNI — MINI-042
-        run: python3 scripts/check-jni-usb-access.py
-
-      # REQ-021 — los conteos de CLAUDE.md, re-medidos del arbol. Quedaron stale
-      # SIETE tandas seguidas mientras la regla vivia solo en prosa. El
-      # --self-test primero, misma razon que los de arriba: si el parser se
-      # rompe, el lint queda verde para siempre.
-      - name: Los conteos de CLAUDE.md coinciden con el arbol — self-test
-        run: python3 scripts/check-doc-counts.py --self-test
-
-      - name: Los conteos de CLAUDE.md coinciden con el arbol — REQ-021
-        run: python3 scripts/check-doc-counts.py
-
-      # REQ-047 S4 — un lugar por pin (googletest, NDK/CMake del SDK, java-version,
-      # Xcode, SHA de cada action). Va aca, en el job que nunca se saltea por
-      # atestacion: es source-only. El --self-test primero, misma razon que arriba.
-      - name: Un lugar por pin — self-test
-        run: python3 scripts/check-dep-pins.py --self-test
-
-      - name: Un lugar por pin — REQ-047
-        run: python3 scripts/check-dep-pins.py
 
       # REQ-047 S4 (4.10) — el diff del artefacto publicado contra el registro
       # (AC-047.2) tiene que poder fallar. Solo el self-test: el diff real necesita
@@ -367,9 +532,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25  # peor medido: 16.5 min (run 43206186559, 5 intentos, 2026-11-12)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.cpp-tests-asan != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Instala SOLO lo que falte. La imagen de ubuntu-latest ya trae varias de
       # estas herramientas, y `apt-get update` es la linea mas fragil de todo el
       # CI: si no hace falta, no se corre.
@@ -413,9 +580,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # peor medido: 26.6 min (run 43206186559, 5 intentos, 2026-11-12); la base con la misma configuracion (TSan -O0 en los dos lados) llego a 1738 s = 29.0 min (run 43023912835, sobre d581137) y el MINI suma ~40 s de build; el peor del MINI sigue siendo 26.6 min
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.cpp-tests-tsan != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Instala SOLO lo que falte. La imagen de ubuntu-latest ya trae varias de
       # estas herramientas, y `apt-get update` es la linea mas fragil de todo el
       # CI: si no hace falta, no se corre.
@@ -485,24 +654,16 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20  # peor medido: 9.7 min (base a -O0, run 43023912835; el MINI a -O1 fue 7.7 min, 462 s, pero macOS vuelve a -O0, MINI-057 D23)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.cpp-tests-macos != 'false' && needs.changes.outputs.atestada-cpp-tests-macos != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los
-      # pasos de abajo se saltean y este job termina en verde en segundos.
-      # Ante CUALQUIER duda el script emite valid=false y el gate corre
-      # entero: es un camino rápido, no una excepción. Ver
-      # docs/ci/local_first.md y scripts/verify-attestation.sh.
-      - id: attest
-        name: Verificar la atestación local
-        run: bash scripts/verify-attestation.sh cpp-tests-macos
+        with:
+          persist-credentials: false
 
       # REQ-047 S4 — el Xcode lo fija .github/toolchain-pins.json, no el default de
       # la imagen, y el log dice cual se uso. Falla si la imagen no lo trae o si el
       # seleccionado no es el del pin (build incluido). Ver scripts/ci-select-xcode.sh.
       - name: Fijar Xcode (toolchain-pins.json)
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/ci-select-xcode.sh
 
       # La imagen normalmente trae los dos; se instala solo lo que falte, para que
@@ -510,7 +671,6 @@ jobs:
       # Necesita un cmake de sistema: el "cmake;<version>" del SDK de Android (catalogo) no esta
       # en PATH y es para AGP.
       - name: Install C++ build tools
-        if: steps.attest.outputs.valid != 'true'
         run: |
           for tool in cmake ninja; do
             if command -v "$tool" >/dev/null 2>&1; then
@@ -522,7 +682,6 @@ jobs:
           done
 
       - name: Build & run C++ test suite (Apple clang) — WA-T.1
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/run-cpp-tests.sh
 
   # WA-0.3 — macOS / iOS job.
@@ -544,25 +703,16 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 40  # peor medido: 16.6 min
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-
+    if: ${{ !cancelled() && needs.changes.outputs.ios != 'false' && needs.changes.outputs.ios-en-runner != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los
-      # pasos de abajo se saltean y este job termina en verde en segundos.
-      # Ante CUALQUIER duda el script emite valid=false y el gate corre
-      # entero: es un camino rápido, no una excepción. Ver
-      # docs/ci/local_first.md y scripts/verify-attestation.sh.
-      - id: attest
-        name: Verificar la atestación local
-        run: bash scripts/verify-attestation.sh ios
+        with:
+          persist-credentials: false
 
       # REQ-047 S4 — el Xcode lo fija .github/toolchain-pins.json, no el default de
       # la imagen, y el log dice cual se uso. Falla si la imagen no lo trae o si el
       # seleccionado no es el del pin (build incluido). Ver scripts/ci-select-xcode.sh.
       - name: Fijar Xcode (toolchain-pins.json)
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/ci-select-xcode.sh
 
       # El boot del simulador tarda ~3m30s y NO depende de nada de lo que sigue,
@@ -574,7 +724,6 @@ jobs:
       # publica en el env para el paso que espera. Si no hubiera ningun iPhone
       # disponible, esto falla ACA y no veinte minutos despues.
       - name: Start booting a simulator — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: |
           UDID="$(xcrun simctl list devices available -j \
             | python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next(x["udid"] for v in d.values() for x in v if "iPhone" in x["name"]))')"
@@ -586,7 +735,6 @@ jobs:
       # instala solo lo que falte. Necesita un cmake de sistema: el
       # "cmake;<version>" del SDK de Android (catalogo) no esta en PATH y es para AGP.
       - name: Install C++ build tools
-        if: steps.attest.outputs.valid != 'true'
         run: |
           for tool in cmake ninja; do
             if command -v "$tool" >/dev/null 2>&1; then
@@ -611,12 +759,10 @@ jobs:
       # WA-2.2 and WA-2.4 closed the link gaps that kept the core out of the
       # shipped target, so the probe was promoted and the steps collapsed.
       - name: Build & link-check C++ for iOS (device + simulator) — WA-2.1/2.4
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/build-ios.sh
 
       - name: Set up JDK 17
-        if: steps.attest.outputs.valid != 'true'
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 17
@@ -625,7 +771,6 @@ jobs:
       # applies com.android.library, so AGP needs an SDK to configure the
       # project at all — without it Gradle fails before reaching any iOS task.
       - name: Set up Android SDK
-        if: steps.attest.outputs.valid != 'true'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         # Solo `platform-tools`: el default de la action es `tools platform-tools`, y el
         # paquete obsoleto `tools` DESAPARECIO del repositorio de Google el 2026-09-14
@@ -640,7 +785,6 @@ jobs:
       # tasks. Installing it explicitly keeps that ~1 GB download visible in the
       # log and pinned to the catalog version instead of happening implicitly.
       - name: Install NDK and CMake
-        if: steps.attest.outputs.valid != 'true'
         run: |
           # Las versiones salen del catalogo (REQ-047 S3): una sola fuente para el
           # build (build-logic) y para lo que se instala aca.
@@ -658,7 +802,6 @@ jobs:
 
       # The Kotlin/Native toolchain is a ~1 GB download per run otherwise.
       - name: Cache Kotlin/Native toolchain
-        if: steps.attest.outputs.valid != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.konan
@@ -666,7 +809,6 @@ jobs:
           restore-keys: konan-${{ runner.os }}-
 
       - name: Set up Gradle
-        if: steps.attest.outputs.valid != 'true'
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       # Since WA-3.1 these also run cinterop, which re-invokes build-ios.sh through
@@ -675,15 +817,18 @@ jobs:
       # the re-run costs seconds. The standalone step stays because it fails BEFORE
       # the JDK/SDK/Gradle setup below, which is the expensive part.
       - name: Compile iOS targets (incl. cinterop) — WA-3.1
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:compileKotlinIosArm64 :audio:compileKotlinIosSimulatorArm64
+
+      # AC-074.12 — el source set COMPARTIDO iosMain: es lo que compila un consumidor KMP con targets iOS.
+      # gate.sh lo compila en su paso `compile-iosmain`; acá es el paso de abajo: lo de arriba compila los dos targets, no el metadata común.
+      - name: Compile the shared iosMain source set — AC-074.12
+        run: ./gradlew :audio:compileIosMainKotlinMetadata
 
       # The only place the shared Kotlin is executed — not merely compiled — under
       # Kotlin/Native. Since WA-3.1 it also runs CinteropSmokeTest (WA-T.3), which
       # is the only check that the wma_* symbols actually resolve from Kotlin and
       # that each type family survives the boundary.
       - name: Run commonTest + cinterop smoke on iOS simulator — WA-T.3
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:iosSimulatorArm64Test
 
       # WA-4.1. FUERA DEL CAMINO CALIENTE desde 2026-08-05: los dos pasos de
@@ -751,7 +896,6 @@ jobs:
       # que agarra un Info.plist incompleto —Compose aborta el proceso desde
       # PlistSanityCheck—, asi que la espera es obligatoria y sin `|| true`.
       - name: Wait for the simulator to finish booting — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: xcrun simctl bootstatus "$SIM_UDID" -b
 
       # WA-5.5, mitad iOS. La mitad Android se mudo al job `build` de ubuntu:
@@ -763,36 +907,25 @@ jobs:
       # arriba), que el shell de Xcode compile, y que la app ARRANQUE SIN
       # MORIRSE. Sin este paso el harness se pudre en silencio.
       - name: Build the UI harness, iOS half — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/build-harness.sh --ios-only
 
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20  # peor medido: 6.4 min
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-
+    if: ${{ !cancelled() && needs.changes.outputs.build != 'false' && needs.changes.outputs.atestada-build != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # ¿Ya corrió el gate local sobre este contenido exacto? Si sí, los
-      # pasos de abajo se saltean y este job termina en verde en segundos.
-      # Ante CUALQUIER duda el script emite valid=false y el gate corre
-      # entero: es un camino rápido, no una excepción. Ver
-      # docs/ci/local_first.md y scripts/verify-attestation.sh.
-      - id: attest
-        name: Verificar la atestación local
-        run: bash scripts/verify-attestation.sh build
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
-        if: steps.attest.outputs.valid != 'true'
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 17
 
       - name: Set up Android SDK
-        if: steps.attest.outputs.valid != 'true'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         # Solo `platform-tools`: el default de la action es `tools platform-tools`, y el
         # paquete obsoleto `tools` DESAPARECIO del repositorio de Google el 2026-09-14
@@ -804,7 +937,6 @@ jobs:
           packages: platform-tools
 
       - name: Install NDK and CMake
-        if: steps.attest.outputs.valid != 'true'
         run: |
           # Las versiones salen del catalogo (REQ-047 S3): una sola fuente para el
           # build (build-logic) y para lo que se instala aca.
@@ -821,7 +953,6 @@ jobs:
           done
 
       - name: Set up Gradle
-        if: steps.attest.outputs.valid != 'true'
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       # WA-5.5 — la UI del harness no puede entrar al artefacto publicado.
@@ -832,7 +963,6 @@ jobs:
       # Va ANTES de los builds: si :audio arrastra UI, lo que se publicaria esta
       # mal aunque compile perfecto.
       - name: UI guardrail — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/check-no-ui-in-library.sh
 
       # REQ-016 — el arnes JNI construye `libwatermelon_audio.{so}` para el HOST
@@ -846,7 +976,6 @@ jobs:
       # Lo que compra es que un cambio de imagen falle diciendo QUE falta, en vez
       # de un error de CMake adentro de una task de Gradle.
       - name: Install C++ build tools (arnes JNI — REQ-016)
-        if: steps.attest.outputs.valid != 'true'
         run: |
           need=""
           command -v cmake >/dev/null 2>&1 || need="$need cmake"
@@ -867,7 +996,6 @@ jobs:
       # contra un JNIEnv real. No hay un paso aparte a proposito (D3): es un
       # test, no un lint, y vive donde viven los tests.
       - name: Kotlin unit tests (commonTest) + arnes JNI (REQ-016)
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:testDebugUnitTest
 
       # REQ-055 S1 — el target JVM es lo unico que prueba que jvmSharedMain (el
@@ -875,11 +1003,9 @@ jobs:
       # android.jar en el classpath. Sin esto, la primera compilacion de desktop
       # seria la del publish.
       - name: Compile desktop (JVM) — REQ-055 S1
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:compileKotlinDesktop
 
       - name: Build debug
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:assembleDebug
 
       # WA-5.5 — la mitad Android del harness vive aca y no en el job de macOS.
@@ -893,11 +1019,9 @@ jobs:
       # traiga el motor, que el shell de Xcode compile, que la app arranque)
       # sigue en el job de iOS con --ios-only.
       - name: Build the UI harness, Android half — WA-5.5
-        if: steps.attest.outputs.valid != 'true'
         run: bash scripts/build-harness.sh --android-only
 
       - name: Build release
-        if: steps.attest.outputs.valid != 'true'
         run: ./gradlew :audio:assembleRelease
 
       # MINI-001 — toda `external fun` del bridge tiene su simbolo JNI en el .so.
@@ -906,11 +1030,9 @@ jobs:
       # .so que acaba de dejar el paso de arriba. El self-test primero: un
       # chequeo que no sabe fallar da verde para siempre.
       - name: JNI symbols — self-test
-        if: steps.attest.outputs.valid != 'true'
         run: python3 scripts/check-jni-symbols.py --self-test
 
       - name: JNI symbols — declaradas vs exportadas
-        if: steps.attest.outputs.valid != 'true'
         run: python3 scripts/check-jni-symbols.py
 
       # MINI-036 — el .so que se publica compila con -O3, FP seguras sin
@@ -920,9 +1042,114 @@ jobs:
       # decia "Release" y AGP construia RelWithDebInfo). Necesita el build de
       # `Build release`, igual que JNI symbols. El self-test primero.
       - name: Flags del release nativo — self-test
-        if: steps.attest.outputs.valid != 'true'
         run: python3 scripts/check-release-flags.py --self-test
 
       - name: Flags del release nativo — MINI-036
-        if: steps.attest.outputs.valid != 'true'
         run: python3 scripts/check-release-flags.py
+
+  # REQ-074 (D58, D20): el cruce a Windows en el CI. Corre `gate.sh --only windows-cross` en la imagen
+  # fijada por scripts/windows-cross/build-image.sh (base por digest; ninguna acción nueva), con el uid del runner.
+  # Es un job de código como los demás: `needs: changes`, mismo `if`, sin `continue-on-error`. El resumen del run
+  # dice cuántos objetos compiló y cuántos símbolos globales T tiene la DLL (nm -g), para comparar a mano con la Mac.
+  windows-cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # peor medido: 13.2 min en el runner (run 48793944082, 2026-12-11; 643 s de objetos, ~1.5 min de imagen); 5.2 min el gate adentro en arm64 --cpus 4 (2026-12-10)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.windows-cross != 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Construir la imagen y correr windows-cross adentro
+        run: |
+          bash scripts/windows-cross/build-image.sh > "$RUNNER_TEMP/imagen.log"
+          TAG="$(tail -n 1 "$RUNNER_TEMP/imagen.log")"
+          echo "imagen: $TAG"
+          set +e
+          docker run --init --rm -i \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp/home \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            -v "$PWD":/src -w /src \
+            "$TAG" bash -s <<'DENTRO' 2>&1 | tee "$RUNNER_TEMP/cruce.log"
+          mkdir -p "$HOME"
+          rc=0
+          bash scripts/gate.sh --only windows-cross < /dev/null || rc=$?
+          objetos="$(find build/windows-cross \( -name '*.obj' -o -name '*.o' \) 2>/dev/null | wc -l | tr -d ' ')"
+          if [ "$objetos" -gt 0 ]; then echo "WMA_OBJETOS=$objetos"; fi
+          dll="$(find build/windows-cross -name watermelon_audio.dll 2>/dev/null | head -n 1)"
+          if [ -n "$dll" ]; then
+            n="$("${WMA_CROSS_PREFIX}nm" -g "$dll" | awk '$2 == "T"' | wc -l | tr -d ' ')"
+            echo "WMA_SIMBOLOS_T=$n"
+            e="$("${WMA_CROSS_PREFIX}objdump" -p "$dll" | grep -c '+base\[' || true)"
+            echo "WMA_EXPORTS_JNI=$e"
+          fi
+          echo "WMA_RC=$rc"
+          exit "$rc"
+          DENTRO
+          rc=${PIPESTATUS[0]}
+          # El script entra por stdin: si algo lo corta antes del final (un comando que lo lea, el contenedor
+          # que muere), el rc de docker puede ser 0 sin que el gate haya terminado. Sin la línea final, rojo.
+          if ! grep -qx 'WMA_RC=[0-9][0-9]*' "$RUNNER_TEMP/cruce.log"; then
+            echo "el contenedor terminó sin llegar al final del script: el gate no terminó"
+            [ "$rc" -ne 0 ] || rc=1
+          fi
+          exit "$rc"
+
+      - name: Objetos y exports del cruce (informa)
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/cruce.log"
+          {
+            echo "### windows-cross: tamaño del cruce (para comparar a mano con la Mac)"
+            echo
+            objetos=""
+            if [ -f "$log" ]; then
+              objetos="$(sed -n 's/^WMA_OBJETOS=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
+            fi
+            simbolos=""
+            exports=""
+            if [ -f "$log" ]; then
+              simbolos="$(sed -n 's/^WMA_SIMBOLOS_T=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
+              exports="$(sed -n 's/^WMA_EXPORTS_JNI=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)"
+            fi
+            if [ -n "$objetos" ]; then
+              echo "- objetos compilados (desktop, tests, tests-posix y DLL): $objetos (la Mac da 809)"
+            else
+              echo "- objetos compilados: no se pudo contar (el log no trae WMA_OBJETOS: el gate no llegó a compilar)"
+            fi
+            if [ -n "$simbolos" ]; then
+              echo "- símbolos globales T de la DLL (nm -g): $simbolos (la Mac da 6077)"
+            else
+              echo "- símbolos globales T de la DLL (nm -g): no se pudo contar (no hay DLL o nm no contestó)"
+            fi
+            if [ -n "$exports" ]; then
+              echo "- exports JNI de la DLL (objdump -p): $exports"
+            else
+              echo "- exports JNI de la DLL (objdump -p): no se pudo contar (no hay DLL o objdump no contestó)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # El veredicto por celda (REQ-074): es el check `gate-final`. Espera a TODOS los demás jobs (también si fallaron,
+  # `always()`) y queda rojo si una celda exigible falta o falló, si `changes` no terminó en success, o si la cabeza
+  # del PR es de otro repo y su diff toca `.github/local-gate.json` (D82). Un job nuevo va en `needs`
+  # (test-gate-final.py lo exige) y en la tabla de scripts/gate-final.py. Los ids del repo y de la cabeza entran por
+  # `env:`: el script sólo consulta la atestación si son iguales (nulo o vacío es ajena).
+  gate-final:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5  # peor medido: 0.1 min en el runner (run 48793944082, 2026-12-11; un paso de python3 sobre un JSON)
+    needs: [changes, lints, cpp-tests, cpp-tests-asan, cpp-tests-tsan, build, windows-cross, cpp-tests-macos, ios]
+    if: ${{ always() }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Veredicto por celda
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENTO: ${{ github.event_name }}
+          REPO_ID: ${{ github.repository_id }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+        run: python3 -I scripts/gate-final.py veredicto --resumen "$GITHUB_STEP_SUMMARY"

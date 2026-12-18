@@ -271,6 +271,29 @@ inline bool isDefaultTwoIdentity(const Modulator& m) {
 }
 
 /**
+ * REQ-048 S5, D13: el trabajo de `resolve` son las comparaciones de cada merge. Un medidor lo cobra ANTES de cada merge como
+ * |base al entrar| x |incoming| + |incoming|^2: cota superior de las comparaciones, porque la base CRECE mientras se mezcla
+ * (cada entrante nuevo se compara contra los que ya entraron: con la base vacia el costo igual es ~G^2/2, no 0). Si el acumulado
+ * pasa su límite el merge no corre y `resolve` abandona. Sin medidor, `resolve` no tiene tope (los tests que lo llaman con
+ * listas chicas).
+ */
+struct WorkMeter {
+    std::uint64_t used = 0;
+    std::uint64_t limit = UINT64_MAX;
+    bool exceeded = false;
+
+    bool charge(std::uint64_t base, std::uint64_t incoming) {
+        // Sin desborde: un producto que no cabe en 64 bits satura (y pasa cualquier limite).
+        const auto mul = [](std::uint64_t a, std::uint64_t b) { return b != 0 && a > UINT64_MAX / b ? UINT64_MAX : a * b; };
+        const std::uint64_t cross = mul(base, incoming), self = mul(incoming, incoming);
+        const std::uint64_t add = cross > UINT64_MAX - self ? UINT64_MAX : cross + self;
+        if (used > limit || add > limit - used) { exceeded = true; return false; }
+        used += add;
+        return true;
+    }
+};
+
+/**
  * El lugar del default #2 mientras lo ocupa el DEFAULT (no un modulador de archivo).
  * `index` es su posición en la lista que se compone; `claimed` pasa a `true` cuando un
  * modulador de archivo lo reclama con cualquiera de las dos identidades.
@@ -288,8 +311,9 @@ struct DefaultTwoSlot {
  * para reclamar el lugar del default #2 (`slot`, sólo en el nivel de instrumento): ahí
  * valen sus dos identidades, una sola vez.
  */
-inline void mergeReplacing(std::vector<Modulator>& base, const std::vector<Modulator>& incoming,
-                           DefaultTwoSlot* slot) {
+inline bool mergeReplacing(std::vector<Modulator>& base, const std::vector<Modulator>& incoming,
+                           DefaultTwoSlot* slot, WorkMeter* meter = nullptr) {
+    if (meter && !meter->charge(base.size(), incoming.size())) return false;
     for (const Modulator& m : incoming) {
         if (slot && slot->index >= 0 && !slot->claimed && isDefaultTwoIdentity(m)) {
             base[static_cast<std::size_t>(slot->index)] = m;
@@ -307,10 +331,12 @@ inline void mergeReplacing(std::vector<Modulator>& base, const std::vector<Modul
         }
         if (!replaced) base.push_back(m);
     }
+    return true;
 }
 
 /** Agrega `incoming` sobre `base` **sumando** los amounts por identidad. */
-inline void mergeAdding(std::vector<Modulator>& base, const std::vector<Modulator>& incoming) {
+inline bool mergeAdding(std::vector<Modulator>& base, const std::vector<Modulator>& incoming, WorkMeter* meter = nullptr) {
+    if (meter && !meter->charge(base.size(), incoming.size())) return false;
     for (const Modulator& m : incoming) {
         bool summed = false;
         for (Modulator& existing : base) {
@@ -321,6 +347,7 @@ inline void mergeAdding(std::vector<Modulator>& base, const std::vector<Modulato
         }
         if (!summed) base.push_back(m);
     }
+    return true;
 }
 
 }  // namespace detail
@@ -352,30 +379,46 @@ inline void mergeAdding(std::vector<Modulator>& base, const std::vector<Modulato
  * (preset e instrumento) sin decir qué pasa entre el **global** y el **local** del
  * mismo nivel. Pasa que el local gana.
  */
-inline std::vector<Modulator> resolve(const std::vector<Modulator>& defaults,
-                                      const Scopes& scopes) {
+inline bool resolve(const std::vector<Modulator>& defaults, const Scopes& scopes, detail::WorkMeter* meter,
+                           std::vector<Modulator>& out) {
     // Nivel de instrumento: los defaults son la base y cada ámbito más específico
     // pisa por identidad. Por eso declarar uno igual al default con amount 0 lo anula
     // — y para el default #2, con cualquiera de sus dos identidades (MINI-028).
-    std::vector<Modulator> instrument = defaults;
+    // D2: los dos vectores se reservan una vez con su cota (nada crece con push_back): el pico de `resolve` es instrument + preset
+    // + `out` anterior, a lo sumo 3 x (|defaults| + todos los entrantes), lo que la tabla cobra.
+    const std::size_t incomingTotal = scopes.instrumentGlobal.size() + scopes.instrumentZone.size() +
+                                      scopes.presetGlobal.size() + scopes.presetZone.size();
+    std::vector<Modulator> instrument;
+    instrument.reserve(defaults.size() + incomingTotal);
+    instrument.assign(defaults.begin(), defaults.end());
     detail::DefaultTwoSlot slot;
     for (std::size_t i = 0; i < defaults.size(); ++i) {
         if (defaults[i].amtSrcOper == 0 && detail::isDefaultTwoIdentity(defaults[i])) {
             slot.index = static_cast<int>(i);
         }
     }
-    detail::mergeReplacing(instrument, scopes.instrumentGlobal, &slot);
-    detail::mergeReplacing(instrument, scopes.instrumentZone, &slot);
+    if (!detail::mergeReplacing(instrument, scopes.instrumentGlobal, &slot, meter)) return false;
+    if (!detail::mergeReplacing(instrument, scopes.instrumentZone, &slot, meter)) return false;
 
     // Nivel de preset: se compone aparte, con la misma regla de reemplazo — y sin lugar
     // de default que reclamar: acá no hay defaults, y lo que sale de acá se SUMA.
     std::vector<Modulator> preset;
-    detail::mergeReplacing(preset, scopes.presetGlobal, nullptr);
-    detail::mergeReplacing(preset, scopes.presetZone, nullptr);
+    preset.reserve(scopes.presetGlobal.size() + scopes.presetZone.size());
+    if (!detail::mergeReplacing(preset, scopes.presetGlobal, nullptr, meter)) return false;
+    if (!detail::mergeReplacing(preset, scopes.presetZone, nullptr, meter)) return false;
 
     // Y recién acá SUMA sobre el instrumento — medido, no supuesto.
-    detail::mergeAdding(instrument, preset);
-    return instrument;
+    if (!detail::mergeAdding(instrument, preset, meter)) return false;
+    out = std::move(instrument);
+    return true;
+}
+
+/** Sin medidor: la composición de siempre. */
+inline std::vector<Modulator> resolve(const std::vector<Modulator>& defaults,
+                                      const Scopes& scopes) {
+    std::vector<Modulator> out;
+    resolve(defaults, scopes, nullptr, out);
+    return out;
 }
 
 }  // namespace sfmod

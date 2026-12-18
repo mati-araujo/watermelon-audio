@@ -1,5 +1,8 @@
 # Phase 4 — Multiplataforma
 
+> [!NOTE]
+> **Histórico — congelado.** Extracción de la librería desde NoisyPad (abr–jun 2026). Último cambio: 2026-04-08. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](README.md).
+
 **Especificacion para extender a iOS, desktop, web y server**
 
 *Esta fase es spec-only — define la arquitectura sin implementar.*

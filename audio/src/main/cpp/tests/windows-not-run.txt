@@ -15,6 +15,8 @@
 #   posix-solo | target | Suite.Test | razon   un test que se compila/registra en POSIX y NO en Windows (diff por nm de windows-cross)
 AudioLooper.Req055CaptureOfATakeDoesNotDropTheNextTake | FIFO (mkfifo) + poll + fcntl: el solapamiento se fuerza con un pipe POSIX que no existe en Windows
 SoundFontLoadTest.LoadFromFdAppliesTheRateItIsGiven | loadFromFd (fd + mmap de una sub-region) no existe en Windows: devuelve false por diseno
+AudioStateReserve.AC_064_1_AFailedVoiceReserveIsALoadFailureFromFd | loadFromFd (fd + mmap de una sub-region) no existe en Windows: devuelve false por diseno
+AudioStateReserve.AC_064_5_AFailedChannelReserveIsALoadFailureFromFd | loadFromFd (fd + mmap de una sub-region) no existe en Windows: devuelve false por diseno
 MappedFileTest.AC_061_2_PosixMapsAnUnalignedSubRegionOfAnFd | mapFdRegion (fd + mmap de una sub-region) no existe en Windows: ahi lo cubre AC_061_2_WindowsRefusesTheFdPath
 MappedFileTest.AC_061_2_PosixRejectsARegionOutsideTheFileAndABadFd | mapFdRegion (fd + mmap de una sub-region) no existe en Windows: ahi lo cubre AC_061_2_WindowsRefusesTheFdPath
 WavSinkTest.Hallazgo1_ASymlinkAtThePartIsNeverFollowed | el symlink exige privilegio en Windows (SeCreateSymbolicLinkPrivilege); ahi lo cubre WavDumpWindowsTest.AC_061_4_ASymlinkAtThePartIsNeverFollowed

@@ -10,5 +10,5 @@
 - `jniHarnessCoverage` es **finalizador** de `testDebugUnitTest` a proposito: asi se imprime la
   cobertura sin tocar `gate.sh` ni `ci.yml`. Detalle del arnes: `src/androidUnitTest/CLAUDE.md`.
 - `kotlin.mpp.enableCInteropCommonization` (gradle.properties) lo necesita
-  `compileIosMainKotlinMetadata`, que ningun gate compila.
+  `compileIosMainKotlinMetadata`, que compilan el paso `compile-iosmain` de `ios` en `gate.sh` y el paso «Compile the shared iosMain source set» de `ios` en `ci.yml`.
 - `build-ios.sh` corre suelto y antes de Gradle en `gate.sh`: ver `KmpNativeConventionPlugin.kt`.

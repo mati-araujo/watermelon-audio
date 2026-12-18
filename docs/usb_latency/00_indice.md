@@ -1,5 +1,8 @@
 # Especificaciones — Programa de Latencia USB (UAC 1.0 / 2.0)
 
+> [!NOTE]
+> **Histórico — congelado.** Programa de latencia USB (jun 2026). Último cambio: 2026-06-12. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 Derivadas de la auditoría [`docs/auditoria_usb_uac_latencia.md`](../auditoria_usb_uac_latencia.md).
 Cada fase tiene su especificación técnica autocontenida, pensada como base de referencia durante el desarrollo.
 

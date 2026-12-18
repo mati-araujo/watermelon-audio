@@ -166,6 +166,8 @@ val buildHostJniLib by tasks.registering(Exec::class) {
     inputs.files(
         fileTree(file("src/main/cpp")) {
             exclude("ios/build/**", "**/.deps/**", "**/build/**", "**/build-san/**")
+            // D19: la prosa no se compila; tests/ SÍ (hostjni y core/tests/support), queda.
+            exclude("**/*.md")
         }
     )
     // Y el script que la task EJECUTA. Sin esta línea, cambiarle las banderas sin
@@ -317,6 +319,19 @@ tasks.withType<Test>().named { it.endsWith("UnitTest") }.configureEach {
     // script porque esa task la registra AGP más tarde y el lookup eager revienta
     // con "Task with name 'testDebugUnitTest' not found" (medido).
     finalizedBy(jniHarnessCoverage)
+}
+
+// AC-074.12 — el simulador del test de iOS lo pone quien lo corre. `scripts/gate.sh` crea el suyo
+// y se lo pasa por `-Pwma.simulatorUdid=<udid>`; sin la propiedad la task queda como el plugin la
+// deja (un iPhone por nombre, que él mismo enciende). Con UDID el simulador ya está encendido:
+// `standalone` (default true: `simctl spawn --standalone`) lo bootearía aparte, así que va en false.
+// La propiedad se lee con `providers.gradleProperty`: lo que configuration cache registra como input.
+val wmaSimulatorUdid = providers.gradleProperty("wma.simulatorUdid")
+tasks.withType<org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest>().configureEach {
+    wmaSimulatorUdid.orNull?.let { udid ->
+        device.set(udid)
+        standalone.set(false)
+    }
 }
 
 // KMP automatically creates publications for each target.

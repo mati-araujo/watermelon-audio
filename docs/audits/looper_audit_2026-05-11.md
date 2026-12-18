@@ -1,5 +1,8 @@
 # Auditoría Looper & Administración de Pistas
 
+> [!NOTE]
+> **Histórico — congelado.** Plan o auditoría puntual. Último cambio: 2026-05-11. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Fecha:** 2026-05-11
 **Autor:** Auditoría técnica (Claude Opus 4.7)
 **Branch base:** `feature/usb_refactor_codex`

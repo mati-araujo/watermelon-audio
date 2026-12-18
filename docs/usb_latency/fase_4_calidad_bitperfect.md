@@ -1,5 +1,8 @@
 # Fase 4 — Calidad e integridad: modo bit-perfect
 
+> [!NOTE]
+> **Histórico — congelado.** Programa de latencia USB (jun 2026). Último cambio: 2026-06-12. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Objetivo:** que la cadena float → wire PCM sea transparente por defecto y que las no-linealidades (soft clip, dither) sean decisiones explícitas del consumidor, no defaults ocultos.
 
 **Hallazgos cubiertos:** Q1, Q2, Q3, Q5 (+ simetría de escalas).

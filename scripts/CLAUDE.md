@@ -1,181 +1,271 @@
-# Scripts y lints del gate — trampas locales
+# Scripts y lints del gate
 
-Regla comun: **los lints con `--self-test` lo corren ANTES** (en `gate.sh` y en el CI): si el parser
-se rompe, el lint queda en verde para siempre. Y cada baseline es un **TRINQUETE**: falla si
-aparece deuda nueva Y si una entrada declarada ya no se reproduce. Se redeclara con su comando y
-**su diff es la revision**.
+El porqué y la historia de cada lint: [docs/dev/lints.md](../docs/dev/lints.md).
 
-## Atestacion (`gate.sh`)
+## Reglas comunes
 
-`.github/local-gate.json` lo escribe `gate.sh` y NADIE MAS (ver el `CLAUDE.md` raiz).
-`bash scripts/test-attestation.sh` es el verificador contra arboles mutados (~10 s). Diseño:
-`docs/ci/local_first.md`. Ojo: con `ios` atestandose en 9 s, los tres jobs de ubuntu **son** el
-camino critico de un PR atestado (`local_first.md` §2).
+- Un lint con `--self-test` lo corre ANTES (`gate.sh` y CI): un parser roto deja el lint verde para siempre.
+- Todo baseline es un TRINQUETE en las dos direcciones (deuda nueva o entrada que ya no se reproduce = rojo).
+  Se redeclara con su comando y **su diff es la revisión**. Nunca agregues una entrada para acallar un rojo.
+- `.github/local-gate.json` lo escribe `gate.sh` y nadie más. Verificador: `bash scripts/test-attestation.sh`.
+  Cómo se atesta por celda: «La atestación por celda» más abajo.
 
-## Los lints
+## El CI por celda (REQ-074)
 
-- `check-rt-safety.py` (WD-1.1): camina el call-graph del callback y falla por logging,
-  allocation, lock que bloquee o `shared_ptr`. `--graph` imprime lo alcanzado. Excepciones:
-  `// RT-SAFE-ALLOW: razon` para lo INOFENSIVO; `rt-safety-baseline.txt` para deuda con dueño.
-  SEGUNDO trinquete, sobre la COBERTURA: `rt-coverage-baseline.txt` declara QUE funciones alcanza
-  el walker y falla si el conjunto cambia en cualquier direccion (`--update-coverage`). Existe
-  porque la cobertura se encoge SOLA: un metodo nuevo con nombre comun vuelve ambigua una llamada.
-- `check-test-waits.py` (REQ-002): toda espera cruda en un test esta CLASIFICADA, no detectada por
-  su forma (eso se evade sin querer). Cada `sleep_for` es una de cuatro cosas:
-  `polling` (bucle con deadline, lo reconoce solo) · `estimulo` (la duracion ES el experimento:
-  jitter, intervalo, forzar un orden; `// WAIT-OK: razon`) · `presencia` (espera y afirma →
-  `wma_test::waitUntil`) · `ausencia` (espera a que NO pase → `wma_test::sleepFixed`).
-  🔴 Si es PRESENCIA, agrandar el sleep NO lo arregla: alcanza aca y se queda corto en el runner.
-- `check-time-dependence.sh`: corre la suite con las esperas CIEGAS colapsadas (`WMA_TEST_WAIT_SCALE=0`)
-  y dice que test cambia de veredicto. Lo corre el job `cpp-tests` de ubuntu, no `gate.sh`.
-  🔴 NO carga la maquina a proposito: esta MEDIDO que la contencion no reproduce esta clase (40
-  quemadores sobre 10 nucleos: 0/10; `taskpolicy -c background` + carga: 1/10, y fue timeout; un
-  `sleep_for(120ms)` es tiempo absoluto y el render lento le da MAS margen). Colapsar la
-  espera: 10/10 en 2 s. Cubre UNA clase; no ve una espera POR CONDICION que se vuelve
-  inalcanzable ni las esperas de AUSENCIA (falso VERDE). El script lo imprime.
-  **Que re-corre (MINI-057).** Hasta su primera llamada a `sleepFixed` un test hace lo mismo a
-  escala 1 que a 0, asi que sólo los que LLEGARON a `sleepFixed` pueden cambiar de veredicto. Con
-  `WMA_TEST_WAIT_TRACE=<dir>`, `sleepFixed` deja un archivo vacio por test (nombre gtest con
-  percent-encoding, `tests/support/TestWait.h`) y ABORTA si no puede escribirlo o no hay test en
-  curso: una traza perdida en silencio da verde por ceguera.
-  - `run-cpp-tests.sh` es el DUENO de `$BUILD/wait-trace/`: la vacia antes del build, sella el
-    arbol (tree-id con indice temporal) antes del build y lo re-sella tras ctest, y escribe el
-    `MANIFEST` (`tree`, `tests`, `traced`) sólo si ctest dio rc 0, no hubo filtros (`-R -E -L -I
-    -F -N -U ...` en `"$@"`) y los dos sellos coinciden.
-  - El detector, por defecto, exige el MANIFEST con el sello actual y la cuenta de trazas igual a
-    la del directorio. Lee `ctest --show-only=json-v1`, mapea cada test de ctest por el
-    `--gtest_filter=` de su comando (el nombre que registra ctest es otro: pretty, sin
-    `DISABLED_`, `#GetParam()=…`) y elige por NUMERO con `-I`. Un nombre puede ser VARIOS tests
-    de ctest (el mismo `.cpp` en dos binarios): se corren todos y la afirmacion es «corridos ==
-    numeros elegidos»; imprime ambas cantidades. `-j` como `run-cpp-tests.sh` (`CTEST_JOBS`, si no
-    `nproc`, si no `sysctl -n hw.ncpu`, si no 4).
-  - FALLA CERRADO: sin MANIFEST, de otro arbol, con la cuenta rota, un nombre que ctest no
-    registra, numeracion de `ctest -N` que no cuadra con json-v1 o sin `python3`, corre la suite
-    ENTERA y dice el motivo. `--full` fuerza eso (push a master).
-  - exit 3 = traza CIEGA (MANIFEST valido pero sin el probe positivo en la traza: no cae a la
-    suite entera, taparia justo eso), ctest sin resumen legible, o corridos != elegidos. El
-    self-test corre SIN la variable, asi que el probe de la traza no es una tautologia.
-  - 🔴 **INVARIANTE (D4):** HOY las llamadas a `sleepFixed` son incondicionales en su camino. Un
-    `sleepFixed` detras de una condicion que a escala 1 no se cumple escapa a la traza en el PR;
-    lo cubre sólo el barrido completo de master. Quien lo agregue asi rompe el atajo a sabiendas.
-  - Windows (D22): `run-cpp-tests.ps1` NO exporta `WMA_TEST_WAIT_TRACE` ni escribe MANIFEST (el detector no corre alli),
-    asi que `sleepFixed` no escribe nada; Windows compila y corre a `-O0` (D29); MinGW a `-O1` se midio una sola vez en D22 (0 warnings en 262 TUs y la DLL) y ningun gate lo cubre hoy (seguimiento de D29).
-- `check-cpp-portability.sh` (WA-0.4, REQ-061 AC-061.7): regla 1, `jni.h` / `android/` fuera de su capa; regla 2, una API
-  sólo-POSIX o sólo-Windows fuera de su capa (`platform/`, el backend de su plataforma, `usb/`, `jni/`), por header Y por
-  SÍMBOLO suelto medido (`lstat`, `link(`, `O_NOFOLLOW`...: viven en headers que MinGW sí tiene, así que un lint de headers no
-  los ve; comentarios y strings se ignoran). Dos baselines, TRINQUETES en las dos direcciones (una violación no listada falla,
-  una entrada que ya no se reproduce falla), hoy vacíos: `cpp-portability-baseline.txt` (`ruta|API`) y
-  `windows-cross/baseline.txt` (fuentes cuyo objeto no compila para Windows). Su diff es la revisión; nunca se agrega una
-  entrada para acallar un rojo. `--self-test` primero.
-- `check-windows-not-run.py` (REQ-061 AC-061.1): lo que NO corre en Windows se declara, no se esconde. El listado
-  `tests/windows-not-run.txt` lleva `Suite.Test | razon` (test POSIX por naturaleza: `WMA_WINDOWS_NOT_RUN("razon")`,
-  `tests/support/WindowsNotRun.h`) y las secciones `variante` (cuerpo con un `#if` de plataforma), `ambiente`
-  (prefijo exacto de un skip de ambiente), `solo-windows`, `deshabilitado` (TEST con prefijo `DISABLED_`),
-  `posix-solo | target | Suite.Test | razon` (se compila en POSIX y no en Windows) y las dos de HALLAZGO
-  `cmake | ruta | construccion | razon` y `fuera | ruta | condicion | razon` (todo `#if` de plataforma FUERA de los cuerpos
-  de TEST, sin numeros de linea; N apariciones = N entradas); TODA entrada con razon y trinquete en las dos direcciones.
-  Son TRES partes y cada una ve una cosa distinta:
-  1. **Diff de registro** (`windows-cross/check.py`, abajo): la verdad. Que TESTS se compilan en cada lado, por `nm`.
-  2. **Estatica** (`python3 scripts/check-windows-not-run.py`, en `gate.sh`, CI y `run-cpp-tests.sh`, con su `--self-test`
-     antes): lo que (1) NO ve porque el TEST SI se registra pero queda vacio o filtrado. Fuentes: ningun TEST/INSTANTIATE
-     bajo un `#if` de plataforma/compilador (`_WIN32`, `__APPLE__`, `__GNUC__`, `__clang__`, `_POSIX_*`, `GTEST_OS_*`...),
-     ningun `#if` asi en un cuerpo sin declarar (`variante`) ni fuera de los cuerpos sin declarar (`fuera`). CMake (los
-     CMakeLists de tests Y los `.cmake` que incluyen, `thirdparty/googletest.cmake` incluido; parentesis balanceados):
-     bajo un `if()` de plataforma o de compilador (`WIN32`, `UNIX`, `APPLE`, `MINGW`, `MSVC`, `CMAKE_SYSTEM_*`,
-     `CMAKE_HOST_*`, `CMAKE_*_COMPILER*`, `ENV{MSYSTEM}`) todo `return()`, target, `list(FILTER|REMOVE_*)`, fuente de test,
-     definicion (`target_compile_definitions`, `add_definitions`, `-D`) o propiedad (`set_*_properties`, `TIMEOUT`); en
-     cualquier lado un genex con `PLATFORM_ID`/`*_COMPILER_ID`, un `${WIN32}`, y `DISABLED`/`TEST_FILTER`/`EXTRA_ARGS`/
-     `SKIP_REGULAR_EXPRESSION`/`WILL_FAIL`/`EXCLUDE_FROM_ALL` sobre algo que ctest registra. Cada hallazgo se declara
-     `cmake | ruta | clave | razon`. 🔴 Es una lista de construcciones: lo que se le escape lo caza (1) si saca el
-     TEST, y NADIE si lo deja registrado y lo vacia por una variable que el parser no sigue (`set(X ${Y})`).
-  3. **Resultados** (`--results DIR --build-dir BUILD`, lo corre `run-cpp-tests.ps1` en Windows): cada test que lista
-     cada exe de la suite (`<exe> --gtest_list_tests`; suites parametrizadas y typed incluidas) tiene su XML (sin XML = ctest
-     no lo corrio: `-E`, `TEST_FILTER`, `DISABLED`), ningun `<failure>` aunque ctest haya salido 0, todo skip declarado
-     (marcador contra el listado, ambiente por prefijo, sin mensaje = rojo). `--partial` (`-Filter`/`-Fast`) tolera los
-     registrados sin XML; un `<failure>` sigue rojo. Si Smart App Control no deja ejecutar un exe para listarlo, es ROJO.
-     🔴 TODO es POR TARGET: el XML de `gtest-xml/<target>/` ata cada test a su exe (`looper_tests` y `looper_tests_dense`
-     registran los mismos 207 nombres: un conjunto global dejaba que el XML de uno tapara al otro). Un test registrado por
-     un exe necesita SU XML en SU directorio; el skip del listado se compara por target (corre en uno y se saltea en otro =
-     rojo). Rojo tambien: un `*_include.cmake` sin `TEST_XML_OUTPUT_DIR` (o que no termina en el nombre del target) y,
-     estatico, un `gtest_discover_tests` directo fuera de `function(wma_gtest_discover_tests)` (se declara como `cmake`).
-  🔴 El inventario `fuera` obliga a DECLARAR cada `#if` de plataforma fuera de un cuerpo, pero no juzga si la razon es
-  cierta: que no cambie lo que el test afirma se revisa a mano.
-- `windows-cross/check.py` (REQ-061, `gate.sh --only windows-cross`; también compila la DLL Release de `desktop/` (`--dll`: -O3, -Werror, -static) y corre `check-jni-symbols.py --pe/--imports` sobre ella; Mac con Homebrew o contenedor Fedora, `build-image.sh`):
-  (a) compila los OBJETOS de `desktop/` y de la suite de host para Windows (MinGW-w64, Debug, `-Werror`), baseline-trinquete
-  sobre FUENTES (`windows-cross/baseline.txt`); (b) compila la suite POSIX con el compilador NATIVO del host (Mac: el de
-  Xcode; contenedor: `gcc-c++`, pineado en `toolchain-pins.json`) en `build/windows-cross/<prefijo>/tests-posix`, y compara
-  con `nm` las clases `<Suite>_<Test>_Test::TestBody` que define cada target de test (TEST_P y plantillas de TYPED_TEST
-  incluidas, el espacio de nombres y los argumentos de plantilla se descartan): POSIX - Windows == `posix-solo` y
-  Windows - POSIX == `solo-windows`, por target. Un target que el host no construye es «no verificable en este host» (se
-  informa, en verde). 🔴 NO ve: un `INSTANTIATE_TEST_SUITE_P` que solo existe en un lado (la clase del TEST_P esta en los
-  dos; lo caza la estatica), ni nada que cambie sin cambiar la lista de clases (eso es el `--results` de Windows), ni
-  corre nada. Una fuente de tests que NO compila para Windows (en el baseline) no frena el diff: se excluyen sus objetos de
-  los DOS lados (sus clases no se cuentan en ninguno) y se informa cual; un target de test sin NINGUN objeto vivo es ROJO.
-  TYPED_TEST_P (`gtest_suite_<S>_::<N><T>::TestBody()`) se mapea a `S_N_Test`; los nombres se JUNTAN, nunca se parten por
-  `_` (el arbol tiene tests con `_` y ninguna suite con `_`; `Suite_With_Underscores` esta en el self-test). En la Mac el diff usa `nm` + `c++filt` de Xcode; se midio el 2026-11-25 (OK: lo unico distinto es lo declarado).
-- `gate-windows.ps1` (REQ-061): el gate LOCAL de la PC Windows (MSYS2 UCRT64), PowerShell 5.1; no atesta, no baja nada y
-  no escribe en el árbol: compara por CONTENIDO antes y después (`git status --porcelain=v1 --untracked-files=all`, hash de
-  `git diff HEAD --binary` y de cada untracked); la suite escribe en `audio/src/main/cpp/tests/build` (declarado) y en `.../tests/.deps/googletest-build` (no declarable: `.deps` está ignorado entero y preexiste, así que el chequeo no ve lo de adentro). Los untracked se leen como UTF-8 (PS 5.1 usa OEM: un `diseño.md` rompía el snapshot). Tiene `-SelfTest`. Su límite: una escritura dentro de un dir ignorado preexistente no
-  se ve. `run-cpp-tests.ps1 -Offline`: configura sin red y sale 2 con mensaje si falta googletest o si su `HEAD` no es el SHA de `thirdparty/googletest.cmake` (se lee de ahí; un bump correría en verde contra el checkout viejo); se actualiza FUERA del gate, sin `-Offline`. Pasos: `pin` (el GCC es el de
-  `toolchain-pins.json`, lógica compartida en `windows-toolchain.ps1` con `run-cpp-tests.ps1`), `lint`, `suite`
-  (`run-cpp-tests.ps1 -Offline -TimeoutSec 180`: ctest con timeout por test), `dll` (build Release en `%LOCALAPPDATA%\Temp\wma-gate-windows`,
-  `--pe`/`--imports`), `jvm` (`System.loadLibrary` + `nativeIsEngineInitialized()==false` con PATH reducido; `-SkipJvm` lo
-  salta, deja la corrida PARCIAL y lo dice), `repo`. Fija `SetErrorMode` antes de lanzar hijos: un crash o `abort()` vuelve solo, sin diálogo de WER.
-  `-Only <paso>` sirve para iterar y NO cuenta como corrida completa. La suite construye en `tests/build` (ignorado).
-- `check-jni-signatures.py` (REQ-025): la FIRMA del cruce JNI. 🔴 Su guarda de COMPLETITUD lo
-  sostiene: si el parser abarca menos prototipos de los que hay en el arbol, FALLA. Sin baseline:
-  nacio en cero desajustes. Las tres preguntas: `audio/src/main/cpp/jni/CLAUDE.md`.
-- `check-jni-symbols.py` (MINI-001): sólo NOMBRES contra el `.so`. REQ-061: `--pe DLL` exige exports == `external fun` menos
-  USB y menos el benchmark de Oboe (REQ-061 D12: regiones `#if WMA_JNI_USB`, `jni_usb.cpp`, `jni_benchmark.cpp`, restados
-  por archivo; más `JNI_OnLoad`/`JNI_OnUnload`, sin stubs) (el `.def`/`--export-all-symbols` no existen: salen sólo los `JNIEXPORT`) e `--imports DLL` exige que la DLL importe
-  sólo `KERNEL32.dll` y `api-ms-win-crt-*` (un runtime que no viaja dentro, como `libwinpthread-1.dll`, es rojo). Ambos leen
-  `objdump -p` (`--objdump X` o `$OBJDUMP`).
-- La ruta del bridge Kotlin que leen `check-jni-symbols`, `check-jni-signatures` y
-  `check-doc-counts` es UNA constante: `jni_bridge_source.py` (el source set, REQ-055 S1).
-- `check-release-flags.py` (MINI-036): las flags EFECTIVAS del `.so` de `assembleRelease` en las 4
-  ABIs: -O3, FP seguras, `-ftree-vectorize`, `-flto=thin` y `-g` en cada objeto, con la semantica
-  del driver (GANA LA ULTIMA: un `-fno-lto` al final anula); SIN `-ffinite-math-only` ni lo que lo
-  implique (`-ffast-math`, `-ffp-model=*`); link LTO a -O3; la copia sin strip CON
-  `.symtab/.debug_info/.debug_line` y el `.so` del AAR SIN `.debug_*`, leidos con `readelf`. Le
-  pregunta a ninja (`-n`) si el `.so` esta al dia. Corre despues de assemble-release.
-  🔴 NO lee el CMakeLists, y ese es el punto: pedia "Release", AGP construye RelWithDebInfo, y
-  todo salio a -O2 sin LTO hasta MINI-036. Lee el `build.ninja` que produjo el `.so`
-  EMPAQUETADO, atado por contenido: `.cxx/` acumula un hash por configuracion.
-- `check-dep-pins.py` (REQ-047 S4): UN lugar por pin (googletest, NDK/CMake del SDK,
-  `java-version`, el Xcode del CI —aplicado por `ci-select-xcode.sh` en todo job de macOS— y el
-  SHA+tag de cada action).
-- `diff-published-artifact.py --self-test` (REQ-047 S4, 4.10): el instrumento de AC-047.2 puede
-  fallar. El diff REAL contra el registro NO es gate (necesita publish y credencial): **lo corre la
-  etapa que toca lo publicado**.
-- `check-mechanism-callers.py` (REQ-013): falla si una funcion de produccion tiene sus UNICOS
-  llamadores en tests (REQ-012 entrego un mecanismo verificado que nadie llamaba). El baseline
-  lleva CATEGORIA y RAZON por entrada (sin razon falla). El reparto se DERIVA:
-  `grep -v '^#' scripts/mechanism-callers-baseline.txt | grep -v '^$' | sed 's/ | .*//' | awk -F'::' '{print $NF}' | sort | uniq -c`.
-  🔴 NO es detector de codigo muerto (si no la llama NADIE, no se reporta) y NO ve el hueco del
-  JNI. Falso negativo MEDIDO: nombres simples con homonimos en produccion quedan tapados (`reset`
-  tiene ~96 definiciones; 117 nombres tapados al medirlo). La salida es RENOMBRAR.
-- `check-doc-counts.py` (REQ-021): la tabla «Conteos medidos» del `CLAUDE.md` raiz. Lee el bloque
-  entre sus marcas `BEGIN/END conteos-medidos`: no lo muevas de archivo.
-- `check-no-ui-in-library.sh` (WA-5.5): ver `harness/CLAUDE.md`.
-- `check-literal-rate.py` (REQ-006.4): ningun subsistema se prepara con un sample rate LITERAL.
-- `check-ituner-implementations.py` (MINI-004): `TunerContractTest` ejerce TODA implementacion
-  de `ITuner`; un test parametrico sólo protege a las que alguien registro.
-- `check-jni-results.py` (REQ-045): ninguna `JNIEXPORT` descarta un `WmaResult`.
-- `check-jni-preinit.py` (REQ-045): una configuracion llamada antes del init no se pierde muda.
-- `check-jni-usb-access.py` (MINI-042): cada `JNIEXPORT` entra al `LibusbBackend` por el accesor
-  con el alcance que le toca; ningun test de host lo ve (el arnes compila un backend vacio).
+- `ci.yml` decide qué corre y qué exige por celda: el paso `celdas` de `changes` publica las 8 celdas, `filtro`, `release`,
+  `ios-en-runner` y `toca-atestacion`, y el `if:` de cada job requerido es `!cancelled() && needs.changes.outputs.<celda>
+  != 'false'` (D95): el valor vacío de una salida (un `changes` caído) hace CORRER el job, sólo un `false` explícito lo
+  saltea, y un job no necesario queda `skipped`, nunca ausente. `build` y `cpp-tests-macos` suman `atestada-<celda> !=
+  'true'`; `ios` suma `ios-en-runner != 'false'` (`changes` lo pone en `false` sólo en un `pull_request` con el filtro
+  `decidido`: ahí `ios` no corre en el runner y queda pendiente, D10, salvo en un PR de release: ahí falta y bloquea). `lints` corre siempre y `gate-final` bloquea.
+- El paso `celdas` NO lleva `continue-on-error` (D96): si no decide, `changes` falla, todo corre y `gate-final` queda rojo.
+  Que el filtro no pueda decidir (base inalcanzable, salida inválida) no es un paso fallido: da las 8 en `true` (`todas`).
+- Un push a master mide cada celda contra SU base, no contra `event.before` (AC-074.9, D97): `gate-final.py salidas-push` toma los
+  ancestros first-parent de `HEAD^` (tope 30) y le pide a `gate-attestation.py bases-verdes` el primero con ese job en `success`
+  (último intento, `filter=latest`; ni `skipped`, ni `steps`, ni la conclusión del run). Por base distinta, guarda y filtro sobre
+  `base..HEAD`; `release` es el OR. Primero la guarda sobre `HEAD^..HEAD`: si el push toca un script de la guarda, las 8 sin leer
+  la API. API ilegible o cualquier error: las 8 y `filtro=indeterminado`; una celda sin base en el tope corre. Publica además
+  `base-<celda>=` (sha o vacío) y `changes` pide `actions: read` (y `contents: read`), nada más; el token va sólo en un push.
+  `gate-final` usa esas bases para decir «corrida en <sha>» de una no afectada y, en un push, nombra cada celda no probada.
+- `gate-final.py veredicto` sale 1 si el veredicto bloquea (D99): una celda exigible que falta, cualquier celda que corrió y
+  terminó en `failure` o `cancelled` (también `ios`, `cpp-tests-macos` y `windows-cross`; sólo las dos primeras son
+  pendibles y en un release ninguna), `changes` distinto de `success`, o una cabeza de otro repo cuyo diff toca
+  `.github/local-gate.json` (`toca-atestacion` distinto de `false`, vacío incluido: D82). Recibe `REPO_ID` y `HEAD_REPO_ID`
+  por `env:` y consulta la atestación sólo si son dos ids numéricos iguales (nulo o vacío es ajena).
+- `atestadas` corre `python3 -I scripts/gate-attestation.py verificar <celda>` por `build`, `cpp-tests-macos` e `ios` y
+  publica `atestada-<celda>`: `true` sólo si salió 0 (y nada más de lo que imprime cuenta). Sólo consulta si el evento es
+  `pull_request`, la cabeza del PR es de este repo (`github.event.pull_request.head.repo.id` contra `github.repository_id`,
+  ambos por `env:`; nulo, vacío o no numérico es ajena) y la salida `filtro` de `celdas` es `decidido` (con `guarda` no);
+  si no, las tres son `false` y el script ni corre. El `if:` de `build` y `cpp-tests-macos` lo lee: atestado = `skipped`,
+  sin runner. Con `continue-on-error` y techo de 1 min; un output ausente es «el job corre». `gate-final` lo lee para
+  explicar el `skipped`; un `success` siempre corrió de verdad. Se prueba corriendo SU `run:` (`TestCiAtestadas`).
+  `verificar` imprime datos del PR (el `local-gate.json`, los pins): el runner lee `::` al inicio de línea y `##[` en
+  cualquier parte como comandos, así que va a un archivo y al log sólo pasa por una lista blanca con prefijo `> `.
+- La guarda de `celdas` vive **en el YAML**, no en Python: base o cabeza que no son sha, sin merge-base, o un diff
+  (merge-base contra HEAD, `--no-renames -z`) que toca `affected-gates.py`, `gate-final.py` o `gate-attestation.py` → las
+  8 celdas en `true`, `filtro=guarda`, `ios-en-runner=true`, sin ejecutar ninguno y sin consultar la atestación (un PR de
+  un fork que toca la guarda es mergeable). Todo lo demás pasa por un archivo temporal y se valida entero (las 10 líneas,
+  en orden) antes de tocar `$GITHUB_OUTPUT`, donde se agregan junto a `ios-en-runner` y `toca-atestacion`; cualquier duda
+  es `filtro=invalido`. `toca-atestacion` es `true` si el diff toca `.github/local-gate.json` o no se pudo leer.
+- `lints` corre siempre (sin `needs`, `if` ni `continue-on-error`): lo de `gate_guardrails`, los lints y tests de scripts
+  y los tests y mutantes de los scripts del gate. `cpp-tests` ya no los copia (D102): le quedan la suite, el bloque de 32
+  bits, `check-time-dependence.sh` (necesita la suite compilada) y el self-test del diff del artefacto. La excepción de
+  `gate_guardrails` es `check-no-ui-in-library.sh` (Gradle, JDK, SDK y NDK: vive en `build`). Lo exige `test-gate-final.py`
+  (AC-074.14).
+- Lo que decide o informa (`affected-gates.py`, `gate-final.py`, `gate-attestation.py verificar`) corre con `python3 -I`:
+  un `glob.py` o `json.py` agregado en scripts/ por el PR tapa la stdlib y la guarda no lo ve. `gate-final.py` también
+  lanza el verificador con `-I`. El sha de `actions/checkout` vive sólo en `ci.yml`; tests y mutantes lo leen de ahí.
+- `windows-cross` pasa el script por stdin (`bash -s`): `gate.sh` va con `< /dev/null` y, sin la línea final
+  `WMA_RC=n` en el log, el paso es rojo aunque docker salga 0.
+- El paso `celdas` se prueba corriendo SU `run:` (extraído del YAML) en repos git descartables:
+  `python3 scripts/test-gate-final.py`, y `python3 scripts/mutate-gate-final.py` muta el propio `ci.yml`.
+- `check-dep-pins.py` vigila **todos** los workflows (`.github/workflows/*.yml` y `*.yaml`; cero workflows es
+  rojo), no sólo `ci.yml`: todo checkout con `persist-credentials: false`, ningún `pull_request_target`, y todo
+  `${{` en una clave segura (`env:`, `with:`, `outputs:`, `concurrency:` como padre; `if:`, `group:`, `runs-on:`
+  como clave propia). `with:` no vale para `script`, `args`, `entrypoint`, `command`, `cmd`, `run` ni `shell`;
+  ninguna expresión en `shell:` ni en `BASH_ENV`/`ENV` y afines, ni bajo `env:`. Lo que cae dentro de un escalar
+  (`run: |`, continuaciones, comentarios incluidos) es texto del `run:` y sólo admite `github.event_name` y
+  `github.sha`. Sin excepciones (la del paso `filter` de `changes` salió: el paso ya no existe). Es un recorrido por indentación con una
+  pila de claves, no un parser de YAML, y lo que no entiende es rojo: anclas, alias, `<<:`, claves entre comillas,
+  un `$`/`{` armado por escape o continuación de línea, y U+2028, U+2029 y U+0085. Las anclas y alias dan `ci-inyeccion`
+  sólo si el valor de una línea *empieza* con `&` o `*` (o un mapa o lista de flujo los lleva), en cualquier workflow y
+  fuera de un escalar de bloque (`unsupported_form`, `check-dep-pins.py`).
+
+## El release (REQ-074 S4)
+
+- `gate-attestation.py probada --sha S --jobs ARCHIVO [--tag T] [--resumen F]`: «probada para un release» sobre
+  un checkout de S (HEAD tiene que ser S). stdout: una fila TSV por celda, `celda<TAB>ok|no<TAB>clase<TAB>fuente<TAB>motivo`;
+  stderr: la negativa con los comandos de salida. rc 0 sólo si las ocho están probadas, 1 si no, 2 uso, 3 error interno.
+  Una fuente ilegible nunca prueba, pero si es el `local-gate.json` del árbol de S la clase es `atestar+ilegible+arbol-roto`
+  (S es inmutable) y los comandos lo sacan con `git rm` + commit antes del gate (`registrar` se niega a leer uno roto).
+  El rerun de lo fallido (`--failed`) se propone sólo si el run tiene algún job en `failure`/`cancelled`/`timed_out`
+  (`CONCL_RELANZABLES`): para un job de Linux `skipped` o ausente sin ninguno, ese commit no corrió la celda y la salida es
+  otra versión. Con el run en curso, esperar o cancelarlo y relanzar lo fallido (GitHub rechaza el rerun de un run activo).
+  `probada-pr --jobs ARCHIVO` es lo mismo para el PR de release (una sola fuente, el árbol del checkout; lo usa
+  `gate-final`). Las dos usan `probada_para_release`, la única función de esa definición.
+- Las ocho celdas: las de Linux, `success` en su job del run `push` de S. Las locales, una entrada vigente en el
+  árbol de S, en `origin/master` o en `origin/atestacion/<S>` (esa rama tiene que descender de S y diferir sólo en
+  `.github/local-gate.json`). En una celda local, `cancelled` y `skipped` de su job no suman ni restan y
+  `failure` bloquea. `cpp-tests-macos` sin `.sf3` válido no vale. La vieja regla de «0 salteados» salió: los
+  salteados por recurso ausente se nombran en el motivo y no bloquean.
+- `jobs-del-run --sha S --salida F`: lee por `gh` (sólo GET, paginado completo) el run `push` de `ci.yml` sobre S en
+  master y deja `{sha, run_id, run_number, jobs: {celda: conclusión}, hay_fallido}` (`hay_fallido`: algún job del run, celda o
+  no, terminó en failure/cancelled/timed_out; `probada` lo valida y con él un Linux `skipped` propone `--failed`). rc 0 terminó, **10** todavía no o la API no
+  se pudo leer (reintentar), **11** negativa definitiva (una de Linux sin `success`, una celda local en `failure`).
+- `bases-verdes SHA...` (hasta 30, del más nuevo al más viejo): TSV `celda<TAB>sha|-` con el primer commit cuyo run `push` de
+  master tiene ese job en `success` (último intento). rc 0; 2 uso; 3 si la API no se pudo leer (nunca una salida a medias).
+- `pr-de-release`: líneas `clave=valor` aptas para `$GITHUB_OUTPUT`: `corte=false`, o `corte=true`, `sha=` y `pr=`.
+  rc 1 si hay más de un PR mergeado con `autorelease: pending`, si no sale de la rama de release-please de este repo
+  o si la API no se pudo leer. `tag-apunta --tag T --sha S`: rc 0 si el tag (dereferenciado) apunta a S y es `v` más
+  la `version=` de `gradle.properties` de S; si no, rc 1 con los comandos para borrar el release y el tag.
+- `wait-for-ci.sh SHA ARCHIVO`: bucle sobre `jobs-del-run` (cada 30 s, `WAIT_INTERVAL_SECONDS`) hasta el techo
+  `WAIT_CEILING_SECONDS` (default 2700). rc 0 con el JSON escrito; rc 1 con la negativa, el techo vencido o
+  cualquier rc que no conozca. El workflow no se elige: `ci.yml` es una constante del script (sale `CI_WORKFLOW_FILE`).
+- `probada` también informa, sin decidir (D101): si `atestacion/<S>` es fuente, una línea con autor, fecha del commit y el
+  estado de firma `%G?` de su punta, saneados (los nombres de autor son datos hostiles). Sin llaves en el runner dice `N`: no
+  cambia ningún veredicto. Antes de la action, el job `cortar` de `release-please.yml` vuelve a correr `pr-de-release` y se
+  niega si el corte o el sha ya no son los que publicó `verificar`, o si no pudo leerlo.
+- `gate-final.py`: si el filtro decidió y dice `release=true`, agrega al resumen del PR la sección «Probada para un
+  release (informativo, no decide)» con lo que dice `probada-pr`.
+- Los workflows: `release-please.yml` (sólo desde master) y `publish.yml` (tag `v*` o a mano sobre el tag, sin input de
+  escape) tienen un job `verificar` de sólo lectura que espera y corre `probada`; el que escribe depende de él. El
+  camino para el mantenedor: `docs/release.md`.
+
+## Timeouts de pasos
+
+- `run_with_timeout` devuelve 124 sólo si su watcher dejó la marca (`$WORK_DIR/marca-timeout.<pid>`, propia del
+  intento: se borra antes y después, el paso no sabe dónde está) antes de matar. Una muerte por señal que el paso se
+  buscó (un 137 o 139 de gradlew a los 0 s) conserva su rc: en un paso de simulador es rojo sin reintento, con su motivo.
+
+## Sanitizers y nativo
+
+- `run-cpp-tests.sh` con `SANITIZE` reusa `build-san/<config>` (borra sólo con `CLEAN=1` o si cambia la config).
+  Si tocás eso, el CMakeLists de la suite o `gate.sh`: `bash scripts/test-sanitizer-builds.sh`.
+- `touches-native.sh [base]`: rc 0 toca, 1 no, 2 indeterminado = toca. Es una vista de `affected-gates.py`, sin
+  reglas de paths propias. Un "no toca" falso saltea los sanitizers en silencio: su test va en los guardrails.
+
+## Qué celdas afecta un cambio
+
+- `affected-gates.py` es la ÚNICA tabla ruta → celdas del repo: una regla de rutas en otro lado es un bug, se
+  consulta el filtro. Ruta sin regla → las 8 celdas. rc 0 decidido, 3 indeterminado (= todas), 2 uso; con
+  `--nativa`, 0 toca, 1 no, 3 indeterminado.
+- `--auditar CELDA|todas` contrasta la tabla con los inputs reales; sin `--traza` es rojo salvo `--sin-traza`.
+  `--trazar` sale 4 si el comando salió 0 y `log stream` perdió mensajes (no escribe la traza): `gate.sh` lo trata
+  como «suite verde, sin auditar», que ni atesta ni borra la entrada de la celda ni es un rojo, pero sale != 0.
+  La auditoría de `windows-cross` sólo mira `build/windows-cross/<prefijo propio>/` (`WMA_CROSS_PREFIX` o el
+  `DEFAULT_PREFIX` de `windows-cross/check.py`, sin el guion final): los build dirs de otro toolchain no cuentan. Un
+  prefijo indeterminable (ni legible, ni usable de nombre de carpeta, o con `WMA_CROSS_BUILD_DIR`) es rojo.
+  🔴 Una discrepancia no se acalla ensanchando la tabla: se decide. Lo que un test lee al correr y ninja no ve
+  va en `LECTURAS_EN_CORRIDA`.
+- Si tocás la tabla: `python3 scripts/test-affected-gates.py` y `python3 scripts/mutate-affected-gates.py`
+  (`--con-gradle` si tocás los inputs de Gradle). Su diff contra el banco es la revisión: no se ajusta una
+  expectativa a lo que da. En Linux el mutador informa aparte los «no evaluables acá» (mutantes cuyos tests de
+  macOS se saltearon todos; tope contra los marcados `darwin`): no son rojos ni sobrevivientes, en macOS sí.
+
+## La atestación por celda (REQ-074)
+
+- `gate.sh` atesta **por celda** (`build`, `ios`, `cpp-tests-macos`, `windows-cross`) en el bloque `celdas` de
+  `.github/local-gate.json`. Una sola implementación: `gate-attestation.py` (digest, plan, `registrar`, estado,
+  resolutor). Nada edita el JSON a mano: `gate.sh` lo escribe con tmp + `mv` lo que `registrar` emite.
+  `gate-attestation.py` compila y ejecuta los mismos bytes que comparó con el índice (sin leer ni escribir `.pyc`).
+  Cada línea del digest por celda termina en `\0` (cabecera `wma-gate-digest 2`): un nombre con salto de línea no
+  imita dos entradas. Lo ajeno que imprime (rutas, refs, campos de otra rama) va en una línea y sin escapes.
+  Una entrada con `creada_utc` que no es ISO UTC con `Z`, o `head` que no son 40 hexadecimales, no es vigente.
+- `bash scripts/gate.sh --afectados [base]` (default `origin/master`): árbol limpio; guardrails siempre, y después las
+  celdas afectadas, no vigentes, que esta máquina puede correr. Un rojo no frena a las demás (rc 1 al final).
+  Sin herramienta: «no corrido: falta X» (rc 0 acá, rc 1 en la completa). Pin propio distinto: corre y no se atesta.
+- `gate.sh` a secas corre las cuatro sin mirar la vigencia. Toda corrida que no es `--only` atesta lo que dio verde,
+  aunque otra celda o los guardrails den rojo; la celda roja borra su entrada. Con deriva (digest, índice, árbol,
+  ocultos, y HEAD o su rama, que se leen al arrancar y otra vez justo antes de escribir, también con `--no-amend`)
+  no escribe, no borra ni enmienda nada, también con `--only`; sus notas de `registrar` no se imprimen.
+  Un HEAD suelto (sin rama) anda; pasar de rama a suelto, o de una rama a otra sobre el mismo commit, es cambio.
+- El documento es `schema: 2` y lleva **sólo** `schema` y `celdas` (D98): no hay `digest`, `gates` ni `versions`, y no
+  hay un campo de «todo verde» que mover. Todo lector (`verificar`, `estado`, `plan`, `probada`, `probada-pr`, el
+  resolutor, `registrar`) toma un `schema` que no es exactamente el entero 2 como «sin entradas» (nunca como error que
+  pase ni como prueba); `registrar` sobre un archivo en schema 1 descarta sus entradas y lo reescribe en 2. El amend lleva **sólo**
+  `.github/local-gate.json` (`--only`): lo que otro tenga en el índice no viaja; si git add o el amend fallan, o el
+  commit no es el árbol probado, o HEAD o su rama cambiaron desde el re-chequeo, es rojo, no enmienda y no dice «commiteada» ni que
+  el CI va a saltear algo. Un commit ajeno hecho durante la corrida ya es deriva (HEAD se lee al arrancar): conserva su sha.
+- `--only X` no atesta ni enmienda. Si X da rojo con el árbol limpio y sin deriva, borra su entrada vigente y lo dice. `--only lints` corre los mismos guardrails que la
+  completa, sin celdas; como los lints no tienen entrada, nunca toca el archivo, tampoco en rojo.
+- `gate.sh --estado [base]`: una línea por cada una de las 8 celdas. No corre nada, no escribe, no exige árbol limpio.
+- Un merge que conflictúa **sólo** en `local-gate.json`: `bash scripts/gate.sh --resolver-atestacion`, que deja el
+  archivo en el índice (conserva de cada lado lo que prueba el árbol resultante), y después `git commit`.
+  Nunca «tomar un lado» ni editar los marcadores. Con otro conflicto, o sin merge, se niega y no toca nada.
+  Conserva la prueba del otro lado aunque HEAD no la traiga, y avisa por stderr (nombrando la celda) cuando HEAD
+  trae el bloque `celdas` sin ella; sin bloque en HEAD, no avisa. No guarda una marca de rojo.
+- El simulador es propio: `gate.sh` crea el suyo sólo si corre `ios`, lo usa por UDID y lo borra al salir por
+  cualquier camino; si lo cortó una señal o el techo en pleno `create`, lo busca por su nombre (único) y lo borra por
+  UDID. Nunca `shutdown all`, `killall` ni `pkill` sobre simuladores. `sim_step` reintenta UNA vez (con otro
+  simulador) sólo ante un timeout o una firma de CoreSimulator que no responde, y nunca si el log del intento
+  dice que un test falló: un test rojo no se tapa con un reintento (sin log, o sea con `GATE_VERBOSE`, tampoco).
+- Toda llamada externa que puede colgarse (`simctl`, las herramientas observadas) se espera con `esperar_pid` (sondea
+  con `kill -0` y `sleep`: bash 3.2 pierde la señal que cae entre el fork y un `wait` bloqueante) y nunca dentro de un `$(...)` en
+  primer plano, que difiere el trap: la salida va a un archivo, o la observación entera a una subshell en segundo plano. Si el TERM del techo global no saca al gate, el watcher lo mata a los 10 s. El watcher y el heartbeat se
+  retiran solos en ~1 s si el gate deja de ser su padre (un SIGKILL no pasa por su trap) y lo comprueban justo antes de cada TERM y KILL (`hijo_de`, con `ps -o ppid=`).
+  `ps` que falla no es «ya no soy su hijo»: `hijo_de` distingue sí, no y «`ps` no contestó», `padre_confirmado` lo
+  reintenta, y si sigue mudo los watchers siguen vigilando y lo dicen por stderr una vez por corrida. Sin `ps` sólo
+  se retiran si `kill -0` ve que el gate no existe. Nunca se señala un pid sin haber confirmado que es el gate: si al
+  vencer el techo `ps` sigue mudo, el watcher avisa una vez y reintenta cada segundo hasta confirmarlo (y ahí señala) o
+  hasta que `kill -0` vea que el gate no existe; el techo se mide por reloj (`SECONDS`), no por tajadas. Con `ps` roto,
+  TERM y Ctrl-C matan al menos al hijo directo (`PASO_PID`) y dicen que no pudieron listar a los descendientes.
+- Los logs de los pasos de `gate.sh` van a una carpeta propia por corrida, `$TMPDIR/wma-gate-logs.XXXXXX`: con un
+  nombre fijo otra sesión los pisaba y `sim_step` decidía el reintento leyendo el log ajeno. En verde se borra al salir;
+  en rojo queda y se imprime su ruta.
+- `run-cpp-tests.sh` deja el `LastTest.log` de la suite en `<build dir>/LastTest.suite.log` (su `ctest -N` pisa el
+  original con uno vacío); `gate.sh` lee esa copia.
+- Si tocás `gate.sh`, `gate-attestation.py` o `build-harness.sh`: `bash scripts/test-attestation.sh` (corre
+  también `test-gate-attestation.py` y `test-gate-stubs.py`, en un clon con los pasos caros en stubs) y los
+  mutantes `python3 scripts/mutate-gate.py` y `python3 scripts/mutate-gate-attestation.py`: 0 sobrevivientes.
+  Tardan: `test-attestation.sh` ~5,5 min, `mutate-gate-attestation.py` ~1 min, `mutate-gate.py` ~47 min (con la
+  máquina cargada, el doble; `--solo TEXTO` corre sólo los mutantes de una guarda); el detalle, en `docs/dev/lints.md`.
+
+## Tiempo real y esperas
+
+- `check-rt-safety.py`: el call-graph del callback sin log, alloc, lock bloqueante ni `shared_ptr` (`--graph`).
+  Inofensivo: `// RT-SAFE-ALLOW: razón`; deuda con dueño: `rt-safety-baseline.txt`. `rt-coverage-baseline.txt`
+  fija QUÉ alcanza el walker (`--update-coverage`): si se encoge por un homónimo, **renombrá el método**.
+- `check-test-waits.py`: cada `sleep_for` es `polling` (bucle con deadline), `estimulo` (`// WAIT-OK: razón`),
+  `presencia` (→ `wma_test::waitUntil`) o `ausencia` (→ `wma_test::sleepFixed`). 🔴 Una presencia no se
+  arregla agrandando el sleep.
+- `check-time-dependence.sh` (job `cpp-tests` de ubuntu, no `gate.sh`): corre a `WMA_TEST_WAIT_SCALE=0` y
+  reporta quién cambia. Para reproducir, colapsá la espera; cargar la máquina no sirve. No ve
+  esperas por condición inalcanzables ni de ausencia.
+  - En el PR re-corre sólo los tests que llegaron a `sleepFixed` (traza `WMA_TEST_WAIT_TRACE` + `MANIFEST`;
+    `run-cpp-tests.sh` es dueño de `$BUILD/wait-trace/`). Sin traza válida corre la suite entera y dice
+    por qué (`--full` en master); exit 3 = traza ciega o corridos ≠ elegidos.
+  - 🔴 Invariante: toda llamada a `sleepFixed` es incondicional en su camino; detrás de una condición escapa
+    a la traza del PR.
+  - Windows no traza ni escribe `MANIFEST`: el detector no corre ahí.
+
+## Portabilidad y Windows
+
+- `check-cpp-portability.sh`: `jni.h`/`android/` y las APIs sólo-POSIX/sólo-Windows (por header y por
+  símbolo) fuera de su capa. Baselines, hoy vacíos: `cpp-portability-baseline.txt`, `windows-cross/baseline.txt`.
+- `check-windows-not-run.py`: lo que no corre en Windows se declara en `tests/windows-not-run.txt`
+  (`Suite.Test | razón` con `WMA_WINDOWS_NOT_RUN`, o una sección: `variante`, `ambiente`, `solo-windows`,
+  `deshabilitado`, `posix-solo`, `cmake`, `fuera`), siempre con razón. Estática en `gate.sh`, CI y
+  `run-cpp-tests.sh`; `--results DIR --build-dir BUILD` en Windows. Todo es por target: cada test necesita
+  su XML en `gtest-xml/<target>/`. Registrá tests con `wma_gtest_discover_tests`, nunca
+  `gtest_discover_tests` directo. La razón de una entrada `fuera` se revisa a mano.
+- `windows-cross/check.py` (`gate.sh --only windows-cross`): objetos MinGW con `-Werror`, diff `nm`
+  POSIX↔Windows por target contra `posix-solo`/`solo-windows`, y la DLL Release con
+  `check-jni-symbols.py --pe/--imports`. Los nombres de test se juntan, nunca se parten por `_`.
+- `gate-windows.ps1` (PC Windows, PS 5.1): no atesta, no baja nada, no escribe en el árbol. `-Only` y
+  `-SkipJvm` no son corrida completa. `run-cpp-tests.ps1 -Offline` sale 2 si googletest falta o no es el
+  SHA de `thirdparty/googletest.cmake`: se actualiza fuera del gate, sin `-Offline`.
+
+## JNI
+
+- Las tres preguntas: `audio/src/main/cpp/jni/CLAUDE.md`. La ruta del bridge es una constante: `jni_bridge_source.py`.
+- `check-jni-signatures.py`: firmas; sin baseline, y falla si el parser abarca menos prototipos que el árbol.
+- `check-jni-symbols.py`: nombres contra el `.so`. `--pe DLL`: exports == `external fun` menos USB y
+  benchmark; `--imports DLL`: sólo `KERNEL32.dll` y `api-ms-win-crt-*`.
+- `check-jni-results.py`: ninguna `JNIEXPORT` descarta un `WmaResult`. `check-jni-preinit.py`: una config
+  antes del init no se pierde muda. `check-jni-usb-access.py`: cada `JNIEXPORT` entra al `LibusbBackend` por
+  el accesor de su alcance.
+
+## Build, release y dependencias
+
+- `check-release-flags.py` (después de `assembleRelease`): flags efectivas del `.so` en las 4 ABIs, leídas
+  del `build.ninja` que lo produjo, nunca del CMakeLists. Sin `-ffinite-math-only` ni lo que lo implique.
+- `check-dep-pins.py`: un lugar por pin. Todo job macOS fija Xcode con `ci-select-xcode.sh`. Reglas de los workflows: arriba.
+- `diff-published-artifact.py`: el gate corre sólo `--self-test`; el diff real lo corre la etapa que toca lo publicado.
+- `build-ios.sh`: `gate.sh` lo corre suelto y antes de Gradle; no es redundante.
 
 ## Otros
 
-- `build-ios.sh`: `gate.sh` lo corre SUELTO y ANTES de Gradle, y no es redundante (ver el
-  comentario en `KmpNativeConventionPlugin.kt`).
-- `c-api-gap.py`: gap C API vs JNI + delegacion (WA-2.6). Imprime; `docs/kmp/c_api_coverage.md`
-  se actualiza a mano con esa salida.
-- `gen-fuzz-seeds.py` (REQ-048 S3): el corpus semilla del fuzzer del camino del motor
-  (`audio/src/main/cpp/tests/fuzz/`). Lo corren el build de la suite de host (`FuzzSeedCorpus` lo
-  re-ejecuta) y `.github/workflows/fuzz.yml`, que es manual, no requerido, y donde viven los
-  flags. Local: Apple clang no trae libFuzzer; el LLVM de Homebrew si, y con el LSan anda en
-  macOS. Un font hostil nuevo entra a `testdata/hostile/` y es semilla solo; uno que todavia
-  tumba al motor va a `testdata/hostile/pending/`, que nadie corre.
-- Los del corpus y del afinador: `audio/src/main/cpp/analysis/CLAUDE.md`. `sf-delta-host.py`:
+- `check-mechanism-callers.py`: falla si los únicos llamadores de una función de producción son tests.
+  Cada entrada del baseline con categoría y razón. Si un homónimo la tapa, **renombrá**, no redeclares.
+- `check-tsf-load-alloc.py`: todo `TSF_MALLOC`/`TSF_REALLOC` de `tsf.h` vive en `tsf_budget_*` o en una
+  función de `OUTSIDE_LOAD`.
+- `check-doc-counts.py` escribe la tabla «Conteos medidos» del `CLAUDE.md` raíz: no muevas sus marcas
+  `BEGIN/END conteos-medidos`. `check-doc-links.py`: las rutas de los docs vigentes existen en git.
+- `check-literal-rate.py`: ningún subsistema se prepara con un sample rate literal.
+  `check-ituner-implementations.py`: `TunerContractTest` ejerce toda `ITuner`.
+  `check-no-ui-in-library.sh`: `harness/CLAUDE.md`.
+- `c-api-gap.py` imprime; `docs/kmp/c_api_coverage.md` se actualiza a mano con su salida.
+- `gen-fuzz-seeds.py`: un font hostil nuevo va a `testdata/hostile/`; uno que todavía tumba al motor, a
+  `testdata/hostile/pending/`.
+- Corpus y afinador: `audio/src/main/cpp/analysis/CLAUDE.md`. `sf-delta-host.py`:
   `audio/src/main/cpp/engines/CLAUDE.md`. `regen-golden.sh`: `audio/src/main/cpp/effects/CLAUDE.md`.

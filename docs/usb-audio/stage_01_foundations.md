@@ -1,5 +1,8 @@
 # Etapa 1 — Fundamentos críticos
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-04-12. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Estado:** MERGED — v1.2.2 publicada el 2026-04-11.
 **Dependencias:** ninguna. Es la primera etapa y bloquea todas las demás.
 **Duración real:** ~1 sesión de trabajo concentrada + 5 hotfixes on-device.

@@ -1,5 +1,8 @@
 # Etapa 3 — Clock sync profesional
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-05-04. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Estado:** CERRADA funcionalmente para entrada a Stage 4 — RANGE de clock sources, `UsbClockGraph`, selectors/multipliers, Clock Selector `CUR`, bInterval en snapshot/timing y observabilidad básica de clock health ya existen. La validación manual de hardware fue reportada como OK; quedan como pendientes explícitos la validación prolongada de drift/jitter, más devices con `bInterval > 1` y refinamiento de thresholds/diagnóstico en más hardware.
 **Dependencias:** stages 1 y 2 mergeados. Necesita `UsbTopology` para navegar el clock graph y `configureSampleRate()` para aplicar la selección.
 **Duración estimada:** 3–4 días.

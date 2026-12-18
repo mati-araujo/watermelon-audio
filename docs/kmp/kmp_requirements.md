@@ -1,5 +1,8 @@
 # Requerimiento: KMP/iOS Readiness — watermelon-audio
 
+> [!NOTE]
+> **Histórico — congelado.** Programa KMP/iOS (WA-*), cerrado funcionalmente el 2026-08-13. Último cambio: 2026-08-13. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Proyecto:** watermelon-audio (**v1.9.0**). Coordenada **KMP**: `com.watermellonstudios:audio`
 — `:audio-android` es el módulo Android suelto, **no** el que debe usar un consumidor KMP
 **Documento hermano:** `NoisyPad/docs/kmp/kmp_requirements.md` (consumidor)

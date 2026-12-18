@@ -1,5 +1,8 @@
 # Stage 4 audit and setup
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-05-11. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Estado:** setup previo listo para desarrollo.
 **Fecha:** 2026-05-04.
 **Base asumida:** Stage 3 cerrado funcionalmente, con validacion manual de hardware OK y pendientes largos documentados.

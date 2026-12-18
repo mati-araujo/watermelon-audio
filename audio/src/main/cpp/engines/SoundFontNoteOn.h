@@ -40,6 +40,9 @@ namespace sfmod {
  * como sonaban ayer, no peor.
  */
 constexpr int kMaxVoicesPerNoteOn = 16;
+// MINI-063 (D1): el mismo 16 que `tsf_note_on` procesa como maximo; si uno cambia, el otro lo dice al compilar.
+static_assert(kMaxVoicesPerNoteOn == TSF_MAX_REGIONS_PER_NOTE_ON,
+              "el motor y el fork acuerdan cuantas regiones arranca un note-on");
 
 /**
  * `tsf_channel_note_on` + los moduladores del archivo. Devuelve lo que devuelve tsf.

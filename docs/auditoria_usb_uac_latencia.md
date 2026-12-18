@@ -1,5 +1,8 @@
 # Auditoría USB Audio (UAC 1.0 / UAC 2.0) — Latencia, Estabilidad y Bit-Perfect
 
+> [!NOTE]
+> **Histórico — congelado.** Programa de latencia USB (jun 2026). Último cambio: 2026-06-12. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](README.md).
+
 **Fecha:** 2026-06-12
 **Alcance:** `audio/src/main/cpp/usb/*`, `audio/src/main/cpp/backends/LibusbBackend.*`, `ClockController.h`, `UsbIsoTiming.h`, soporte relacionado.
 **Caso de uso objetivo:** loop full-duplex (guitarra → efectos → salida) con round-trip < 5 ms de procesamiento + transporte.

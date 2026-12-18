@@ -1,5 +1,8 @@
 # Fase 0 — Corrección del clock sync y métricas de latencia
 
+> [!NOTE]
+> **Histórico — congelado.** Programa de latencia USB (jun 2026). Último cambio: 2026-06-12. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Objetivo:** que la sincronización de clock (explícita e implícita, UAC1 y UAC2) sea *correcta* antes de bajar buffers. Con buffers de 32 ms los bugs actuales se disimulan; con buffers de 4–5 ms (Fase 1) cualquier error de rate produce xruns en segundos. Esta fase es prerequisito duro de todo lo demás.
 
 **Hallazgos cubiertos:** C1, C2, C3, C5, L7 y M2/M3 de la auditoría.

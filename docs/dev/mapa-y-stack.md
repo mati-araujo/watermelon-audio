@@ -49,6 +49,7 @@ Detalle por archivo y su historia: `docs/dev/arquitectura.md`.
 | Xcode del CI | ver la clave `xcode` de `.github/toolchain-pins.json` |
 | Windows (desktop) | MinGW-w64 UCRT64 (GCC), ver `_windows_cross` en `.github/toolchain-pins.json` |
 
-Targets KMP: `androidTarget`, `iosArm64`, `iosSimulatorArm64`. Las filas "ver" apuntan a la
+Targets KMP: `androidTarget`, `jvm("desktop")`, `iosArm64`, `iosSimulatorArm64` (fuente:
+`build-logic/convention/src/main/kotlin/KmpNativeConventionPlugin.kt`). Las filas "ver" apuntan a la
 **unica fuente** del pin: `scripts/check-dep-pins.py` falla si un pin aparece en un segundo
 lugar. Lo vendorizado y como buscar sus CVE: `audio/src/main/cpp/thirdparty/VENDORED.md`.

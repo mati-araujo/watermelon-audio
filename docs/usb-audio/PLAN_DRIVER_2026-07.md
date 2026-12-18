@@ -1,5 +1,8 @@
 # Plan de Mejora del Driver USB Audio — Julio 2026
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-07-09. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Fecha:** 2026-07-07
 **Alcance:** `audio/src/main/cpp/usb/*`, `backends/LibusbBackend.*`, `backends/ClockController.h`, JNI/Kotlin USB API.
 **Objetivo:** driver USB de primer nivel — mínima latencia a máxima calidad y estabilidad, con cobertura de tests, responsabilidad única y mantenibilidad.

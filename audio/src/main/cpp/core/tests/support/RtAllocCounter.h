@@ -18,6 +18,8 @@ namespace wma_test {
 
 /// Desde ahora, las allocations de ESTE hilo se cuentan.
 void armAllocCounter();
+/// Como `armAllocCounter()`, y la `n`-esima allocation de este hilo (la primera es la 1) lanza `std::bad_alloc` (una sola vez).
+void armAllocFailure(int64_t n);
 /// Deja de contar en este hilo y devuelve cuantas hubo desde `armAllocCounter()`.
 int64_t disarmAllocCounter();
 

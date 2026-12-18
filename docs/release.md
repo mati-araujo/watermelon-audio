@@ -1,60 +1,147 @@
-# Release workflow
+# Cómo se saca una versión
 
-Watermelon Audio publishes Maven artifacts to GitHub Packages from tags named
-`vX.Y.Z`.
+Watermelon Audio publica artefactos Maven en GitHub Packages a partir de tags `vX.Y.Z`.
 
-## Source of truth
+## La fuente de la versión
 
-The library version lives in `gradle.properties`:
+La versión de la librería vive en `gradle.properties`:
 
 ```properties
-version=1.3.1
+version=X.Y.Z
 ```
 
-`audio/build.gradle.kts` reads that value for the Maven artifact version and
-passes it to CMake so `wma_get_version()` reports the same value.
+`audio/build.gradle.kts` la lee para la versión del artefacto Maven y se la pasa a CMake, así
+`wma_get_version()` devuelve lo mismo.
 
-## Cutting a release — three deliberate manual steps
+## Cortar una versión: gestos manuales a propósito
 
-Since 2026-08-25 **none of these steps happen on their own.** `Release Please` used to run on
-every push to `master`, so any merge — a one-line `fix:` included — opened or updated a
-release PR and dragged a full CI run behind it. That produced noise, not releases: a new
-version for every patch, and release PRs nobody had decided to cut.
+```mermaid
+sequenceDiagram
+  actor M as Mantenedor
+  participant RP as Release Please
+  participant GH as master / tags
+  participant P as Publish
+  participant R as GitHub Packages
+  M->>RP: primer disparo (desde master)
+  RP->>GH: abre o actualiza el PR de release
+  M->>GH: atesta en la rama del PR, pushea, espera el CI
+  M->>GH: mergea el PR de release
+  M->>RP: segundo disparo
+  RP->>RP: verificar: ¿S está probado para un release?
+  RP->>GH: cortar: tag vX.Y.Z sobre S
+  M->>P: dispara Publish a mano sobre el tag
+  P->>P: verificar: lo mismo, sobre el tag
+  P->>R: 4 publicaciones
+  M->>R: verifica los 4 artefactos (ver abajo)
+```
 
-1. Merge feature and fix commits to `master` using Conventional Commit prefixes
-   when possible: `feat:`, `fix:`, `perf:`, `build:`, `docs:`, `chore:`.
-2. **When you decide to cut a version**, trigger the `Release Please` workflow by hand
-   (`workflow_dispatch`). It reads every conventional commit since the last tag, so
-   nothing is lost by waiting — you only choose *when* to look at it.
-3. Review the release PR it opens:
-   - `CHANGELOG.md`
-   - `.release-please-manifest.json`
-   - `gradle.properties`
-4. Merge the release PR.
-5. **Trigger `Release Please` again.** This second dispatch is what creates the GitHub
-   release and the `vX.Y.Z` tag.
+Ningún paso ocurre solo: `Release Please` corre sólo a mano (`workflow_dispatch`) y sólo desde `master`.
+Si corriera en cada push, cualquier merge abriría un PR de release y arrastraría una corrida entera de CI.
 
-   > 🔴 This step is easy to miss and it was missed the first time (2026-08-25, v2.10.0).
-   > While the workflow ran `on: push`, merging the release PR *was itself* a push, so the
-   > same run that opened the PR later tagged it — the tag looked like a consequence of the
-   > merge. With a manual trigger nothing observes that merge, so `gradle.properties` says
-   > the new version and **no tag exists**. Release Please is idempotent: running it against
-   > an already-merged release PR just creates the release and tag.
+1. Mergear a `master` con prefijos de Conventional Commits (`feat:`, `fix:`, `perf:`, `build:`,
+   `docs:`, `chore:`). Qué tipo llega al CHANGELOG público: `CLAUDE.md` §Commits.
+2. **Cuando decidas cortar una versión**, disparar `Release Please` desde `master`. El job `verificar`
+   (sólo lectura) busca el PR mergeado con la label `autorelease: pending`: si no hay ninguno, no hay corte
+   y el workflow sólo abre o actualiza el PR de release (`CHANGELOG.md`, `.release-please-manifest.json`,
+   `gradle.properties`). Con más de uno se niega.
+3. **Atestar el PR de release.** El PR cambia archivos que mueven los digests, así que su rama no trae
+   prueba. En un worktree de su rama:
+   ```bash
+   git fetch origin
+   git worktree add ../release-pr origin/release-please--branches--master
+   cd ../release-pr
+   cp <repo principal>/local.properties .   # un worktree nuevo no la trae
+   WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend
+   git add .github/local-gate.json
+   git commit -m "ci: atestacion del PR de release"
+   git push origin HEAD:release-please--branches--master
+   ```
+   Sin el `.sf3`, `cpp-tests-macos` se atesta pero para un release **no vale** (lo que depende de él no se
+   probó). Después de pushear se espera el CI del PR: su `gate-final` agrega al resumen qué dice «probada
+   para un release» sobre el árbol del PR (esa sección es informativa), pero `gate-final` sí bloquea: sin atestación
+   vigente de `ios` (no corre en el runner de un PR) el PR de release no se puede mergear.
 
-6. **Publish as a third explicit gesture**: trigger the `Publish` workflow against that
-   tag.
+   > Si `Release Please` reescribe la rama del PR (otro merge a `master` y un nuevo disparo), el commit de
+   > atestación se pierde. Se repite el paso: re-atestar la rama nueva. Mergear sin eso no sirve con `gate-final`
+   > requerido (el PR de release no admite pendientes).
+4. Mergear el PR de release.
+5. **Disparar `Release Please` otra vez.** `verificar` toma el merge commit del PR como S, espera los jobs
+   del run `push` del CI sobre S (`scripts/wait-for-ci.sh`) y corre `gate-attestation.py probada` sobre S. Si
+   las ocho celdas están probadas, `cortar` crea el tag `vX.Y.Z` (release-please con
+   `skip-github-pull-request`), comprueba que apunta a S (`tag-apunta`) y recién entonces actualiza el PR
+   (`skip-github-release`).
 
-### What the split had to preserve
+   > 🔴 Este paso es fácil de olvidar (se olvidó en v2.10.0, 2026-08-25): con disparo manual nada observa el
+   > merge del PR de release, así que `gradle.properties` dice la versión nueva y **no existe el tag**.
+   > Es idempotente: sobre un PR ya mergeado sólo crea el release y el tag.
 
-The old automatic publish job was the only one that waited for the CI of that exact
-commit to go green (`scripts/wait-for-ci.sh`), fail-closed: no green CI, no publish. The
-`Publish` workflow deliberately did *not* wait, because it was the emergency override —
-that is how v1.8.0 was rescued.
+6. **Publicar.** `Publish` **se dispara a mano sobre el tag** (`gh workflow run publish.yml --ref vX.Y.Z`, o
+   desde la UI de Actions): el tag lo crea release-please con el `GITHUB_TOKEN` y GitHub no encadena
+   workflows, así que ese push no dispara nada. El trigger `push: tags` sólo cubre un tag empujado por una
+   persona. El job `verificar` (sólo lectura) se niega si el ref no es un tag, espera los jobs del CI de ese commit y
+   corre `probada` y `tag-apunta`. `publish` depende de él y hace checkout del sha verificado. El job
+   `registrar` anota el deploy en ops con la misma semántica de siempre, también si `verificar` falla.
+   No hay input para saltear la espera: un rescate también pasa por `verificar`.
 
-Moving publication would have dropped that guarantee silently, so `Publish` now waits by
-default and exposes a `saltear_espera_ci` input for a genuine rescue. **The safe path is
-the default; the shortcut has to be asked for.** Either way the job still fails before
-building if the tag version does not match `gradle.properties`.
+### Qué exige «probada para un release»
+
+Una sola función (`probada_para_release` en `scripts/gate-attestation.py`) decide para el corte, el
+publish, el `gate-final` del PR y `--estado`. Pide las **ocho** celdas:
+
+- **Las cuatro de Linux** (`lints`, `cpp-tests`, `cpp-tests-asan`, `cpp-tests-tsan`): su job en el run `push`
+  del CI de S tiene que terminar en `success`. No se atestan.
+- **Las cuatro locales** (`build`, `ios`, `cpp-tests-macos`, `windows-cross`): una entrada vigente en la
+  atestación, leída del árbol de S, de `origin/master` o de la rama `atestacion/<S>` (vale la primera que la
+  pruebe, celda por celda). Que su job en el CI de S sea `success`, `skipped` o `cancelled` no suma ni resta;
+  `failure` (o cualquier otra conclusión) **bloquea** aunque esté atestada.
+- `cpp-tests-macos` sin el `.sf3` no vale. Los tests salteados por recurso ausente **no bloquean**, pero se
+  nombran en el motivo («N tests salteados por recurso ausente: no bloquean»).
+
+### Cuando el corte o el publish se niegan
+
+La negativa imprime, por celda, el motivo y los comandos exactos. Para una celda local sin atestar, la salida
+es una rama de atestación desde S:
+
+```bash
+git fetch origin
+git worktree add --detach ../atestacion-<S12> <S completo>
+cd ../atestacion-<S12>
+cp <repo principal>/local.properties .
+WMA_GENERALUSER_SF3=<ruta al .sf3> bash scripts/gate.sh --no-amend
+git add .github/local-gate.json          # sólo ese archivo
+git commit -m "ci: atestacion de <S12>"
+git push origin HEAD:refs/heads/atestacion/<S completo>
+```
+
+Después se vuelve a disparar (`gh workflow run release-please.yml`, o `gh workflow run publish.yml --ref
+<tag>`). La rama tiene que descender de S y diferir de él **sólo** en `.github/local-gate.json`; si no, es
+inválida y la negativa da el comando para borrarla (`git push origin --delete atestacion/<S>`).
+
+Si el `.github/local-gate.json` del árbol de S no se puede leer (marcas de conflicto, JSON roto), S no
+cambia: los comandos de la negativa lo sacan primero en un commit propio (`git rm` + commit `ci:`) para que
+`gate.sh` escriba uno nuevo, y la rama sigue difiriendo de S sólo en ese archivo. Si la ilegible es la de
+`origin/master`, se arregla en master, aparte (no impide atestar S: la negativa trae los comandos igual); si es la de
+la rama `atestacion/<S>`, se borra y se rehace con esos comandos.
+
+Para una celda de Linux que falló o se canceló la salida es relanzar el job en el run de S:
+`gh run rerun <run> --failed`; después, volver a disparar. Lo mismo vale para una celda de Linux `skipped` si
+algún job del run (por ejemplo `changes`, del que dependen) terminó en failure, cancelled o timed_out: quedó
+sin correr por la dependencia y `--failed` relanza el fallido con sus dependientes. Si ningún job falló, una
+celda `skipped` o ausente no la corrió el CI de ese commit y relanzar el run no la hace correr (el skip viene
+del filtro `changes`): la salida es un commit nuevo, otra versión. `--failed` sólo lo acepta GitHub con el run
+terminado: con el run en curso se espera, o se cancela (`gh run cancel <run>`) y se relanza después. Si la
+espera vence (techo de 45 min, `WAIT_CEILING_SECONDS`), lo mismo.
+
+Un commit sin el gate por celda (anterior a REQ-074) no tiene salida: hay que cortar otra versión.
+
+**Un tag a mano sobre un commit anterior** usa el `publish.yml` **de ese commit**: el viejo, con su input
+`saltear_espera_ci` y sin `verificar`. Nada de lo de arriba se le aplica.
+
+### Lo que la separación tenía que conservar
+
+La garantía es que no se publica sin CI verde de ese commit exacto. Hoy la espera y la prueba de las ocho
+celdas son del job `verificar`, fail-closed, y `publish` no arranca sin él. `tag-apunta` falla si el tag no
+apunta al commit verificado o no es `v` más la `version=` de `gradle.properties` de ese commit.
 
 ## Verificar el release CONTRA EL REGISTRO
 
@@ -72,7 +159,7 @@ cuatro sesiones —y anotado como tal en este repo— hasta que se preguntó de 
 credencial se estaba hablando.
 
 El que sirve es el **PAT que ya usás para consumir Packages** (ver
-`CONTRIBUTING.md` §Credentials). En esta máquina, hoy, está en
+`CONTRIBUTING.md` §Credenciales). En esta máquina, hoy, está en
 `NoisyPad/local.properties` como `gpr.key`, con scopes `repo, workflow,
 write:packages` — alcanza para listar. Para encontrarlo sin imprimirlo:
 
@@ -118,25 +205,25 @@ consumidor iOS sin nada, con el release y el changelog diciendo que salió.
 
 **2.0.2 fue el primero verificado así** (2026-08-13): presente en los cuatro.
 
-## Manual publish checks
+## Chequeos para una publicación manual
 
-Use these before publishing a local or emergency release:
+Antes de publicar un release local o de emergencia:
 
 ```bash
 ./gradlew :audio:assembleRelease
 ./gradlew :audio:publishToMavenLocal
 ```
 
-For an emergency tag, update `gradle.properties`, commit it, then tag the exact
-same version:
+Para un tag de emergencia: actualizar `gradle.properties`, commitearlo y taguear exactamente
+esa versión:
 
 ```bash
-git tag v1.3.1
-git push origin v1.3.1
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-If the tag already exists but the package was not published, run the `Publish`
-workflow manually from GitHub Actions and choose the existing tag ref.
+Si el tag ya existe pero el paquete no se publicó, correr `Publish` a mano desde GitHub Actions
+eligiendo ese tag (pasa por `verificar`: ver «Cuando el corte o el publish se niegan»).
 
-Avoid passing `-Pversion=...` for releases. It can make the artifact version
-different from the checked-in version metadata.
+No pasar `-Pversion=...` en un release: el artefacto puede quedar con una versión distinta de la
+que está versionada.

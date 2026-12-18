@@ -1,5 +1,8 @@
 # USB Audio Backend — Auditoría, propuesta y roadmap
 
+> [!NOTE]
+> **Histórico — congelado.** Programa del driver USB (abr–jul 2026). Último cambio: 2026-05-04. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Proyecto:** `watermelon-audio` (Watermelon Studios)
 **Versión del documento:** 1.2 — 2026-04-30
 **Estado de la etapa 1:** MERGED en v1.2.2. Los tres defectos críticos originales (sample rate negotiation, feedback endpoint UAC1, DSP thread polling) están corregidos. La validación hardware reveló 5 bugs adicionales (3 regresiones de stage 1 + 2 pre-existentes) todos resueltos en v1.1.1–v1.2.2. Ver `stage_01_foundations.md` para detalles.

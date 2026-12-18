@@ -191,7 +191,7 @@ arbol de 2.23.0 (un ejecutable `golden_gen` como `sf_render_preset`), no contra 
   ids no se reusan. Cada slot tiene su mutex. `process` copia a un scratch, procesa y copia de vuelta.
 - **Arrays de espacio y master** se leen completos a la pila: nulo o de otro largo => `PARAMETER_OUT_OF_RANGE`. El
   perfil entra como `jint` y se valida **antes** de convertirlo al enum.
-- **Kotlin** (`audio/api`, commonMain): `ISongMixBridge` (lo implementan `AudioNativeBridge` y `OfflineRenderer`),
+- **Kotlin** (`api/` de commonMain): `ISongMixBridge` (lo implementan `AudioNativeBridge` y `OfflineRenderer`),
   `IOfflineTapRenderer` (solo `OfflineRenderer`), `IMasterProcessor` y los tipos `SongSpace`, `MasterParams`,
   `OutputProfile`. `MasterProcessor` (jvmSharedMain, `AutoCloseable`). **No** se inflaron `ISongBridge` ni
   `ILooperBridge`; iOS no las implementa en v1. Cerrado el dueno: `EngineNotInitialized` sin cruzar.

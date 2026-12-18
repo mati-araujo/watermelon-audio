@@ -1,5 +1,8 @@
 # Fase 2 — Ajuste fino: jitter budget adaptativo, timing por dirección y persistencia
 
+> [!NOTE]
+> **Histórico — congelado.** Programa de latencia USB (jun 2026). Último cambio: 2026-06-12. Rutas, conteos y estados de acá pueden no existir más: no es fuente de verdad (lo es el código, los gates y las specs). Mapa: [docs/README.md](../README.md).
+
 **Objetivo:** round-trip ~6–9 ms estable por dispositivo. La latencia deja de ser un número fijo elegido a mano y pasa a converger automáticamente al mínimo que cada combinación dispositivo+teléfono sostiene sin xruns, recordándolo entre sesiones.
 
 **Hallazgos cubiertos:** L5, L6 + endurecimiento de la Fase 1.

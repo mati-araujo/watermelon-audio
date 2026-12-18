@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 #include "../platform/Logger.h"
@@ -32,6 +33,13 @@
 struct ActiveFont {
     tsf* sf = nullptr;
     wma::sfmod::ModulatorTable modulators;
+    /**
+     * MINI-066 — la identidad del font para quien lo consume, en lugar de su dirección. La estampa
+     * [SoundFontManager::publishAndRetire] (con `mLoadMutex`, antes del `exchange`) y no se escribe nunca después de
+     * publicado; ningún font publicado tiene 0. Monotónica por manager: un número que no se reusa no tiene ABA, y el
+     * `tsf*` sí — un `tsf` nuevo puede caer en la dirección de uno ya liberado. Se lee bajo el hazard, como `sf`.
+     */
+    uint64_t generation = 0;
 };
 
 /**
@@ -49,7 +57,9 @@ struct ActiveFont {
  *   - cleanupPending(): JNI thread after audio is paused
  */
 class SoundFontManager {
-    friend struct SoundFontManagerTestAccess;  // el test de parseFont (privado), sin API publica nueva
+    // Sin API publica nueva: el test de parseFont (privado) y, en MINI-066, la lectura de la generacion (D8) y el ABA
+    // simulado (D3), que publica por publishAndRetire. Vive en core/tests/support/SoundFontManagerTestAccess.h.
+    friend struct SoundFontManagerTestAccess;
 
 public:
     /**
@@ -65,6 +75,15 @@ public:
         int bank = -1;     // SF2 bank (128 = GM percussion kit)
         int program = -1;  // GM program number (0-127)
     };
+
+    /**
+     * MINI-064 (D6): lo que todo `tsf` que este manager publica trae YA reservado, en el hilo de control. Con las dos
+     * cosas reservadas, el render no reserva memoria de tsf, tampoco en el primer bloque despues de un swap:
+     * `tsf_note_on` no crece las voces (`maxVoiceNum` != 0) y `tsf_channel_*` sobre un canal < `kReservedChannels`
+     * no pasa por el malloc/realloc de `tsf_channel_init`. `SoundFontEngine` ata sus `MAX_TOUCHES` a la segunda.
+     */
+    static constexpr int kReservedVoices = 64;
+    static constexpr int kReservedChannels = 16;
 
     SoundFontManager() = default;
 
@@ -366,8 +385,8 @@ public:
             return false;
         }
         tsf_set_output(reRated, TSF_STEREO_INTERLEAVED, sampleRate, 0.0f);
-        if (!tsf_set_max_voices(reRated, 64)) {
-            SFM_LOGE("[SF8] setOutputSampleRate: tsf_set_max_voices fallo");
+        if (!reserveAudioState(reRated)) {
+            SFM_LOGE("[SF8] setOutputSampleRate: no se pudieron reservar voces o canales");
             tsf_close(reRated);
             return false;
         }
@@ -463,15 +482,47 @@ private:
             sf = tsf_load_memory(data, static_cast<int>(size));
         }
         if (!sf) return nullptr;
-        ActiveFont* font = new ActiveFont{sf, {}};
-        font->modulators.buildFromFontBytes(data, size);
+        // REQ-048 S5, D13: el lector y la tabla de moduladores tienen presupuesto (copiados, trabajo de `resolve` y lo que
+        // queda de T). Si se pasa, la carga se rechaza y el font anterior sigue activo; ningún `bad_alloc` sale de acá.
+        ActiveFont* font = nullptr;
+        try {
+            font = new ActiveFont{sf, {}};
+            if (!font->modulators.buildFromFontBytes(data, size, tsf_ext_load_headroom(sf)) &&
+                font->modulators.rejectedForBudget()) {
+                delete font;
+                tsf_close(sf);
+                return nullptr;
+            }
+        } catch (const std::bad_alloc&) {
+            delete font;
+            tsf_close(sf);
+            return nullptr;
+        }
         return font;
+    }
+
+    /**
+     * MINI-064 (D6): reserva las voces y DESPUES los canales (el orden es contrato: los tests numeran las reservas de
+     * tsf de la carga en ese orden). Los canales salen en una sola reserva: `tsf_channel_init` inicializa todos hasta el
+     * pedido. El preset 0 no importa: `SoundFontEngine` reconfigura los canales en el primer render, ahora sin reservar.
+     * Hilo de control, antes de publicar.
+     */
+    static bool reserveAudioState(tsf* sf) {
+        if (!tsf_set_max_voices(sf, kReservedVoices)) return false;
+        return tsf_channel_set_presetindex(sf, kReservedChannels - 1, 0) != 0;
     }
 
     bool configurAndSwap(ActiveFont* font, int32_t sampleRate, size_t fileSize) {
         tsf* newSF = font->sf;
         tsf_set_output(newSF, TSF_STEREO_INTERLEAVED, sampleRate, 0.0f);
-        tsf_set_max_voices(newSF, 64);
+        // MINI-064 (D1): un font sin sus voces y sus canales no se publica. Se libera aca, antes de tocar el cache, la
+        // tasa o el activo: el font anterior sigue sonando, como en cualquier otro fallo de carga (R-API-71).
+        if (!reserveAudioState(newSF)) {
+            SFM_LOGE("[SF8] Load: no se pudieron reservar voces o canales; el font anterior sigue");
+            delete font;
+            tsf_close(newSF);
+            return false;
+        }
 
         int presetCount = tsf_get_presetcount(newSF);
         SFM_LOGI("[SF8] Loaded SF2 (%zu bytes, %d presets, sr=%d)",
@@ -513,8 +564,12 @@ private:
      * `cleanupPending()` desde el hilo de control.
      *
      * Llamar SIEMPRE con [mLoadMutex] tomado.
+     *
+     * MINI-066: es el único lugar que estampa [ActiveFont::generation], antes del `exchange`, que la publica junto
+     * con el resto del font.
      */
     void publishAndRetire(ActiveFont* newFont) {
+        if (newFont) newFont->generation = ++mLastGeneration;
         // seq_cst y no release: es la mitad escritora del hazard pointer. Ver
         // [acquireActiveFont] para por qué acquire/release no alcanza.
         ActiveFont* old = mActiveSF.exchange(newFont, std::memory_order_seq_cst);
@@ -595,4 +650,6 @@ private:
     // to copy/inspect; the pointed-to vector is never mutated in place.
     std::shared_ptr<const std::vector<PresetInfo>> mPresetCache;
     int32_t mSampleRate = 48000;
+    // MINI-066: la última [ActiveFont::generation] estampada. Sólo bajo [mLoadMutex]; 64 bits no dan la vuelta.
+    uint64_t mLastGeneration = 0;
 };
