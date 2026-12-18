@@ -63,8 +63,10 @@ class ErrorPropio(Exception):
 
 
 def sanear(valor, largo=LARGO_TEXTO, permitidos=PERMITIDOS):
-    """Una línea sin nada activo (tabla, HTML, markdown, enlaces, menciones, comandos de workflow).
-    Lista blanca: letras, dígitos y unos signos; el resto es «?», también los controles y surrogates."""
+    """Una línea sin tabla, HTML, markdown, menciones ni comandos de workflow.
+    Lista blanca: letras, dígitos y unos signos; el resto es «?», también los controles y surrogates.
+    No es a prueba de enlaces: `:` cae, así que `https://` no queda como esquema, pero un `www.dominio` pasa y GitHub
+    puede autolinkearlo."""
     if isinstance(valor, bytes):
         valor = valor.decode("utf-8", "replace")
     elif not isinstance(valor, str):
