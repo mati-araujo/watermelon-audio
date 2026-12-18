@@ -251,11 +251,11 @@ archivo que olvidar. Sobre-cubrir cuesta re-correr un gate que ibas a correr igu
 
 Los hashes salen del **índice de git** (`git ls-files -s`), no de leer el disco: es exactamente
 el contenido que el CI va a checkoutear, y no depende de que el runner tenga `sha256sum` o
-`shasum`. Implementación única en `scripts/gate-digest.py`, usada por el emisor y por el
+`shasum`. Implementación única en `scripts/gate-attestation.py` (un digest por celda desde REQ-074 S5), usada por el emisor y por el
 verificador — si hubiera dos, el día que diverjan el CI acepta una atestación que no
 corresponde y nadie se entera.
 
-**Propiedad que sale gratis:** como `gate-digest.py` y `verify-attestation.sh` están *dentro*
+**Propiedad que sale gratis:** como `gate-attestation.py` está *dentro*
 de los 685, cambiar el algoritmo del digest invalida automáticamente toda atestación vieja.
 No hace falta versionar el formato a mano.
 
