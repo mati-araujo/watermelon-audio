@@ -65,8 +65,10 @@ su tipo como entrada del CHANGELOG público (`docs/dev/commits-y-changelog.md`).
 
 ## Comandos
 
-`[gate]` = lo corre `bash scripts/gate.sh`, que si da verde atesta y el CI del PR saltea `ios`, `build` y
-`cpp-tests-macos` (en push a master corre todo). `--only <gate>` itera sin atestar; `--with-sanitizers` suma
+`[gate]` = lo corre `bash scripts/gate.sh`, que si da verde atesta **por celda** (`build`, `ios`, `cpp-tests-macos`,
+`windows-cross`). En un PR, `changes` corre sólo las celdas que el filtro afecta y, con la atestación de una celda
+vigente, el CI no la repite; en push a master corre lo afectado, con base por celda, y la atestación no cuenta
+(`docs/ci/local_first.md` §7). `gate-final` decide. `--only <gate>` itera sin atestar; `--with-sanitizers` suma
 ASan/UBSan, tampoco atesta. Los jobs de ubuntu (`cpp-tests`, `-asan`, `-tsan`) nunca se atestan: **el TSan de Linux es la única
 autoridad sobre carreras** (`docs/ci/local_first.md`).
 
@@ -75,7 +77,7 @@ autoridad sobre carreras** (`docs/ci/local_first.md`).
 ./gradlew :audio:testDebugUnitTest       # [gate] commonTest JVM + arnés JNI
 ./gradlew :audio:iosSimulatorArm64Test   # [gate] (Xcode con first-launch hecho)
 ./gradlew :audio:compileKotlinIosArm64   # Kotlin para iOS, por target
-./gradlew :audio:compileIosMainKotlinMetadata  # si tocás iosMain: ni gate ni CI lo compilan
+./gradlew :audio:compileIosMainKotlinMetadata  # [gate] si tocás iosMain (paso de `ios` en gate.sh y en ci.yml)
 bash scripts/run-cpp-tests.sh            # [gate] suite C++ de host (sanitizers: cpp/CLAUDE.md)
 bash scripts/build-ios.sh                # [gate] libwatermelon_audio.a, ambos slices + link
 bash scripts/build-harness.sh            # [gate] :harness Android + iOS + arranque de la app
