@@ -37,7 +37,7 @@
 # "check:<archivo>", "xcrun simctl <subcomando>", "affected-gates:auditar", "affected-gates:trazar" (con "rc:4", la traza
 # perdida: el comando salió 0 y no se escribe la traza) y "xcodebuild".
 #
-# Los scripts del clon que NO son caros (gate-digest.py, y build-harness.sh en su propio test) son
+# Los scripts del clon que NO son caros (gate-attestation.py, y build-harness.sh en su propio test) son
 # los reales. `scripts/affected-gates.py` queda envuelto: --auditar y --trazar son del stub (las
 # partes caras: ninja, Gradle, sandbox-exec) y todo lo demás va al real, que queda en
 # scripts/affected-gates-real.py. El corredor de mutantes apunta GATE_STUBS_FUENTE a una copia
@@ -454,17 +454,9 @@ def _guardar(ruta, dato):
 
 
 def documento_de_partida(clon):
-    """El documento con que parten los casos: el de HEAD sin entradas por celda (el esquema viejo), o, si HEAD no trae
-    atestación (una rama cortada antes de que existiera), uno sembrado con los campos viejos de una corrida completa."""
-    ruta = os.path.join(clon, ".github/local-gate.json")
-    if os.path.exists(ruta):
-        doc = _json(ruta)
-        doc.pop("celdas", None)
-        return doc
-    pins = {k: v for k, v in _json(os.path.join(clon, ".github/toolchain-pins.json")).items() if not k.startswith("_")}
-    return {"_comment": "semilla del test", "schema": 1, "digest": "0" * 64,
-            "gates": {c: {"status": "pass", "seconds": 1} for c in ("cpp-tests-macos", "ios", "build", "windows-cross")},
-            "versions": pins, "total_seconds": 4, "created_utc": "2026-01-01T00:00:00Z", "head": "0" * 40}
+    """El documento con que parten los casos: `schema: 2` sin entradas por celda, tenga o no HEAD atestación (D98: un archivo
+    en el esquema viejo no aporta entradas, así que da igual de qué esquema venga el HEAD del clon)."""
+    return {"schema": 2, "celdas": {}}
 
 
 def clonar(origen, clon):
@@ -507,8 +499,8 @@ def base():
         if nombre.startswith("check-") and nombre.endswith((".py", ".sh")):
             plantilla = STUB_SH if nombre.endswith(".sh") else STUB_PY
             _escribir(os.path.join(clon, "scripts", nombre), plantilla % ("check:" + nombre))
-    # Los casos parten de un documento sin entradas por celda (el esquema viejo): el que gate.sh enmienda en una rama
-    # real ya las trae, y entonces «no hay entrada que borrar» y «los campos viejos quedan como estaban» no se podrían probar.
+    # Los casos parten de un documento sin entradas por celda: el que gate.sh enmienda en una rama real ya las trae,
+    # y entonces «no hay entrada que borrar» no se podría probar.
     _escribir(os.path.join(clon, ".github/local-gate.json"),
               json.dumps(documento_de_partida(clon), indent=2, ensure_ascii=False) + "\n", 0o644)
     git("add", "-A", cwd=clon)
@@ -836,7 +828,7 @@ class TestCorridaVerde(Base):
         self.assertNotIn("SIN atestacion", self.r.salida)
         self.assertNotEqual(self.head0, self.c.head(), "no commiteó la atestación")
         doc = _json(os.path.join(self.c.raiz, ".github/local-gate.json"))
-        self.assertEqual(sorted(CELDAS), sorted(doc["gates"]))
+        self.assertEqual(["schema", "celdas"], list(doc))
 
     def test_simulador_propio_en_verde_AC_074_12(self):
         self.verificar_aislamiento(self.c)
@@ -895,7 +887,8 @@ class TestCorridaVerde(Base):
         macos = doc["celdas"]["cpp-tests-macos"]
         self.assertEqual((5, 0, 0, None), (macos["tests"], macos["salteados_por_recurso"], macos["salteados_otros"], macos["sf3"]))
         self.assertEqual(["atestada"] * 4, [palabras(self.r.salida)[c] for c in CELDAS])
-        self.assertIn("campos viejos: escritos", self.r.salida)
+        self.assertEqual(2, _json(os.path.join(self.c.raiz, ".github/local-gate.json"))["schema"])
+        self.assertNotIn("campos viejos", self.r.salida)
 
     def c_digest(self, celda):
         p = subprocess.run([sys.executable, "scripts/gate-attestation.py", "digest", celda], cwd=self.c.raiz,
@@ -906,14 +899,6 @@ class TestCorridaVerde(Base):
         texto = self.c.texto_doc()
         for ajeno in (self.c.dir, os.path.expanduser("~"), os.environ.get("USER", "\0")):
             self.assertNotIn(ajeno, texto)
-
-    def test_el_verificador_viejo_acepta_la_corrida_completa_AC_074_4(self):
-        for gate in ("ios", "build", "cpp-tests-macos"):
-            salida = os.path.join(self.c.dir, "out-" + gate)
-            open(salida, "w").close()
-            p = subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=self.c.raiz, capture_output=True, text=True,
-                               env=dict(os.environ, GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME="pull_request"))
-            self.assertIn("valid=true", _leer(salida), p.stdout)
 
     def test_la_atestacion_de_cada_celda_esta_vigente_AC_074_5(self):
         for celda in CELDAS:
@@ -1386,38 +1371,18 @@ def palabras(salida):
     return res
 
 
-def sin_celdas(texto):
-    """El documento sin su bloque por celda, serializado como lo escribe el gate: lo que vale en el esquema viejo."""
-    d = json.loads(texto)
-    d.pop("celdas", None)
-    return json.dumps(d, indent=2, ensure_ascii=False) + "\n"
+def vigente(c, celda, donde=None):
+    """Lo que dice `gate-attestation.py verificar` (el del CI) de `celda` sobre el documento del disco; con `donde`, en ese clon."""
+    p = subprocess.run([sys.executable, "-I", "scripts/gate-attestation.py", "verificar", celda], cwd=donde or c.raiz,
+                       capture_output=True, text=True)
+    return p.returncode == 0
 
 
-def sin_gate(texto, celda):
-    """`sin_celdas` y además sin `gates[celda]`: lo que D53 quita de los campos viejos cuando `celda` da rojo."""
-    d = json.loads(texto)
-    del d["gates"][celda]
-    return sin_celdas(json.dumps(d))
-
-
-def valido_para_el_ci(c, gate):
-    """Lo que el verificador del CI (el real) dice de `gate` sobre el documento de ahora, en un pull_request."""
-    salida = os.path.join(c.dir, "out-%s-%d" % (gate, len(os.listdir(c.dir))))
-    open(salida, "w").close()
-    subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=c.raiz, capture_output=True, text=True,
-                   env=dict(os.environ, GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME="pull_request"))
-    return "valid=true" in _leer(salida)
-
-
-def valido_en_head(c, gate):
+def vigente_en_head(c, celda):
     """Lo mismo, pero sobre el HEAD COMMITEADO y no sobre el disco: lo que el CI ve de un PR si el archivo quedó sin commitear."""
-    destino = os.path.join(c.dir, "head-%s-%d" % (gate, len(os.listdir(c.dir))))
+    destino = os.path.join(c.dir, "head-%s-%d" % (celda, len(os.listdir(c.dir))))
     subprocess.run(["git", "clone", "-q", c.raiz, destino], check=True, capture_output=True)
-    salida = destino + ".out"
-    open(salida, "w").close()
-    subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=destino, capture_output=True, text=True,
-                   env=dict(os.environ, GITHUB_OUTPUT=salida, GITHUB_EVENT_NAME="pull_request"))
-    return "valid=true" in _leer(salida)
+    return vigente(c, celda, destino)
 
 
 class BaseAtestacion(Base):
@@ -1446,7 +1411,7 @@ CPP_SIN_IOS = {"audio/src/main/cpp/core/tests/test_nuevo_afectados.cpp": "int te
 class TestAfectados(BaseAtestacion):
     def test_una_rama_que_solo_toca_harness_corre_guardrails_build_e_ios_AC_074_4(self):
         c = self.rama(HARNESS_NUEVO)
-        antes, head0 = c.texto_doc(), c.head()
+        head0 = c.head()
         r = c.correr("--afectados")
         self.assertEqual(0, r.rc, r.salida[-3000:])
         self.assertEqual(["build", "ios"], self.celdas(c))
@@ -1459,7 +1424,7 @@ class TestAfectados(BaseAtestacion):
         self.assertEqual(1, len(c.creados()), "el simulador se crea porque ios corre")
         self.verificar_aislamiento(c)
         self.assertNotEqual(head0, c.head(), "no enmendó el commit")
-        self.assertEqual(antes, sin_celdas(c.texto_doc()), "una corrida parcial movió los campos viejos")
+        self.assertEqual(["schema", "celdas"], list(c.doc()), "el documento lleva algo más que schema y celdas")
 
     def test_el_simulador_se_crea_solo_si_ios_corre_AC_074_4(self):
         c = self.rama(CPP_SIN_IOS)
@@ -1520,21 +1485,21 @@ class TestAfectados(BaseAtestacion):
         self.assertEqual("roja", palabras(r.salida)["cpp-tests-macos"])
         self.assertTrue(c.llamadas("gradlew") and c.llamadas("windows-cross/check.py"), "las demás tienen que correr")
 
-    def test_una_roja_borra_su_entrada_previa_y_deja_los_campos_viejos_AC_074_4(self):
+    def test_una_roja_borra_su_entrada_previa_y_deja_las_otras_AC_074_4(self):
         c = self.rama(CPP_NUEVO)
         c.plan("run-cpp-tests.sh", "", "ok", "fail")
         self.assertEqual(0, c.correr().rc)
         self.assertEqual(["build", "cpp-tests-macos", "ios", "windows-cross"], self.celdas(c))
-        viejos = sin_celdas(c.texto_doc())
+        otras = {k: v for k, v in c.doc()["celdas"].items() if k != "cpp-tests-macos"}
         r = c.correr()
         self.assertNotEqual(0, r.rc)
         self.assertEqual(["build", "ios", "windows-cross"], self.celdas(c), "la roja conservó su entrada")
-        self.assertEqual(sin_gate(viejos, "cpp-tests-macos"), sin_celdas(c.texto_doc()),
-                         "una corrida roja movió los campos viejos más allá de gates[cpp-tests-macos] (D53)")
+        self.assertEqual(["schema", "celdas"], list(c.doc()))
+        self.assertEqual(otras.keys(), c.doc()["celdas"].keys())
 
-    def test_una_roja_quita_su_gate_viejo_y_el_CI_ya_no_la_da_por_probada_AC_074_4(self):
-        # AC-074.4 (D53). Bug: la celda roja borra su entrada nueva y deja `gates[celda]` en pass: el verificador del CI
-        # sigue diciendo VALIDA sobre un rojo conocido y el PR saltea el job. En la completa, en --afectados y en --only.
+    def test_una_roja_borra_su_entrada_y_el_CI_ya_no_la_da_por_probada_AC_074_4(self):
+        # AC-074.4 (D44). Bug: la celda roja deja su `pass` anterior en el archivo commiteado: `verificar` del CI sigue diciendo
+        # «vigente» sobre un rojo conocido y el PR saltea el job. En la completa, en --afectados y en --only.
         def completa_roja(c, celda):
             c.plan("run-cpp-tests.sh", "", "fail")
             return c.correr()
@@ -1557,25 +1522,17 @@ class TestAfectados(BaseAtestacion):
                 c = self.rama(CPP_NUEVO)
                 self.assertEqual(0, c.correr().rc)
                 for gate in ("ios", "build", "cpp-tests-macos"):
-                    self.assertTrue(valido_para_el_ci(c, gate), "el fixture parte de un documento que el CI acepta")
-                antes = c.doc()
+                    self.assertTrue(vigente(c, gate), "el fixture parte de un documento que el CI acepta")
                 r = correr(c, celda)
                 self.assertNotEqual(0, r.rc, r.salida[-3000:])
-                despues = c.doc()
-                self.assertNotIn(celda, despues["gates"])
-                esperado = dict(antes["gates"])
-                del esperado[celda]
-                self.assertEqual(esperado, despues["gates"], "quitó más que la celda roja")
-                self.assertEqual({k: antes[k] for k in antes if k not in ("gates", "celdas")},
-                                 {k: despues[k] for k in despues if k not in ("gates", "celdas")}, "movió otro campo viejo")
-                self.assertIn("Quito gates[%s] de los campos viejos" % celda, r.salida)
-                self.assertIn("el resto de los campos viejos queda intacto", r.salida)
+                self.assertNotIn(celda, c.doc()["celdas"])
+                self.assertEqual(["schema", "celdas"], list(c.doc()))
                 for gate in ("ios", "build", "cpp-tests-macos"):
-                    self.assertEqual(gate != celda, valido_para_el_ci(c, gate), "%s con %s roja (%s)" % (gate, celda, nombre))
+                    self.assertEqual(gate != celda, vigente(c, gate), "%s con %s roja (%s)" % (gate, celda, nombre))
 
-    def test_el_quito_de_gates_dice_que_el_CI_sigue_con_HEAD_si_el_archivo_quedo_sin_commitear_AC_074_4(self):
-        # AC-074.4 (D53). Bug: «el CI ya no da esa celda por probada» con el archivo sin commitear (--no-amend, --only):
-        # el CI lee el HEAD, donde `gates[celda]` sigue en pass, y el mensaje prometía lo contrario.
+    def test_el_borrado_de_una_roja_sin_commitear_no_llega_al_HEAD_AC_074_4(self):
+        # AC-074.4 (D44). Bug: `--no-amend` y `--only` dejan el archivo sin commitear: el CI lee el HEAD, donde la
+        # entrada sigue vigente; sólo la completa que enmienda la saca de lo que el CI ve.
         def completa(c):
             c.plan("run-cpp-tests.sh", "", "fail")
             return c.correr("--no-amend"), "cpp-tests-macos"
@@ -1594,50 +1551,17 @@ class TestAfectados(BaseAtestacion):
                 self.assertEqual(0, c.correr().rc)
                 r, celda = correr(c)
                 self.assertNotEqual(0, r.rc, r.salida[-3000:])
-                self.assertIn("Quito gates[%s] de los campos viejos" % celda, r.salida)
-                self.assertEqual(commiteado, "el CI ya no da esa celda por probada" in r.salida, r.salida[-1500:])
-                self.assertEqual(not commiteado, "sigue decidiendo con el de HEAD" in r.salida, r.salida[-1500:])
-                self.assertFalse(valido_para_el_ci(c, celda), "el disco ya no la prueba")
-                self.assertEqual(not commiteado, valido_en_head(c, celda), "lo que el CI ve en el HEAD commiteado de %s" % nombre)
+                self.assertFalse(vigente(c, celda), "el disco ya no la prueba")
+                self.assertEqual(not commiteado, vigente_en_head(c, celda), "lo que el CI ve en el HEAD commiteado de %s" % nombre)
 
-    def test_una_roja_con_el_digest_viejo_de_otro_contenido_no_quita_nada_AC_074_4(self):
-        # AC-074.4 (D53). Bug: quitar `gates[celda]` de una prueba que no es de este contenido, o decirlo igual.
-        c = self.rama(CPP_NUEVO)
-        self.assertEqual(0, c.correr().rc)
-        c.cambiar({"audio/src/main/cpp/core/otro_afectados.cpp": "int otro_afectados;\n"})
-        c.plan("gradlew", "iosSimulatorArm64Test", "fail")
-        antes = c.texto_doc()
-        r = c.correr("--only", "ios")
-        self.assertNotEqual(0, r.rc)
-        self.assertEqual(json.loads(antes)["gates"], c.doc()["gates"])
-        self.assertNotIn("Quito gates", r.salida)
-
-    def test_una_roja_sin_gate_viejo_que_quitar_no_reescribe_el_archivo_AC_074_4(self):
-        # AC-074.4 (D53). Bug: reescribir el documento (y ensuciar el árbol) cuando no había nada que quitar.
-        c = self.rama(CPP_NUEVO)
-        self.assertEqual(0, c.correr().rc)
-        doc = c.doc()
-        del doc["gates"]["ios"]
-        del doc["celdas"]["ios"]
-        c.escribir_doc(doc)
-        c.sh("git commit -qam 'sin ios'")
-        c.plan("gradlew", "iosSimulatorArm64Test", "fail")
-        texto, head = c.texto_doc(), c.head()
-        r = c.correr("--only", "ios")
-        self.assertNotEqual(0, r.rc)
-        self.assertEqual((texto, head), (c.texto_doc(), c.head()), "tocó el archivo")
-        self.sin_sucio(c)
-        self.assertNotIn("Quito gates", r.salida)
-
-    def test_guardrails_rojos_atestan_las_verdes_y_dejan_los_campos_viejos_AC_074_4(self):
+    def test_guardrails_rojos_atestan_las_verdes_AC_074_4(self):
         c = self.clon()
-        viejos = c.texto_doc()
         c.plan("check:check-rt-safety.py", "", "fail")
         r = c.correr()
         self.assertNotEqual(0, r.rc)
         self.assertIn("GATE ROJO", r.salida)
         self.assertEqual(["build", "cpp-tests-macos", "ios", "windows-cross"], self.celdas(c))
-        self.assertEqual(viejos, sin_celdas(c.texto_doc()), "guardrails rojos movieron los campos viejos")
+        self.assertEqual(["schema", "celdas"], list(c.doc()))
 
     def test_arbol_sucio_no_corre_nada_AC_074_4(self):
         c = self.rama(HARNESS_NUEVO)
@@ -1766,12 +1690,12 @@ class TestAfectados(BaseAtestacion):
         self.sin_sucio(c)
 
     def test_una_roja_sin_entrada_que_borrar_no_reescribe_el_archivo_AC_074_4(self):
-        # Atrapa: `doc["celdas"] = {}` escrito siempre: una corrida roja sin nada que borrar ni atestar dejaba el
-        # archivo modificado (un `"celdas": {}` de más) en --only y en --afectados (la completa atesta las celdas que dieron verde).
+        # Atrapa: reescribir (y ensuciar el árbol con) un documento idéntico cuando una corrida roja no tiene nada que borrar
+        # ni atestar, en --only y en --afectados (la completa atesta las celdas que dieron verde).
         for args in (("--only", "build"), ("--afectados",)):
             with self.subTest(args=args):
                 c = self.rama(HARNESS_NUEVO)
-                self.assertNotIn("celdas", c.doc(), "el fixture parte de un archivo sin `celdas`")
+                self.assertEqual({}, c.doc()["celdas"], "el fixture parte de un archivo sin entradas")
                 for gradle in ("testDebugUnitTest", "iosSimulatorArm64Test"):
                     c.plan("gradlew", gradle, "fail")
                 texto, head = c.texto_doc(), c.head()
@@ -1846,26 +1770,21 @@ class TestAfectados(BaseAtestacion):
 
 
 class TestCorridaCompleta(BaseAtestacion):
-    def test_completa_sin_una_herramienta_es_rc_1_y_deja_los_campos_viejos_AC_074_4(self):
+    def test_completa_sin_una_herramienta_es_rc_1_AC_074_4(self):
         c = self.clon()
         c.sin_herramienta("x86_64-w64-mingw32-g++")
-        viejos = c.texto_doc()
         r = c.correr()
         self.assertEqual(1, r.rc, r.salida[-3000:])
         self.assertEqual("no corrido: falta MinGW", palabras(r.salida)["windows-cross"])
         self.assertEqual(["build", "cpp-tests-macos", "ios"], self.celdas(c), "lo verde se atesta aunque falte una")
-        self.assertEqual(viejos, sin_celdas(c.texto_doc()))
         self.assertNotIn("GATE VERDE", r.salida)
 
-    def test_completa_con_pin_distinto_sale_0_atesta_lo_demas_y_no_toca_lo_viejo_AC_074_4(self):
+    def test_completa_con_pin_distinto_sale_0_y_atesta_lo_demas_AC_074_4(self):
         c = self.clon()
-        viejos = c.texto_doc()
         r = c.correr(env=c.env(**c.pins_con(mingw_w64_gcc="0.0.1")))
         self.assertEqual(0, r.rc, r.salida[-3000:])
         self.assertEqual(["build", "cpp-tests-macos", "ios"], self.celdas(c))
         self.assertTrue(palabras(r.salida)["windows-cross"].startswith("corrida sin atestar: pin propio distinto"), r.salida)
-        self.assertEqual(viejos, sin_celdas(c.texto_doc()))
-        self.assertRegex(r.salida, r"campos viejos: intactos")
 
     def test_la_completa_corre_las_cuatro_sin_mirar_la_vigencia_AC_074_4(self):
         c = self.clon()
@@ -1897,8 +1816,7 @@ class TestTrazaPerdida(BaseAtestacion):
         self.assertEqual(antes, c.doc().get("celdas", {}).get("cpp-tests-macos"), "tocó la entrada de la celda")
 
     def test_con_only_no_atesta_no_borra_la_entrada_y_sale_distinto_de_cero_AC_074_2(self):
-        # AC-074.2. Atrapa: tratar la traza perdida como una celda roja (`--only` borraría la entrada vigente y
-        # `gates[celda]`), o como verde (la atestaría).
+        # AC-074.2. Atrapa: tratar la traza perdida como una celda roja (`--only` borraría la entrada vigente), o como verde (la atestaría).
         c = self.clon()
         c.partir_de_master()
         c.cambiar(CPP_NUEVO)
@@ -1914,35 +1832,31 @@ class TestTrazaPerdida(BaseAtestacion):
         c = self.clon()
         c.partir_de_master()
         c.cambiar(CPP_NUEVO)
-        viejos = c.texto_doc()
         c.plan(*self.PERDIDA)
         r = c.correr("--afectados")
         self._verificar_sin_auditar(c, r, None)
         self.assertEqual(["build", "ios", "windows-cross"], self.celdas(c), "lo verde y auditado se atesta, la celda sin auditar no")
-        self.assertEqual(viejos, sin_celdas(c.texto_doc()), "movió los campos viejos")
+        self.assertEqual(["schema", "celdas"], list(c.doc()))
         self.assertEqual("atestada", palabras(r.salida)["build"])
 
-    def test_con_la_completa_sale_distinto_de_cero_y_no_mueve_los_campos_viejos_AC_074_2(self):
+    def test_con_la_completa_sale_distinto_de_cero_y_atesta_lo_demas_AC_074_2(self):
         c = self.clon()
-        viejos = c.texto_doc()
         c.plan(*self.PERDIDA)
         r = c.correr()
         self._verificar_sin_auditar(c, r, None)
         self.assertEqual(["build", "ios", "windows-cross"], self.celdas(c))
-        self.assertEqual(viejos, sin_celdas(c.texto_doc()))
 
-    def test_la_completa_conserva_la_entrada_y_el_gates_viejo_de_la_celda_AC_074_2(self):
-        # AC-074.2. Atrapa: que `registrar` reciba la celda sin auditar como roja: borraría su entrada vigente y su
-        # `gates[celda]` de los campos viejos (D53) por algo que no es un rojo.
+    def test_la_completa_conserva_la_entrada_de_la_celda_AC_074_2(self):
+        # AC-074.2. Atrapa: que `registrar` reciba la celda sin auditar como roja: borraría su entrada vigente por algo
+        # que no es un rojo.
         c = self.clon()
         self.assertEqual(0, c.correr().rc)
-        entrada, gates = c.doc()["celdas"]["cpp-tests-macos"], c.doc()["gates"]["cpp-tests-macos"]
+        entrada = c.doc()["celdas"]["cpp-tests-macos"]
         c.plan(*self.PERDIDA)
         r = c.correr()
         self.assertNotEqual(0, r.rc)
         self.assertIn("GATE SIN AUDITAR", r.salida)
         self.assertEqual(entrada, c.doc()["celdas"]["cpp-tests-macos"], "borró la entrada vigente de la celda")
-        self.assertEqual(gates, c.doc()["gates"]["cpp-tests-macos"], "quitó gates[celda] de los campos viejos")
         self.assertNotIn("borrada: cpp-tests-macos", r.salida)
 
     def test_un_rojo_de_los_guardrails_no_se_anota_dos_veces_si_despues_hay_una_celda_sin_auditar_AC_074_2(self):
@@ -2611,18 +2525,16 @@ class TestCierreDeRevision(BaseAtestacion):
         build = os.path.join(c.raiz, "audio/src/main/cpp/tests/build")
         self.assertEqual("", _leer(os.path.join(build, "Testing/Temporary/LastTest.log")), "el stub no reprodujo el pisado")
 
-    # ---- punto 3: cualquier rojo deja los campos viejos
-    def test_un_sanitizer_rojo_atesta_las_celdas_y_deja_los_campos_viejos_AC_074_4(self):
+    # ---- punto 3: un rojo de cualquier parte no frena lo verde
+    def test_un_sanitizer_rojo_atesta_las_celdas_AC_074_4(self):
         c = self.clon()
-        viejos = c.texto_doc()
         c.plan("run-cpp-tests.sh", "", "ok", "fail")
         r = c.correr("--with-sanitizers")
         self.assertNotEqual(0, r.rc)
         self.assertIn("GATE ROJO", r.salida)
         self.assertIn("sanitizers:asan-ubsan", r.salida)
         self.assertEqual(["build", "cpp-tests-macos", "ios", "windows-cross"], sorted(c.doc()["celdas"]), "las celdas verdes se atestan igual")
-        self.assertEqual(viejos, sin_celdas(c.texto_doc()), "un sanitizer rojo movió los campos viejos")
-        self.assertIn("campos viejos: intactos", r.salida)
+        self.assertEqual(["schema", "celdas"], list(c.doc()))
 
     # ---- punto 4: el simulador de un `create` interrumpido
     def _de_otro_gate(self, c):
@@ -2768,7 +2680,7 @@ class TestCierreDeRevision(BaseAtestacion):
     def test_un_commit_o_un_cambio_de_rama_mientras_registrar_trabaja_no_escribe_ni_con_no_amend_AC_074_4(self):
         # AC-074.4 (D52). Bug: HEAD y la rama se leían antes de `registrar`, que tarda: lo que otra sesión hacía en esa
         # ventana no era deriva y, con --no-amend (que no relee nada), la atestación se escribía igual. Y con deriva
-        # tampoco se imprimen las notas de `registrar` («campos viejos: escritos»): no se escribe nada.
+        # tampoco se imprimen las notas de `registrar` («atestada: …»): no se escribe nada.
         for comportamiento, motivo in (("commit-ajeno-previo", "HEAD cambio MIENTRAS corrian los gates"),
                                        ("rama-ajena-previa", "la rama de HEAD cambio MIENTRAS corrian los gates")):
             for modo in (("--no-amend",), ("--afectados", "--no-amend"), ("--only", "build")):
@@ -2788,7 +2700,7 @@ class TestCierreDeRevision(BaseAtestacion):
                         self.assertEqual("otra", c.sh("git symbolic-ref --short HEAD").stdout.strip())
                         nombres = c.sh("git show --name-only --format= HEAD").stdout.split()
                     self._no_toca_lo_ajeno(c, r, head, texto, motivo, nombres)
-                    self.assertNotIn("campos viejos:", r.salida, "imprimió las notas de `registrar` con deriva")
+                    self.assertNotIn("atestada: ", r.salida, "imprimió las notas de `registrar` con deriva")
                     self.assertNotIn("sin commitear", r.salida)
 
     def test_un_cambio_de_rama_antes_del_amend_es_rojo_sin_enmendar_y_lo_dice_AC_074_4(self):
@@ -3150,21 +3062,12 @@ class TestPartida(unittest.TestCase):
             _guardar(os.path.join(d, ".github/local-gate.json"), doc)
         return d
 
-    def test_un_HEAD_sin_atestacion_parte_de_una_sembrada_AC_074_4(self):
-        # AC-074.4. Bug: `_json()` sobre un archivo que no existe: la suite entera no arrancaba en una rama cortada
-        # antes de que existiera .github/local-gate.json.
-        doc = documento_de_partida(self.clon_con(None))
-        self.assertNotIn("celdas", doc)
-        self.assertEqual(sorted(doc["gates"]), sorted(CELDAS))
-        self.assertEqual(1, doc["schema"])
-
-    def test_con_y_sin_celdas_los_casos_parten_de_lo_mismo_AC_074_4(self):
-        # AC-074.4. Bug: que los casos dependan de si HEAD ya traía el bloque por celda.
+    def test_los_casos_parten_de_schema_2_sin_entradas_tenga_o_no_HEAD_atestacion_AC_074_4(self):
+        # AC-074.4. Bug: que los casos dependan de si HEAD trae una atestación (`_json()` sobre un archivo que no existe
+        # rompía la suite entera en una rama cortada antes de que existiera) o de qué esquema trae.
         viejo = {"schema": 1, "digest": "d" * 64, "gates": {"ios": {"status": "pass", "seconds": 3}}, "head": "e" * 40}
-        con = documento_de_partida(self.clon_con(dict(viejo, celdas={"ios": {"estado": "pass"}})))
-        sin = documento_de_partida(self.clon_con(viejo))
-        self.assertEqual(viejo, con)
-        self.assertEqual(viejo, sin)
+        for doc in (None, viejo, dict(viejo, celdas={"ios": {"estado": "pass"}}), {"schema": 2, "celdas": {"ios": {"estado": "pass"}}}):
+            self.assertEqual({"schema": 2, "celdas": {}}, documento_de_partida(self.clon_con(doc)))
 
     def test_la_base_queda_en_una_rama_aunque_el_repo_este_suelto_y_sin_ramas_AC_074_4(self):
         # AC-074.4. Bug: heredar el HEAD suelto del checkout del CI. Con una rama en el mismo commit `git clone` la

@@ -45,9 +45,7 @@
 #                    `entrypoint:` y afines) o en una clave `if:`/`group:`/`runs-on:`; adentro de un
 #                    escalar (un `run: |`) o en cualquier otro sitio cuenta como un `run:` y sólo admite
 #                    `github.event_name` y `github.sha` (lista blanca). Ninguna expresion en `shell:` ni
-#                    en `BASH_ENV`/`ENV` y afines, ni siquiera bajo `env:`. Unica excepcion declarada: el
-#                    paso `filter` del job `changes` de ci.yml, y sólo para tres expresiones exactas
-#                    (`github.event.pull_request.{base,head}.sha`, `github.event.before`).
+#                    en `BASH_ENV`/`ENV` y afines, ni siquiera bajo `env:`. Sin excepciones.
 #                    NO es un parser de YAML: es un recorrido por indentacion con una pila de claves
 #                    abiertas. Lo que no entiende es ROJO, no silencio: anclas, alias y `<<:` (un
 #                    `run: *c` ejecuta lo anclado), claves entrecomilladas, un `$`/`{` armado por
@@ -120,8 +118,6 @@ UNSAFE_WITH = frozenset({"script", "args", "entrypoint", "command", "commands", 
 EXEC_ENV = frozenset({"BASH_ENV", "ENV", "PROMPT_COMMAND", "PS4", "SHELLOPTS", "BASHOPTS", "LD_PRELOAD",
                       "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "NODE_OPTIONS",
                       "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"})
-# Lo unico que el paso `filter` interpola de mas: tres shas del evento.
-FILTER_EXPR = re.compile(r"\$\{\{\s*github\.event\.(?:pull_request\.(?:base|head)\.sha|before)\s*\}\}")
 # Saltos de linea que Python parte y YAML 1.2 no (o al reves): el recorrido y GitHub verian lineas distintas.
 LINE_BREAKS = re.compile("[\u2028\u2029\u0085\x0b\x0c\x1c\x1d\x1e]")
 # Un `$`/`{` que un escalar entrecomillado arma por escape o por continuacion de linea: `"$\x7b{{ ... }}"`.
@@ -132,7 +128,6 @@ YAML_QUOTED_KEY = re.compile(r"""^(["'])[^"']*\1\s*:(?:\s|$)""")
 YAML_ITEM = re.compile(r"(?:-\s+)+")
 YAML_KEY = re.compile(r"^([\w.-]+)[ \t]*:(?:\s+(.*))?$")
 YAML_COMMENT = re.compile(r"(^|\s)#.*$")
-ID_FILTER = re.compile(r"^(- )?id:\s*['\"]?filter['\"]?\s*(#.*)?$")
 
 SDK_PKG = re.compile(r"\b(ndk|cmake);[0-9]")
 NDK_VERSION_ASSIGN = re.compile(r"ndkVersion\s*(=|\()\s*\"")
@@ -528,21 +523,6 @@ def check_permissions(root, files, findings):
                                      f"y su checkout no lleva `persist-credentials: false`"))
 
 
-def filter_step(lines):
-    """Rango de lineas del paso `filter` del job `changes` (la unica excepcion declarada)."""
-    j = next((i for i, l in enumerate(lines) if JOBS_KEY.match(l)), None)
-    body = [i for i in range(j + 1, len(lines)) if lines[i].strip() and not lines[i].lstrip().startswith("#")] if j is not None else []
-    if not body:
-        return range(0)
-    ji = indent_of(lines[body[0]])
-    h = next((i for i in body if indent_of(lines[i]) == ji and re.match(r"changes:\s*(#.*)?$", lines[i].strip())), None)
-    if h is None:
-        return range(0)
-    end = next((i for i in body if i > h and indent_of(lines[i]) <= ji), len(lines))
-    k = next((i for i in range(h, end) if ID_FILTER.match(lines[i].strip())), None)
-    return range(*step_bounds(lines, k)) if k is not None else range(0)
-
-
 def check_ci(root, files, findings):
     """Todo workflow corre codigo que puede venir de un PR o de una rama: checkouts sin credenciales, sin
     pull_request_target y sin datos ajenos interpolados dentro de un `run:`. Cero workflows es rojo."""
@@ -572,8 +552,7 @@ def check_ci(root, files, findings):
                 if not any(NO_PERSIST.match(l) for l in step):
                     findings.append(("ci-persist-credentials", f"{rel}: el checkout del job `{job}` no "
                                      f"lleva `persist-credentials: false`"))
-        exempt = filter_step(lines) if rel == CI_WORKFLOW else range(0)
-        for n, motivo in ci_injections(lines, exempt):
+        for n, motivo in ci_injections(lines):
             findings.append(("ci-inyeccion", f"{rel}:{n + 1}: {motivo}"))
 
 
@@ -593,7 +572,7 @@ def unsupported_form(body, key, value):
     return None
 
 
-def ci_injections(lines, exempt):
+def ci_injections(lines):
     """(indice, motivo) de las lineas fuera de lo permitido: `${{` donde no va, o una forma que no se entiende.
     Una pila de claves abiertas (columna, clave, valor en su linea, escalar de bloque) dice si la linea esta
     dentro de un escalar: ahi todo es texto del run, salvo que el escalar sea el de un `if:`/`group:`."""
@@ -627,8 +606,6 @@ def ci_injections(lines, exempt):
             yield n, f"`${{{{` en `{key.group(1)}:`: ejecuta lo que la expresion arme, aun si es `github.sha`"
             continue
         resto = OK_EXPR.sub("", line)
-        if n in exempt:
-            resto = FILTER_EXPR.sub("", resto)
         if "${{" not in resto:
             continue
         if inside:
@@ -823,6 +800,9 @@ JOB_CHANGES = (
     "      - id: filter\n        run: |\n"
     "          BASE=\"${{ github.event.pull_request.base.sha }}\"\n"
     "          HEAD=\"${{ github.event.pull_request.head.sha }}\"\n")
+
+# Mismo paso, sin las dos líneas de pull_request: `before` es lo único que lo vuelve rojo.
+JOB_CHANGES_SIN_SHAS = JOB_CHANGES[:JOB_CHANGES.index("          BASE=")]
 
 
 def after_xcode(text):
@@ -1106,6 +1086,9 @@ CASES = [
         ".github/workflows/ci.yml", RUN_XCODE_IOS,
         RUN_XCODE_IOS + "      - id: filter\n        run: echo ${{ github.event.pull_request.title }}\n"),
      "ci-inyeccion"),
+    ("un paso id filter que interpola github.event.before en su run ya no es excepcion", mutate(
+        ".github/workflows/ci.yml", "jobs:\n",
+        "jobs:\n" + JOB_CHANGES_SIN_SHAS + "          ANTES=\"${{ github.event.before }}\"\n"), "ci-inyeccion"),
     ("un paso que no es filter dentro de changes no es la excepcion", mutate(
         ".github/workflows/ci.yml", "jobs:\n",
         "jobs:\n" + JOB_CHANGES.replace("id: filter", "id: otro")), "ci-inyeccion"),
@@ -1285,11 +1268,6 @@ GREEN_CASES = [
         ".github/workflows/ci.yml", RUN_XCODE_IOS,
         RUN_XCODE_IOS + "      - if: steps.attest.outputs.valid != 'true'\n        uses: ./local-action\n"
         "        with:\n          x: ${{ needs.changes.outputs.code }}\n")),
-    ("el paso filter del job changes es la excepcion declarada", mutate(
-        ".github/workflows/ci.yml", "jobs:\n", "jobs:\n" + JOB_CHANGES)),
-    ("el paso filter tolera una linea en blanco dentro de su run", mutate(
-        ".github/workflows/ci.yml", "jobs:\n",
-        "jobs:\n" + JOB_CHANGES.replace("          HEAD", "\n          HEAD"))),
     ("un if: de varias lineas es una expresion, no un shell", after_xcode(
         "      - if: >-\n          ${{ github.event_name == 'push' }}\n        run: echo hola\n")),
     ("expresiones en env, with: ref, if, outputs y concurrency, ninguna en un run", lambda f: [

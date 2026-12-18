@@ -37,17 +37,9 @@ PINS = ".github/toolchain-pins.json"
 FILTRO = "scripts/affected-gates.py"
 ESTE = "scripts/gate-attestation.py"
 ESTE_REAL = os.path.realpath(__file__)
-LEGADO = "scripts/gate-digest.py"
 SIEMPRE = (FILTRO, ESTE)
 CABECERA = "wma-gate-digest 2"
-SCHEMA = 1
-COMENTARIO = ("Prueba de que el gate local corrio sobre ESTE contenido. La escribe "
-              "scripts/gate.sh y nadie mas; el CI la verifica con "
-              "scripts/verify-attestation.sh. Editarla a mano fabrica una prueba falsa.")
-CAMPOS_VIEJOS = ("digest", "gates", "versions", "total_seconds", "created_utc", "head")
-GATES_VIEJOS = ("cpp-tests-macos", "ios", "build", "windows-cross")
-ORDEN_PINS = ("xcode", "clang", "ios_sdk", "simulator_runtime", "cmake", "ninja",
-              "launcher_jvm", "mingw_w64_gcc")
+SCHEMA = 2
 ORIGENES_SF3 = ("../NoisyPad", "WMA_GENERALUSER_SF3")
 SF3_HERMANO = ("NoisyPad", "core-soundfont-bundle", "src", "main", "assets", "soundfonts",
                "GeneralUser_GS.sf3")
@@ -247,10 +239,17 @@ def sello(celda, entrada):
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
 
+def schema_vigente(doc):
+    return isinstance(doc, dict) and type(doc.get("schema")) is int and doc["schema"] == SCHEMA
+
+
 def motivo_no_vigente(celda, doc, digest, pins):
     """None si la entrada de `celda` prueba este árbol; si no, el motivo en una línea."""
     if not isinstance(doc, dict):
         return "sin entrada para %s: no hay una atestación legible" % celda
+    # D98: un schema que no es el 2 no aporta entradas (nunca un error que pase ni una prueba).
+    if not schema_vigente(doc):
+        return "sin entradas para %s: schema %s, se esperaba %d" % (celda, _una_linea(repr(doc.get("schema")))[:20], SCHEMA)
     celdas = doc.get("celdas")
     e = celdas.get(celda) if isinstance(celdas, dict) else None
     if not isinstance(e, dict):
@@ -296,16 +295,6 @@ class Contexto:
         self.filtro, self.motivo_filtro = cargar_modulo(self.top, self.entradas, FILTRO, "affected_gates")
         self.digests = calcular_digests(self.entradas, self.filtro)
         self._pins = None
-        self._legado = None
-
-    def legado(self):
-        """El digest viejo (gate-digest.py) del índice de ahora, calculado una vez."""
-        if self._legado is None:
-            mod, motivo = cargar_modulo(self.top, self.entradas, LEGADO, "gate_digest")
-            if mod is None:
-                raise ErrorInterno("no se puede armar el digest viejo: %s" % motivo)
-            self._legado = mod.digest(mod.tracked_entries())
-        return self._legado
 
     @property
     def pins(self):
@@ -538,8 +527,7 @@ def cmd_registrar(a):
     doc, motivo = leer_doc(ruta)
     if doc is None and os.path.exists(ruta):
         raise ErrorInterno("%s ilegible (%s): restaurarlo con git antes de registrar" % (ATESTACION, motivo))
-    existia = isinstance(doc, dict)
-    doc = doc if isinstance(doc, dict) else {"_comment": COMENTARIO, "schema": SCHEMA}
+    doc = doc if isinstance(doc, dict) else {}
     for c, r in res.items():
         if r["resultado"] in ("verde", "rojo") and (arranque.get("digests") or {}).get(c) != ctx.digests[c]:
             raise Rechazo("deriva: el digest de %s al arrancar (%s) no es el actual (%s): no se escribe nada" % (
@@ -551,9 +539,13 @@ def cmd_registrar(a):
     notas = []
     entradas = {}
     previas = doc.get("celdas") if isinstance(doc.get("celdas"), dict) else {}
+    if previas and not schema_vigente(doc):
+        notas.append("descartadas: el archivo es schema %s y no el %d: no aporta entradas" % (
+            _una_linea(repr(doc.get("schema")))[:20], SCHEMA))
+        previas = {}
     for c in CELDAS_LOCALES:
         if c in previas:
-            m = motivo_no_vigente(c, {"celdas": previas}, ctx.digests[c], ctx.pins)
+            m = motivo_no_vigente(c, {"schema": SCHEMA, "celdas": previas}, ctx.digests[c], ctx.pins)
             if m is None:
                 entradas[c] = previas[c]
             else:
@@ -561,17 +553,12 @@ def cmd_registrar(a):
     for c in previas:
         if c not in CELDAS_LOCALES:
             notas.append("descartada: %s (no es una celda local)" % c)
-    verdes_al_dia = {}
-    quitadas = []
     for c, r in res.items():
         if r["resultado"] == "rojo":
             if entradas.pop(c, None) is not None:
                 notas.append("borrada: %s (dio rojo sobre su digest)" % c)
             else:
                 notas.append("roja: %s (no había entrada vigente)" % c)
-            if _quitar_gate_viejo(ctx, doc, c):
-                quitadas.append(c)
-                notas.append("campos viejos: gates[%s] quitado (dio rojo sobre el contenido que su digest prueba)" % c)
         elif r["resultado"] == "no-corrida":
             notas.append("no corrida: %s (no se toca)" % c)
         else:
@@ -580,7 +567,6 @@ def cmd_registrar(a):
                 notas.append("verde sin atestar: %s (pin propio: %s)" % (
                     c, "; ".join(distintos) or "falta " + ", ".join(faltan_herramientas(c, r["versiones"]))))
                 continue
-            verdes_al_dia[c] = r
             e = {"estado": "pass", "digest": ctx.digests[c],
                  "versiones": {k: r["versiones"][k] for k in MAPA_PINS[c]},
                  "segundos": r["segundos"], "creada_utc": ahora, "head": head}
@@ -588,50 +574,10 @@ def cmd_registrar(a):
             e["sello"] = sello(c, e)
             entradas[c] = e
             notas.append("atestada: %s" % c)
-    completa = (corrida.get("guardrails") == "verde" and len(verdes_al_dia) == len(CELDAS_LOCALES))
-    if completa:
-        viejos = _campos_viejos(ctx, corrida, arranque, res, ahora, head)
-        doc.update(viejos)
-        notas.append("campos viejos: escritos (corrida completa, guardrails y las cuatro celdas verdes)")
-    else:
-        notas.append("campos viejos: %s (la corrida no fue completa con guardrails y las cuatro celdas verdes)" % (
-            "el resto, intactos" if quitadas else "intactos"))
     nuevas = {c: entradas[c] for c in CELDAS_LOCALES if c in entradas}
-    if nuevas or "celdas" in doc or not existia:
-        doc["celdas"] = nuevas
     for n in notas:
         _aviso(n)
-    return json.dumps(doc, indent=2, ensure_ascii=False) + "\n", 0
-
-
-def a_cadena(valor, defecto):
-    return valor if isinstance(valor, str) and valor else defecto
-
-
-def _quitar_gate_viejo(ctx, doc, celda):
-    """D53: si el digest viejo prueba este mismo contenido, `gates[celda]` no puede seguir diciendo pass tras un rojo.
-    Con un digest viejo de otro contenido no prueba nada de este árbol y no se toca."""
-    gates = doc.get("gates")
-    if not isinstance(doc.get("digest"), str) or not isinstance(gates, dict) or celda not in gates:
-        return False
-    if doc["digest"] != ctx.legado():
-        return False
-    del gates[celda]
-    return True
-
-
-def _campos_viejos(ctx, corrida, arranque, res, ahora, head):
-    actual = ctx.legado()
-    if arranque.get("legado") != actual:
-        raise Rechazo("deriva: el digest viejo al arrancar (%s) no es el actual (%s): no se escribe nada" % (
-            str(arranque.get("legado"))[:12], actual[:12]))
-    total = corrida.get("total_seconds")
-    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
-        raise EntradaInvalida("`total_seconds` es un entero >= 0")
-    versions = {k: ctx.pins[k] for k in list(ORDEN_PINS) + sorted(set(ctx.pins) - set(ORDEN_PINS))}
-    return {"digest": actual,
-            "gates": {n: {"status": "pass", "seconds": res[n]["segundos"]} for n in GATES_VIEJOS},
-            "versions": versions, "total_seconds": total, "created_utc": ahora, "head": head}
+    return json.dumps({"schema": SCHEMA, "celdas": nuevas}, indent=2, ensure_ascii=False) + "\n", 0
 
 
 def cmd_resolver(a):
@@ -675,26 +621,11 @@ def cmd_resolver(a):
                     mejor = cand
             celdas[c] = mejor[1]
             _aviso("conservada: %s de %s" % (c, mejor[0]))
-            if isinstance(lados[0][1].get("celdas"), dict) and c not in lados[0][1]["celdas"]:
+            if schema_vigente(lados[0][1]) and isinstance(lados[0][1].get("celdas"), dict) and c not in lados[0][1]["celdas"]:
                 _aviso("aviso: HEAD trae el bloque celdas sin %s: la prueba se toma de %s" % (c, mejor[0]))
         else:
             _aviso("sin prueba: %s (ningún lado la prueba para este árbol)" % c)
-    mod, motivo = cargar_modulo(ctx.top, ctx.entradas, LEGADO, "gate_digest")
-    actual = mod.digest(mod.tracked_entries()) if mod else None
-    if mod is None:
-        _aviso("campos viejos: sin gate-digest.py del árbol (%s), van los de HEAD" % motivo)
-    elegido = lados[0]
-    for lado in lados:
-        if actual is not None and lado[1].get("digest") == actual:
-            elegido = lado
-            break
-    _aviso("campos viejos: de %s" % elegido[0])
-    doc = {"_comment": a_cadena(lados[0][1].get("_comment"), COMENTARIO), "schema": SCHEMA}
-    for k in CAMPOS_VIEJOS:
-        if k in elegido[1]:
-            doc[k] = elegido[1][k]
-    doc["celdas"] = celdas
-    return json.dumps(doc, indent=2, ensure_ascii=False) + "\n", 0
+    return json.dumps({"schema": SCHEMA, "celdas": celdas}, indent=2, ensure_ascii=False) + "\n", 0
 
 
 RX_BLOQUE = re.compile(r"^(\d+)/(\d+) Test:\s+(.*)$")
@@ -938,6 +869,7 @@ def _rama_de_atestacion(top, s, info):
         if tip is None:
             info["rama"] = "ausente"
             return (nombre, None, "ausente", "no existe la rama atestacion/%s" % s)
+        info["punta"] = tip
         if tip == s or not _es_ancestro(top, s, tip):
             info["rama"] = "invalida"
             return (nombre, None, "invalida", "la punta de la rama no desciende de S")
@@ -958,6 +890,20 @@ def _rama_de_atestacion(top, s, info):
     doc, estado, motivo = _atestacion_en(top, tip)
     info["rama"] = "valida" if estado == "ok" else estado
     return (nombre, doc, estado, motivo)
+
+
+def linea_de_punta(top, tip):
+    """D101 (D93.3): quién y cuándo dejó la punta de atestacion/<S> y qué dice git de su firma. Informa, no decide."""
+    try:
+        p = subprocess.run(["git", "log", "-1", "--format=%an%x00%cI%x00%G?", tip, "--"], cwd=top, capture_output=True)
+    except OSError as e:
+        return "punta de la rama %s: no se pudo leer (%s)" % (tip[:12], _seguro(e.strerror or e, 60))
+    campos = _texto(p.stdout).rstrip("\n").split("\0")
+    if p.returncode != 0 or len(campos) != 3:
+        return "punta de la rama %s: no se pudo leer el commit" % tip[:12]
+    autor, fecha, firma = campos
+    return "punta de la rama %s: autor %s, fecha %s, firma %s (git %%G?; sin llaves en el runner sólo dice N: no decide)" % (
+        tip[:12], _seguro(autor, 80), _seguro(fecha, 40), _seguro(firma, 4))
 
 
 def fuentes_de(top, s, info):
@@ -1067,11 +1013,13 @@ def mensaje_negativa(res, s, tag=None, run_id=None, jobs=None, rama=None, hay_fa
     return out
 
 
-def resumen_markdown(res, lineas_extra, s, titulo="Probada para un release"):
+def resumen_markdown(res, lineas_extra, s, titulo="Probada para un release", informe=()):
     out = ["### %s: %s" % (titulo, s[:12]), "", "| celda | estado | fuente | motivo |", "|---|---|---|---|"]
     for c in CELDAS:
         r = res[c]
         out.append("| %s | %s | %s | %s |" % (c, "ok" if r["ok"] else "NO", _seguro(r["fuente"] or "-", 60), _seguro(r["motivo"])))
+    if informe:
+        out += [""] + ["- " + l for l in informe]
     if lineas_extra:
         out += ["", "```"] + lineas_extra + ["```"]
     return "\n".join(out) + "\n"
@@ -1085,13 +1033,13 @@ def _agregar(ruta, texto):
         raise ErrorInterno("no se pudo escribir el resumen %s: %s" % (ruta, e.strerror or e))
 
 
-def _informar(res, s, a, run_id, jobs, rama, hay_fallido=False):
+def _informar(res, s, a, run_id, jobs, rama, hay_fallido=False, informe=()):
     todas = all(r["ok"] for r in res.values())
     lineas = [] if todas else mensaje_negativa(res, s, getattr(a, "tag", None), run_id, jobs, rama, hay_fallido)
-    for l in lineas:
+    for l in list(informe) + lineas:
         print(l, file=sys.stderr)
     if getattr(a, "resumen", None):
-        _agregar(a.resumen, resumen_markdown(res, lineas, s))
+        _agregar(a.resumen, resumen_markdown(res, lineas, s, informe=informe))
     return tsv_probada(res), 0 if todas else 1
 
 
@@ -1156,9 +1104,10 @@ def cmd_probada(a):
                 ctx.motivo_filtro or ESTE), s, "sin-salida", a)
         info = {}
         res = probada_para_release(ctx.digests, ctx.pins, fuentes_de(top, s, info), jobs)
+        informe = [linea_de_punta(top, info["punta"])] if info.get("punta") else []
     except ErrorInterno as e:
         return _negar_todo("no se puede leer el árbol de S: %s" % _una_linea(e)[:160], s, "entorno", a)
-    return _informar(res, s, a, run_id, jobs, info.get("rama"), hay_fallido)
+    return _informar(res, s, a, run_id, jobs, info.get("rama"), hay_fallido, informe)
 
 
 def cmd_probada_pr(a):
@@ -1342,6 +1291,60 @@ def cmd_jobs_del_run(a):
     return "run %d de %s: %d de 8 celdas con job\n" % (rid, CI_WORKFLOW, len(celdas)), 0
 
 
+TOPE_ANCESTROS = 30
+
+
+def _verdes_de_run(jobs, s):
+    """Las celdas cuyo job (último intento) terminó en `success`; una celda repetida no es verde (no se sabe cuál vale)."""
+    nombres, verdes = [], set()
+    for j in jobs:
+        if not isinstance(j, dict):
+            raise LecturaRota("un job de la API no es un objeto")
+        nombre, status, hs = j.get("name"), j.get("status"), j.get("head_sha")
+        if not all(isinstance(x, str) and x for x in (hs, nombre, status)):
+            raise LecturaRota("un job de la API no trae name, status o head_sha")
+        if s != hs:
+            raise LecturaRota("el job %s es del commit %s y no de %s" % (_seguro(nombre, 40), _seguro(hs, 12), s[:12]))
+        if nombre in CELDAS:
+            nombres.append(nombre)
+            if status == "completed" and j.get("conclusion") == "success":
+                verdes.add(nombre)
+    return {c for c in verdes if nombres.count(c) == 1}
+
+
+def cmd_bases_verdes(a):
+    """AC-074.9: por celda, el primero de los ancestros dados (del más nuevo al más viejo) cuyo run `push` de master tiene
+    ese job en `success`. Sólo el job del último intento: nunca `steps`, nunca la conclusión del run, nunca `skipped`."""
+    if not a.shas or len(a.shas) > TOPE_ANCESTROS:
+        raise EntradaInvalida("hay que pasar de 1 a %d commits" % TOPE_ANCESTROS)
+    if not all(RX_SHA_MIN.fullmatch(s) for s in a.shas):
+        raise EntradaInvalida("cada commit tiene que ser de 40 hexadecimales en minúscula")
+    base = {}
+    try:
+        repo = _repo()
+        for s in a.shas:
+            if len(base) == len(CELDAS):
+                break
+            runs = _paginar("repos/%s/actions/workflows/%s/runs?head_sha=%s&event=push" % (repo, CI_WORKFLOW, s), "workflow_runs")
+            cand = []
+            for r in runs:
+                if not isinstance(r, dict):
+                    raise LecturaRota("un run de la API no es un objeto")
+                if r.get("event") == "push" and r.get("head_branch") == "master" and r.get("head_sha") == s:
+                    if not all(isinstance(r.get(k), int) and not isinstance(r.get(k), bool) for k in ("id", "run_number")):
+                        raise LecturaRota("un run de la API no trae id y run_number")
+                    cand.append(r)
+            if not cand:
+                continue
+            ultimo = max(cand, key=lambda r: r["run_number"])
+            jobs = _paginar("repos/%s/actions/runs/%d/jobs?filter=latest" % (repo, ultimo["id"]), "jobs")
+            for c in sorted(_verdes_de_run(jobs, s)):
+                base.setdefault(c, s)
+    except LecturaRota as e:
+        raise ErrorInterno("la API no se pudo leer: %s" % e)
+    return "".join("%s\t%s\n" % (c, base.get(c, "-")) for c in CELDAS), 0
+
+
 def _forma_pr(p):
     ok = (isinstance(p, dict) and isinstance(p.get("number"), int) and not isinstance(p.get("number"), bool)
           and (p.get("merged_at") is None or isinstance(p.get("merged_at"), str)) and isinstance(p.get("labels"), list)
@@ -1453,8 +1456,7 @@ def _parser():
     s.add_argument("--todas", action="store_true", help="corrida completa: ignora el filtro y las vigentes")
     s.add_argument("--archivo", help="la atestación a leer (default: .github/local-gate.json del repo)")
     s = nuevo("registrar", "emite el documento resultante de una corrida (nunca lo escribe). La corrida es un "
-                           "JSON {arranque: {digests: {celda: digest}, legado: digest}, guardrails: "
-                           "verde|rojo|no-corrida, total_seconds, ahora?, celdas: {celda: {resultado: "
+                           "JSON {arranque: {digests: {celda: digest}}, ahora?, celdas: {celda: {resultado: "
                            "verde|rojo|no-corrida, segundos, versiones: {pin: observada}, extra?}}}; "
                            "extra de cpp-tests-macos: {tests, salteados_por_recurso, salteados_otros, sf3}")
     s.add_argument("--corrida", required=True, metavar="ARCHIVO", help="el JSON de la corrida")
@@ -1478,6 +1480,9 @@ def _parser():
                               "11 negativa definitiva" % CI_WORKFLOW)
     s.add_argument("--sha", required=True, help="el commit S (40 hexadecimales en minúscula)")
     s.add_argument("--salida", required=True, metavar="ARCHIVO", help="dónde dejar el JSON (se escribe entero o no se escribe)")
+    s = nuevo("bases-verdes", "AC-074.9: TSV `celda<TAB>sha|-` por celda: el primero de los commits dados (del más nuevo al más "
+                              "viejo, tope %d) cuyo run push de %s en master tiene ese job en success (último intento)" % (TOPE_ANCESTROS, CI_WORKFLOW))
+    s.add_argument("shas", nargs="+", metavar="SHA")
     nuevo("pr-de-release", "el PR de release mergeado con la label `autorelease: pending`: líneas clave=valor aptas para "
                            "GITHUB_OUTPUT (corte=false, o corte=true, sha= y pr=); rc 1 si son más de uno o no se pudo leer")
     s = nuevo("tag-apunta", "rc 0 si el tag T apunta a S (dereferenciado) y es v + la version= de gradle.properties de S; "
@@ -1496,7 +1501,7 @@ def _parser():
 
 COMANDOS = {"digest": cmd_digest, "verificar": cmd_verificar, "plan": cmd_plan, "registrar": cmd_registrar,
             "estado": cmd_estado, "probada": cmd_probada, "probada-pr": cmd_probada_pr, "jobs-del-run": cmd_jobs_del_run,
-            "pr-de-release": cmd_pr_de_release, "tag-apunta": cmd_tag_apunta, "resolver": cmd_resolver, "salteados": cmd_salteados, "sf3": cmd_sf3}
+            "bases-verdes": cmd_bases_verdes, "pr-de-release": cmd_pr_de_release, "tag-apunta": cmd_tag_apunta, "resolver": cmd_resolver, "salteados": cmd_salteados, "sf3": cmd_sf3}
 
 
 def _a_stderr(texto):

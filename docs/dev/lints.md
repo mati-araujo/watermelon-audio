@@ -42,9 +42,9 @@ Una consecuencia: con `ios` atestándose en segundos, los tres jobs de ubuntu (`
 
 ### Una prueba por celda (REQ-074)
 
-El archivo sigue en `schema: 1`: CI y release todavía deciden con los campos de siempre (`digest`, `gates`,
-`versions`, `total_seconds`, `created_utc`, `head`) y no se tocan. Al lado, el bloque `celdas` lleva una entrada
-por celda local (`build`, `ios`, `cpp-tests-macos`, `windows-cross`; `lints` y las de Linux no se atestan):
+El archivo es `schema: 2` y lleva sólo `schema` y `celdas` (D98): los campos de «todo verde» de antes (`digest`,
+`gates`, `versions`) salieron con el verificador viejo, y un `schema` que no es el 2 es «sin entradas» para todo
+lector. El bloque `celdas` lleva una entrada por celda local (`build`, `ios`, `cpp-tests-macos`, `windows-cross`; `lints` y las de Linux no se atestan):
 
 | campo | qué es |
 |---|---|
@@ -54,12 +54,12 @@ por celda local (`build`, `ios`, `cpp-tests-macos`, `windows-cross`; `lints` y l
 | `sello` | sha256 del JSON canónico de la entrada con el nombre de su celda: detecta una mezcla o un auto-merge de campos, no una falsificación |
 | `tests`, `salteados_por_recurso`, `salteados_otros`, `sf3` | sólo `cpp-tests-macos` (D40): qué se salteó por un recurso ausente y el sha256 del `.sf3` con su origen (`../NoisyPad` o `WMA_GENERALUSER_SF3`), nunca la ruta |
 
-El digest sale del **índice** (modo, blob, ruta), como `gate-digest.py`, pero cada línea termina en `\0` y no en
+El digest sale del **índice** (modo, blob, ruta), pero cada línea termina en `\0` y no en
 `\n` (cabecera `wma-gate-digest 2`): con `\n`, un archivo llamado `a\n100644 <blob> b` daba los mismos bytes que los
-archivos `a` y `b` (D55). `gate-digest.py`, que lee el CI, no cambia. `gate-attestation.py` es la única
+archivos `a` y `b` (D55). `gate-attestation.py` es la única
 implementación (digest, sello, plan, `registrar`, estado, resolutor) y **no escribe nunca** el archivo: imprime
 el documento y `gate.sh` lo escribe con tmp + `mv`. Se niega a calcular si él mismo o el filtro difieren del
-índice, porque el digest lo calcularía código que no es el digerido; y del filtro y de `gate-digest.py` compila y
+índice, porque el digest lo calcularía código que no es el digerido; y del filtro compila y
 ejecuta **los mismos bytes** que comparó con el índice, en una sola lectura y sin pasar por el cargador de archivos
 de Python, que reusaría un `.pyc` de igual mtime y tamaño que la fuente y lo escribiría. Todo lo ajeno que imprime
 (rutas, refs, claves y campos de la atestación de otra rama) pasa por una sola línea sin caracteres de control ni
@@ -69,9 +69,9 @@ escapes ANSI. Ayuda y rc: `python3 scripts/gate-attestation.py --help`.
 
 | modo | qué corre | qué escribe |
 |---|---|---|
-| `gate.sh` | guardrails y las cuatro celdas, sin mirar la vigencia | las celdas verdes; los campos viejos sólo si guardrails y las cuatro dieron verde con todos los pins al día |
-| `--afectados [base]` | guardrails y las celdas afectadas respecto de `base` (default `origin/master`) que no estén vigentes y que esta máquina pueda correr | las verdes; los campos viejos como la completa (una corrida que dejó celdas vigentes sin correr nunca es completa) |
-| `--only CELDA` | una celda | nada, y no enmienda; si da rojo con el árbol limpio y sin deriva, borra su entrada vigente y quita su `gates[celda]` de los campos viejos si el `digest` viejo es el de este contenido (D53) |
+| `gate.sh` | guardrails y las cuatro celdas, sin mirar la vigencia | las celdas verdes |
+| `--afectados [base]` | guardrails y las celdas afectadas respecto de `base` (default `origin/master`) que no estén vigentes y que esta máquina pueda correr | las verdes |
+| `--only CELDA` | una celda | nada, y no enmienda; si da rojo con el árbol limpio y sin deriva, borra su entrada vigente |
 | `--estado [base]` | nada | nada: una línea por cada una de las 8 celdas; no observa el toolchain ni llama a Gradle ni exige árbol limpio |
 | `--resolver-atestacion` | nada | el archivo, ya en el índice, sin commitear |
 
@@ -80,12 +80,7 @@ Las reglas que no se ven en la tabla, y por qué:
 - **Un rojo no frena a los demás** (D42). La prueba de una celda no depende de los guardrails, que el CI corre
   siempre, y el filtro está en todos los digests. Lo verde se atesta aunque otra celda o los guardrails den rojo;
   una celda roja **borra** su entrada, porque un rojo conocido no puede convivir con un `pass` del mismo digest.
-- **Una roja también quita su `gates[celda]`** (D53, enmienda de D36 y D42) si el `digest` viejo es el del contenido
-  actual: sin eso el verificador del CI seguía diciendo `VALIDA` sobre un rojo conocido y el PR salteaba el job. Vale
-  en la completa, en `--afectados` y en `--only`; el resto de los campos viejos queda como está y el mensaje final
-  dice qué se quitó. Con un `digest` viejo de otro contenido no se toca nada, y si no hay `gates[celda]`, el archivo
-  no cambia. `windows-cross` también está en `gates` aunque el CI no la verifique.
-- **Con deriva no se escribe nada**, tampoco un borrado: ni digest viejo, ni digest de celda, ni índice, ni árbol,
+- **Con deriva no se escribe nada**, tampoco un borrado: ni digest de celda, ni índice, ni árbol,
   ni archivos ocultos (`skip-worktree`, `assume-unchanged`) pueden haber cambiado desde el arranque. Sin eso no se
   sabe sobre qué contenido dio el rojo. Es el re-chequeo de siempre (`local_first.md` §7.12), antes de escribir.
 - **HEAD y su rama se leen al arrancar** (D52), junto a los digests, y también cuentan: si cambian cuando se
@@ -101,10 +96,9 @@ Las reglas que no se ven en la tabla, y por qué:
   (vigencia, filtro, herramientas, pins); si no se lee, no se adivina.
 - **Si `registrar` falla** es rojo y no se escribe nada. Si el documento que emite es igual al que está, no se
   escribe ni se enmienda. El amend es el de siempre (`--no-amend` lo omite).
-- **Los campos viejos viajan juntos** y sólo los mueve una corrida que en esa misma pasada dio verdes los
-  guardrails y las cuatro celdas con todos los pins al día. Cuatro entradas vigentes juntadas de corridas
-  distintas no alcanzan (D36): con el filtro todavía sin decidir en el CI, sería dejarlo decidir. La única excepción
-  es D53: un rojo sobre el mismo contenido que prueba el `digest` viejo quita `gates[celda]` y nada más.
+- **Ya no hay campos viejos** (D98, retira D36, D42 en lo que movía `digest`, D45 en lo que juntaba y D53): el digest
+  de todo el árbol (`gate-digest.py`, que salió con su `--check-sync`: sin digest global ya no hay un filtro de prosa que vigilar) dejó de ser el detector de deriva de `gate.sh`; lo son el digest por celda de
+  arranque (que `registrar` compara con el de ahora), el árbol limpio y HEAD con su rama.
 - El resumen final nombra cada celda con **su** palabra: `atestada`, `vigente`, `no-afectada`, `no corrido: …`,
   `corrida sin atestar: …` o `roja`. Nunca «verde» ni «pass» por algo que no corrió.
 
@@ -127,9 +121,8 @@ como único conflicto, `bash scripts/gate.sh --resolver-atestacion` lee la atest
 cada lado sólo la entrada cuyo digest, sello y versiones lo prueban. Si los dos lados prueban una celda, gana
 la que tiene el `.sf3` y después la más nueva. La prueba verde del otro lado se conserva aunque `HEAD` no la
 traiga; si `HEAD` trae el bloque `celdas` sin esa celda, el resolutor lo avisa por stderr nombrándola (D54). No se
-guarda una marca de rojo: sería un estado nuevo en el esquema para un caso raro. Los campos viejos viajan juntos de un solo lado: el que coincide
-con el árbol resultante o, si ninguno, el de `HEAD` (el verificador viejo lo rechaza solo). Deja el archivo en el
-índice y no commitea. Con otro archivo en conflicto, o sin merge en curso, se niega y no toca nada. Sirve también
+guarda una marca de rojo: sería un estado nuevo en el esquema para un caso raro. Un lado en `schema` 1 aporta cero
+entradas (D98). Deja el archivo en el índice y no commitea. Con otro archivo en conflicto, o sin merge en curso, se niega y no toca nada. Sirve también
 si git auto-mergeó el archivo sin conflicto (`git merge --no-commit`).
 
 ### El simulador es propio (AC-074.12)
@@ -163,7 +156,7 @@ mismo contenido sigue en el archivo. Para borrarlo, dejá terminar la corrida co
 
 ### Tests y mutantes
 
-Sin toolchain, sólo git, bash y python3 (corren también en el job `cpp-tests` de ubuntu): `bash scripts/test-attestation.sh`
+Sin toolchain, sólo git, bash y python3 (corren en el job `lints` de ubuntu): `bash scripts/test-attestation.sh`
 verifica el verificador contra árboles mutados, el guardián de `gate.sh` (digest de arranque, comparación y
 re-chequeo del árbol antes de escribir, y que se pone rojo si se saca cada pieza), el XCFramework y llama a:
 
@@ -206,7 +199,7 @@ hay `python3` o su salida no cierra, da 2, nunca 1.
 
 `affected-gates.py` es la única tabla ruta → celdas del repo: las 8 celdas, la columna «nativa», la lista cerrada
 de lints y la de lecturas en corrida, ordenada por precedencia, en un solo archivo y sólo con stdlib. Hoy la
-consume `touches-native.sh` y el paso `celdas` del CI en sombra; todavía no decide qué corre `gate.sh` ni el CI.
+consume `touches-native.sh` y el paso `celdas` del CI; todavía no decide qué corre `gate.sh`.
 
 | modo | qué mira |
 |---|---|
@@ -247,20 +240,28 @@ lo caza; si el ancla no está, es error del corredor. Fuera de macOS informa apa
 (todos sus tests se saltearon, con tope contra los marcados `darwin`). `TestPerfilDeTraza` (corre en Linux) exige que
 ningún archivo trackeado del repo caiga bajo una exclusión del perfil de `--trazar`, derivadas del código.
 
-## El CI en sombra (REQ-074)
+## El CI por celda (REQ-074)
 
-El esquema por celda todavía no decide nada: `ci.yml` lo calcula al lado del de hoy y lo muestra en el resumen del
-run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún check requerido ni qué se saltea**.
+`ci.yml` decide por celda desde S5: cada job requerido se saltea sólo con un `false` explícito de su celda (`!cancelled()
+&& needs.changes.outputs.<celda> != 'false'`), de modo que un `changes` caído hace correr todo, y `gate-final` bloquea.
 
-- **`changes` → `celdas`.** Después del paso `filter` (que queda byte a byte), un paso con `continue-on-error` y
-  techo corto corre `affected-gates.py` sobre el rango y publica las 8 celdas, `filtro` y `release`. Los datos del
-  evento entran por `env:`. La guarda de AC-074.1 está en el `run:` y no en Python porque un filtro roto no puede
-  decidir sobre su propio cambio: si el diff toca `affected-gates.py` o `gate-final.py`, o la base no es un sha,
-  o no hay merge-base, salen las 8 celdas y `filtro=guarda` y no se ejecuta ninguno de los dos. `gate-final.py`
-  toma cualquier `filtro` distinto de `decidido` como «todas»; el resumen del paso dice en claro que hubo guarda.
-  Si el filtro corre, su salida va a un archivo, `gate-final.py salidas` la traduce y el paso exige exactamente
-  las 10 líneas esperadas antes de agregarlas a `$GITHUB_OUTPUT` de una vez: nada a medias ni una ruta con salto
-  de línea que inyecte una clave.
+- **`changes` → `celdas`.** Sin `continue-on-error`: corre `affected-gates.py` sobre el rango y publica las 8 celdas,
+  `filtro`, `release`, `ios-en-runner` y `toca-atestacion`. Los datos del evento entran por `env:`. La guarda de AC-074.1
+  está en el `run:` y no en Python porque un filtro roto no puede decidir sobre su propio cambio: si el diff toca
+  `affected-gates.py`, `gate-final.py` o `gate-attestation.py`, o la base no es un sha, o no hay merge-base, salen las 8
+  celdas y `filtro=guarda` y no se ejecuta ninguno. `gate-final.py` toma cualquier `filtro` distinto de `decidido` como
+  «todas»; el resumen del paso dice en claro que hubo guarda. Si el filtro corre, su salida va a un archivo,
+  `gate-final.py salidas` la traduce y el paso exige exactamente las 10 líneas esperadas antes de agregarlas a
+  `$GITHUB_OUTPUT` de una vez, con las dos propias: nada a medias ni una ruta con salto de línea que inyecte una clave.
+  `ios-en-runner` es `false` sólo en un `pull_request` con el filtro `decidido`: `ios` queda `skipped` (pendiente) y corre
+  en el push a master, con guarda o sin decisión. `toca-atestacion` dice si el diff toca `.github/local-gate.json`
+  (`true` también si no se pudo leer el diff).
+  En un `push` el paso llama a `gate-final.py salidas-push` en lugar del filtro del rango (AC-074.9): la base de cada celda
+  es su último ancestro first-parent de `HEAD^` con el job en `success` (tope 30; `gate-attestation.py bases-verdes`), y la
+  guarda y el filtro corren sobre `base..HEAD` por cada base distinta. Salen además `base-<celda>=` (sha o vacío), `filtro=guarda`
+  es válido sólo ahí, y `changes` declara `permissions: {actions: read, contents: read}` y recibe `GH_TOKEN` sólo en un push.
+  `gate-final` lee las bases: una celda no afectada es `corrida` en su base (sha corto), y el resumen de un push lista las no
+  probadas; sin base legible, «no se sabe».
 - **`lints`.** Un paso por lint, cada `--self-test` antes. Contiene todo `gate_guardrails`, los 14 de la lista
   cerrada de `affected-gates.py`, y los tests de `test-touches-native.sh`, `affected-gates`, `gate-final` y
   `test-attestation.sh` y los mutantes del filtro y de `gate-final`. En Linux los mutantes de `--trazar` de
@@ -269,18 +270,22 @@ run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún ch
   test salteado sigue siendo un sobreviviente, y un tope exige que lo no evaluable sea exactamente lo marcado
   `skipUnless(... "darwin")` en `test-affected-gates.py`. `check-no-ui-in-library.sh` no está: resuelve el classpath
   con Gradle (JDK, SDK de Android, NDK) y es un paso de `build`, su celda en la tabla; `test-gate-final.py` nombra la
-  excepción y comprueba que el paso siga ahí. Los lints siguen también en `cpp-tests`.
+  excepción y comprueba que el paso siga ahí. `cpp-tests` ya no tiene copias de los lints (D102): `test-gate-final.py`
+  exige que sólo conserve la suite, el bloque de 32 bits, `check-time-dependence.sh` y el self-test del diff del artefacto.
 - **`windows-cross`.** La imagen sale de `windows-cross/build-image.sh` (base por digest) y `gate.sh --only
   windows-cross` corre adentro con el uid del runner, `HOME` escribible y `safe.directory` acotado al repo. El
   resumen cuenta objetos y símbolos globales `T` de la DLL (`nm -g`, el método de la referencia de la Mac: 6077) para
   compararlos a mano; los exports JNI (`objdump -p`, 676) van aparte, con su nombre.
-- **`gate-final`.** Espera a todos los demás jobs (`always()`) y escribe el veredicto. Un job nuevo va en su `needs`.
-- **Atestada en `changes`.** El paso `atestadas` de `changes` corre `verify-attestation.sh` por `build`,
-  `cpp-tests-macos` e `ios` y publica `atestada-<gate>` (`true` sólo con `valid=true` exacto); el `if:` de cada uno de
-  esos tres jobs lo lee y un job ya atestado queda `skipped`, sin esperar runner. `gate-final.py` lee los mismos
+- **`gate-final`.** Espera a todos los demás jobs (`always()`) y es el check que bloquea: rc 1 si una celda exigible falta,
+  si cualquier celda corrió y terminó en `failure` o `cancelled` (pendible o no), si `changes` no terminó en `success` o si la
+  cabeza del PR es de otro repo y su diff toca `local-gate.json`. Un job nuevo va en su `needs`.
+- **Atestada en `changes`.** El paso `atestadas` de `changes` corre `gate-attestation.py verificar` por `build`,
+  `cpp-tests-macos` e `ios`, sólo en un `pull_request` de este repo con el filtro `decidido`, y publica
+  `atestada-<celda>` (`true` sólo con rc 0; lo que imprime va a un archivo, no al log); el `if:` de `build` y
+  `cpp-tests-macos` lo lee y un job ya atestado queda `skipped`, sin esperar runner (el de `ios` lee `ios-en-runner`). `gate-final.py` lee los mismos
   outputs para explicar el `skipped`. `ios` también compila `compileIosMainKotlinMetadata` (AC-074.12).
 - **Cómo se prueba.** `test-gate-final.py` lee `ci.yml` con un parser de indentación y corre el `run:` de `celdas`
-  y el de `atestadas` contra un `verify-attestation.sh` de mentira (y el real, en push), y contra repos descartables: diff de prosa, filtro roto tocado, base inexistente o adelantada, renombre y borrado
+  y el de `atestadas` contra un `gate-attestation.py` de mentira, y contra repos descartables: diff de prosa, filtro roto tocado, `gate-attestation.py` tocado, `local-gate.json` tocado, los G/W/T de S5 de punta a punta, base inexistente o adelantada, renombre y borrado
   del filtro, filtro con rc 3 o con salida vacía, ruta con salto de línea y salida de `gate-final` fuera de
   vocabulario. `mutate-gate-final.py` muta `ci.yml` (guarda por guarda) y exige rojo.
 - **`check-dep-pins.py` y los workflows.** Tres claves, sobre **todos** los workflows y no sólo `ci.yml` (cero
@@ -290,8 +295,7 @@ run. Cuándo pasa a decidir es otra etapa; mientras tanto **no cambia ningún ch
   `entrypoint`, `command`, `cmd`, `run` ni `shell`; una expresión en `shell:` o en `BASH_ENV`, `ENV` y afines es rojo,
   también bajo `env:`. Adentro de un escalar (un `run: |`, aunque imite esas claves) o en cualquier otro sitio cuenta
   como un `run:` y sólo admite `github.event_name` y `github.sha`; un comentario fuera de todo escalar no se interpola.
-  El paso `filter` de `changes` en `ci.yml` es la única excepción, y exime sólo tres expresiones exactas
-  (`github.event.pull_request.{base,head}.sha` y `github.event.before`). No es un parser de YAML: es un recorrido
+  Sin excepciones (la del paso `filter` de `changes` salió: el paso ya no existe). No es un parser de YAML: es un recorrido
   por indentación y lo que no entiende es rojo: anclas, alias, `<<:`, claves entre comillas, un `$` o `{` armado por
   escape o por continuación de línea, y los saltos U+2028, U+2029 y U+0085. Que ningún job suba de `contents: read`
   ya lo cubre `permissions`.
@@ -309,6 +313,7 @@ atestación le llegan ya leídas. La definición normativa está en la spec; el 
 | `probada --sha S --jobs F [--tag T] [--resumen F]` | las ocho celdas de S; stdout TSV `celda\tok\|no\tclase\tfuente\tmotivo`, stderr la negativa con los comandos | 0 las ocho; 1 alguna no; 2 uso; 3 interno |
 | `probada-pr --jobs F` | lo mismo con una sola fuente, el árbol del checkout (el PR de release, para `gate-final`) | ídem |
 | `jobs-del-run --sha S --salida F` | el run `push` de `ci.yml` sobre S por `gh` (sólo GET, paginado completo, `total_count` comprobado); deja `{sha, run_id, run_number, jobs, hay_fallido}` | 0 terminó; 10 todavía no o API ilegible; 11 negativa definitiva |
+| `bases-verdes SHA...` | por celda, el primero de hasta 30 commits cuyo run `push` de master tiene ese job en `success` (último intento, `filter=latest`); TSV `celda\tsha\|-` | 0; 2 uso; 3 API ilegible |
 | `pr-de-release` | `corte=false`, o `corte=true`, `sha=` y `pr=` (apto para `$GITHUB_OUTPUT`) | 0; 1 si son más de uno, no sale de la rama de release-please de este repo o la API no se leyó |
 | `tag-apunta --tag T --sha S` | el tag, dereferenciado, apunta a S y es `v` + la `version=` de `gradle.properties` de S | 0; 1 con los comandos para borrar el release y el tag |
 
@@ -565,7 +570,7 @@ por contenido, porque `.cxx/` acumula un hash por configuración.
 
 - **`check-dep-pins.py` (REQ-047 S4):** un lugar por pin: googletest, NDK/CMake del SDK, `java-version`, el
   Xcode del CI (aplicado por `ci-select-xcode.sh` en todo job de macOS) y el SHA+tag de cada action. Reglas de
-  los workflows: ver «El CI en sombra».
+  los workflows: ver «El CI por celda».
 - **`diff-published-artifact.py --self-test` (REQ-047 S4, 4.10):** el instrumento de AC-047.2 puede fallar, y el
   self-test lo prueba. El diff real contra el registro no es gate (necesita publish y credencial): lo corre la
   etapa que toca lo publicado.

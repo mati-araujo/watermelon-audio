@@ -8,8 +8,8 @@
 # Es un bucle fino: toda la lectura de la API (el run de mayor run_number, sus jobs
 # en la ultima ejecucion, el paginado completo, el total_count) vive en
 # `gate-attestation.py jobs-del-run`, que se prueba con respuestas grabadas. Nada de
-# `steps` ni de la conclusion del run entero (D71: lints, windows-cross y gate-final
-# estan en sombra y no deciden). El workflow no se elige: es una constante del script.
+# `steps` ni de la conclusion del run entero (D71: gate-final no es una celda y el
+# publish decide por las ocho celdas, no por el). El workflow no se elige: es una constante del script.
 #
 # CONTRATO — fail-closed:
 #   exit 0  el run termino, el archivo quedo escrito.
@@ -53,7 +53,7 @@ while :; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
         echo "venció el techo de ${CEILING}s esperando al CI de $SHA — NO se publica" >&2
         echo "último estado: $ultimo" >&2
-        echo "sale así: esperá a que el run termine, o cancelalo (gh run cancel <run>) y relanzá lo fallido después; volvé a disparar" >&2
+        echo "sale así: si el último estado nombra un run, esperá a que termine o cancelalo (gh run cancel <run>) y relanzá lo fallido; si dice que no hay run push de S o que la API no se pudo leer, no hay nada que cancelar: esperá a que corra o arreglá el acceso a gh; volvé a disparar" >&2
         exit 1
     fi
     echo "  ... $ultimo"

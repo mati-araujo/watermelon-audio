@@ -11,7 +11,7 @@
 #
 # El script a probar sale de GATE_ATTESTATION (default: scripts/gate-attestation.py): así el
 # corredor de mutantes apunta a una copia mutada y exige rojo. GATE_ATTESTATION_REPO fija el repo
-# real de donde salen el filtro, gate-digest.py, los pins y las fuentes de C++ que se leen.
+# real de donde salen el filtro, los pins y las fuentes de C++ que se leen.
 # ============================================================================
 import hashlib
 import importlib.util
@@ -92,8 +92,6 @@ def setUpModule():
         _git(PLANTILLA, "config", k, v)
     archivos = dict(ARCHIVOS)
     for ruta, origen in (("scripts/affected-gates.py", os.path.join(RAIZ, "scripts", "affected-gates.py")),
-                         ("scripts/gate-digest.py", os.path.join(RAIZ, "scripts", "gate-digest.py")),
-                         ("scripts/verify-attestation.sh", os.path.join(RAIZ, "scripts", "verify-attestation.sh")),
                          ("scripts/gate-attestation.py", SCRIPT),
                          (".github/toolchain-pins.json", os.path.join(RAIZ, ".github", "toolchain-pins.json"))):
         with open(origen, encoding="utf-8") as f:
@@ -187,7 +185,7 @@ class Repo:
         return e
 
     def doc_valido(self, celdas=LOCALES, **extra):
-        d = {"_comment": "c", "schema": 1, "celdas": {c: self.entrada(c) for c in celdas}}
+        d = {"schema": 2, "celdas": {c: self.entrada(c) for c in celdas}}
         d.update(extra)
         return d
 
@@ -215,7 +213,7 @@ class Repo:
             filas[c] = (e, m)
         return filas, err
 
-    def corrida(self, celdas, guardrails="verde", total=600, **extra):
+    def corrida(self, celdas, **extra):
         """El JSON de una corrida: `celdas` = {celda: resultado} o {celda: dict completo}."""
         cs = {}
         for c, r in celdas.items():
@@ -228,10 +226,7 @@ class Repo:
                     r.setdefault("extra", {"tests": 2481, "salteados_por_recurso": 2, "salteados_otros": 1,
                                            "sf3": None})
             cs[c] = r
-        legado = subprocess.run([sys.executable, "scripts/gate-digest.py"], cwd=self.d, env=_env(),
-                                capture_output=True, text=True).stdout.strip()
-        c = {"arranque": {"digests": self.digests(), "legado": legado}, "guardrails": guardrails,
-             "total_seconds": total, "ahora": "2026-12-09T12:00:00Z", "celdas": cs}
+        c = {"arranque": {"digests": self.digests()}, "ahora": "2026-12-09T12:00:00Z", "celdas": cs}
         c.update(extra)
         return c
 
@@ -303,10 +298,10 @@ class TestDigestPorCelda(unittest.TestCase):
         # AC-074.3. Bug: incluir local-gate.json en el digest: escribirla invalidaría lo que acaba de probar.
         r = Repo(self)
         antes = r.digests()
-        r.doc({"schema": 1, "celdas": {}})
+        r.doc({"schema": 2, "celdas": {}})
         r.git("add", "-A")
         self.assertEqual(r.digests(), antes)
-        r.doc({"schema": 1, "celdas": {"build": {"x": 1}}})
+        r.doc({"schema": 2, "celdas": {"build": {"x": 1}}})
         r.commit()
         self.assertEqual(r.digests(), antes)
 
@@ -317,7 +312,7 @@ class TestDigestPorCelda(unittest.TestCase):
         r.escribir("scripts/affected-gates.py", "esto no es python (((\n")
         r.commit()
         antes = r.digests()
-        r.doc({"schema": 1, "celdas": {"build": {"x": 1}}})
+        r.doc({"schema": 2, "celdas": {"build": {"x": 1}}})
         r.commit()
         self.assertEqual(r.digests(), antes)
 
@@ -401,7 +396,7 @@ class TestDigestPorCelda(unittest.TestCase):
         ga = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ga)
         marca = os.path.join(r.raiz, "ejecutado")
-        ruta = os.path.join(r.d, "scripts", "gate-digest.py")
+        ruta = os.path.join(r.d, "scripts", "affected-gates.py")
         entradas = ga.indice(r.d)
         original = ga._git
 
@@ -412,10 +407,10 @@ class TestDigestPorCelda(unittest.TestCase):
                     f.write("open(%r, 'w').close()\n" % marca)
             return salida
         ga._git = espia
-        m, motivo = ga.cargar_modulo(r.d, entradas, "scripts/gate-digest.py", "gd_del_test")
+        m, motivo = ga.cargar_modulo(r.d, entradas, "scripts/affected-gates.py", "gd_del_test")
         self.assertIsNone(motivo)
         self.assertFalse(os.path.exists(marca), "ejecutó lo que se leyó después de verificar")
-        self.assertTrue(hasattr(m, "digest"))
+        self.assertTrue(hasattr(m, "regla_de"))
 
     def test_el_filtro_corre_desde_los_bytes_verificados_y_no_desde_un_pyc_AC_074_3(self):
         # AC-074.3 (D55). Bug: el cargador de archivos de Python reusa un `.pyc` de igual mtime y tamaño que la fuente:
@@ -435,7 +430,7 @@ class TestDigestPorCelda(unittest.TestCase):
         self.assertFalse(os.path.exists(marca), "ejecutó el .pyc en vez de la fuente verificada")
 
     def test_cargar_el_filtro_no_escribe_pyc_AC_074_3(self):
-        # AC-074.3 (D55). Bug: el cargador de archivos deja un `.pyc` del filtro y de gate-digest.py en el árbol.
+        # AC-074.3 (D55). Bug: el cargador de archivos deja un `.pyc` del filtro en el árbol.
         r = Repo(self)
         rc, _out, err = r.cli("digest", env={"PYTHONDONTWRITEBYTECODE": ""})
         self.assertEqual(rc, 0, err)
@@ -473,6 +468,24 @@ class TestVerificar(unittest.TestCase):
         r.doc(r.doc_valido())
         for c in LOCALES:
             self.assertEqual(self.verificar(r, c)[0], 0, c)
+
+    def test_un_schema_que_no_es_el_2_no_prueba_nada_AC_074_5(self):
+        # AC-074.5 (D98). Bug: leer un schema 1 (o uno sin schema, de otro tipo o futuro) como vigente: una entrada válida y
+        # sellada de un documento viejo pasaría, y el CI nuevo saltearía un job con una prueba del esquema retirado.
+        for schema in (1, 3, 0, None, "2", 2.0, True, [2], {}):
+            with self.subTest(schema=schema):
+                r = Repo(self)
+                d = r.doc_valido()
+                d["schema"] = schema
+                r.doc(d)
+                rc, msg = self.verificar(r)
+                self.assertEqual(rc, 1, msg)
+                self.assertIn("schema", msg)
+        r = Repo(self)
+        d = r.doc_valido()
+        del d["schema"]
+        r.doc(d)
+        self.assertEqual(self.verificar(r)[0], 1)
 
     def test_json_ilegible_y_archivo_ausente(self):
         # AC-074.5. Bug: una excepción sin atrapar que sale con rc 1 o 0 sin decir por qué.
@@ -528,7 +541,7 @@ class TestVerificar(unittest.TestCase):
         r = Repo(self)
         e = r.entrada("build", sello="x")
         e["sello"] = sellar("ios", e)
-        r.doc({"schema": 1, "celdas": {"build": e}})
+        r.doc({"schema": 2, "celdas": {"build": e}})
         rc, msg = self.verificar(r)
         self.assertEqual(rc, 1)
         self.assertIn("sello", msg)
@@ -536,7 +549,7 @@ class TestVerificar(unittest.TestCase):
     def test_estado_distinto_de_pass(self):
         # AC-074.5. Bug: aceptar cualquier estado con digest y sello buenos (un rojo sellado).
         r = Repo(self)
-        r.doc({"schema": 1, "celdas": {"build": r.entrada("build", estado="fail")}})
+        r.doc({"schema": 2, "celdas": {"build": r.entrada("build", estado="fail")}})
         rc, msg = self.verificar(r)
         self.assertEqual(rc, 1)
         self.assertIn("estado", msg)
@@ -556,7 +569,7 @@ class TestVerificar(unittest.TestCase):
         e = r.entrada("build")
         e["versiones"]["ninja"] = "0.0.1"
         e["sello"] = sellar("build", e)
-        r.doc({"schema": 1, "celdas": {"build": e}})
+        r.doc({"schema": 2, "celdas": {"build": e}})
         rc, msg = self.verificar(r)
         self.assertEqual(rc, 1)
         self.assertIn("pin propio distinto", msg)
@@ -575,7 +588,7 @@ class TestVerificar(unittest.TestCase):
         vieja = r.entrada("windows-cross")
         vieja["versiones"]["mingw_w64_gcc"] = anterior
         vieja["sello"] = sellar("windows-cross", vieja)
-        r.doc({"schema": 1, "celdas": {"build": r.entrada("build"), "windows-cross": vieja}})
+        r.doc({"schema": 2, "celdas": {"build": r.entrada("build"), "windows-cross": vieja}})
         self.assertEqual(self.verificar(r, "build")[0], 0)
         rc, msg = self.verificar(r, "windows-cross")
         self.assertEqual(rc, 1)
@@ -588,7 +601,7 @@ class TestVerificar(unittest.TestCase):
         e = r.entrada("build")
         e["versiones"] = {"mingw_w64_gcc": r.pins["mingw_w64_gcc"]}
         e["sello"] = sellar("build", e)
-        r.doc({"schema": 1, "celdas": {"build": e}})
+        r.doc({"schema": 2, "celdas": {"build": e}})
         rc, msg = self.verificar(r)
         self.assertEqual(rc, 1)
         self.assertIn("pin propio distinto", msg)
@@ -601,13 +614,13 @@ class TestVerificar(unittest.TestCase):
                 e = r.entrada(celda)
                 del e["versiones"][k]
                 e["sello"] = sellar(celda, e)
-                r.doc({"schema": 1, "celdas": {celda: e}})
+                r.doc({"schema": 2, "celdas": {celda: e}})
                 self.assertEqual(self.verificar(r, celda)[0], 1, "%s sin %s" % (celda, k))
             for k in sorted(set(r.pins) - ks):
                 e = r.entrada(celda)
                 e["versiones"][k] = r.pins[k]
                 e["sello"] = sellar(celda, e)
-                r.doc({"schema": 1, "celdas": {celda: e}})
+                r.doc({"schema": 2, "celdas": {celda: e}})
                 self.assertEqual(self.verificar(r, celda)[0], 1, "%s con %s de otra celda" % (celda, k))
 
     def test_el_mapa_cubre_las_claves_reales_de_los_pins(self):
@@ -669,7 +682,7 @@ class TestPlan(unittest.TestCase):
         # AC-074.4. Bug: la acción mal derivada: harness no afecta C++ ni el cruce a Windows; build
         # tiene su prueba vigente; ios la necesita.
         r = self.rama_con(HARNESS)
-        r.doc({"schema": 1, "celdas": {"build": r.entrada("build")}})
+        r.doc({"schema": 2, "celdas": {"build": r.entrada("build")}})
         p = r.plan()
         self.assertEqual({c: a[0] for c, a in p.items()},
                          {"build": "vigente", "ios": "correr", "cpp-tests-macos": "no-afectada",
@@ -717,7 +730,7 @@ class TestPlan(unittest.TestCase):
     def test_todas_ignora_el_filtro_y_las_vigentes(self):
         # AC-074.4. Bug: la corrida completa que se saltea una celda por vigente o por no afectada.
         r = self.rama_con(HARNESS)
-        r.doc({"schema": 1, "celdas": {"build": r.entrada("build")}})
+        r.doc({"schema": 2, "celdas": {"build": r.entrada("build")}})
         p = r.plan(todas=True)
         self.assertEqual({a[0] for a in p.values()}, {"correr"})
         p = r.plan(todas=True, mingw_w64_gcc="")
@@ -743,7 +756,7 @@ class TestPlan(unittest.TestCase):
     def test_una_entrada_que_no_es_vigente_se_corre_y_dice_por_que(self):
         # AC-074.4. Bug: dar por vigente una entrada de otro digest.
         r = self.rama_con(HARNESS)
-        r.doc({"schema": 1, "celdas": {"build": r.entrada("build", digest="0" * 64)}})
+        r.doc({"schema": 2, "celdas": {"build": r.entrada("build", digest="0" * 64)}})
         p = r.plan()
         self.assertEqual(p["build"][0], "correr")
         self.assertIn("digest de otro árbol", p["build"][1])
@@ -798,7 +811,7 @@ class TestRegistrar(unittest.TestCase):
         # AC-074.4. Bug: atestar con otro toolchain; o borrar una prueba buena por una corrida sin atestar.
         r = Repo(self)
         previa = r.entrada("ios")
-        r.doc({"schema": 1, "celdas": {"ios": previa}})
+        r.doc({"schema": 2, "celdas": {"ios": previa}})
         v = dict(r.pins, ios_sdk="99.0")
         _, doc, err = r.registrar(r.corrida({"ios": {"resultado": "verde", "versiones": v, "segundos": 1},
                                              "build": {"resultado": "verde", "versiones": v, "segundos": 1}}))
@@ -837,93 +850,55 @@ class TestRegistrar(unittest.TestCase):
         # AC-074.4. Bug: reescribir `celdas` sólo con lo de esta corrida.
         r = Repo(self)
         previa = r.entrada("windows-cross")
-        r.doc({"schema": 1, "celdas": {"windows-cross": previa}})
+        r.doc({"schema": 2, "celdas": {"windows-cross": previa}})
         _, doc, _ = r.registrar(r.corrida({"build": "verde"}))
         self.assertEqual(doc["celdas"]["windows-cross"], previa)
 
-    def test_una_corrida_parcial_no_mueve_los_campos_viejos(self):
-        # AC-074.4. Bug: escribir digest/gates/versions en una corrida parcial: el verificador viejo
-        # aceptaría «las cuatro celdas» con tres sin correr.
-        r = Repo(self)
-        viejos = {"digest": "d" * 64, "gates": {"ios": {"status": "pass", "seconds": 1}},
-                  "versions": {"xcode": "viejo"}, "total_seconds": 5, "created_utc": "2026-01-01T00:00:00Z",
-                  "head": "e" * 40}
-        d = {"_comment": "c", "schema": 1}
-        d.update(viejos)
-        r.doc(d)
-        antes = r.leer(ATESTACION)
-        _, doc, _ = r.registrar(r.corrida({"ios": "verde", "build": "verde"}))
-        self.assertEqual({k: doc[k] for k in viejos}, viejos)
-        self.assertEqual(list(doc)[:8], list(d))
-        self.assertEqual(json.dumps(doc, indent=2, ensure_ascii=False)[:30], antes[:30])
-        self.assertIn("ios", doc["celdas"])
+    def test_el_documento_lleva_solo_schema_y_celdas_AC_074_5(self):
+        # AC-074.5 (D98). Bug: seguir escribiendo `digest`, `gates`, `versions`, `_comment` o un schema 1: el CI nuevo ya no
+        # los lee y un campo de «todo verde» que nadie verifica vuelve a ser una segunda prueba.
+        for parcial in (False, True):
+            with self.subTest(parcial=parcial):
+                r = Repo(self)
+                viejo = {"schema": 2, "_comment": "x", "digest": "d" * 64, "gates": {"ios": {"status": "pass"}},
+                         "versions": {"xcode": "viejo"}, "total_seconds": 5, "created_utc": "2026-01-01T00:00:00Z",
+                         "head": "e" * 40, "celdas": {}}
+                r.doc(viejo)
+                celdas = {"ios": "verde", "build": "verde"} if parcial else {c: "verde" for c in LOCALES}
+                rc, doc, err = r.registrar(r.corrida(celdas))
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(list(doc), ["schema", "celdas"])
+                self.assertEqual(doc["schema"], 2)
+                self.assertEqual(set(doc["celdas"]), set(celdas))
 
-    def test_la_corrida_completa_con_guardrails_escribe_los_campos_viejos(self):
-        # AC-074.4. Bug: no escribir lo que el verificador viejo lee: el CI correría todo.
-        r = Repo(self)
-        legado = subprocess.run([sys.executable, "scripts/gate-digest.py"], cwd=r.d, env=_env(),
-                                capture_output=True, text=True).stdout.strip()
-        corrida = r.corrida({c: {"resultado": "verde", "segundos": 10 + i} for i, c in enumerate(LOCALES)}, total=321)
-        rc, doc, err = r.registrar(corrida)
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(doc["digest"], legado)
-        self.assertEqual(doc["gates"], {n: {"status": "pass", "seconds": 10 + LOCALES.index(n)} for n in
-                                        ("cpp-tests-macos", "ios", "build", "windows-cross")})
-        self.assertEqual(doc["versions"], r.pins)
-        self.assertEqual((doc["total_seconds"], doc["created_utc"], doc["schema"]), (321, "2026-12-09T12:00:00Z", 1))
-
-    def test_el_verificador_viejo_acepta_la_corrida_completa(self):
-        # AC-074.4. Bug: un documento nuevo que el verificador del CI (que no se toca) rechaza.
+    def test_lo_que_registra_lo_acepta_verificar_AC_074_5(self):
+        # AC-074.5. Bug: un documento nuevo que el verificador del CI (`verificar`, sin más campos) rechaza.
         r = Repo(self)
         _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
         r.doc(doc)
-        salida = os.path.join(r.raiz, "out")
-        for gate in ("ios", "build", "cpp-tests-macos"):
-            p = subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=r.d, capture_output=True, text=True,
-                               env=_env({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": salida}))
-            self.assertEqual(p.returncode, 0, p.stdout)
-        with open(salida) as f:
-            self.assertEqual(f.read().split(), ["valid=true"] * 3)
+        for celda in LOCALES:
+            rc, out, err = r.cli("verificar", celda)
+            self.assertEqual(rc, 0, (celda, out, err))
 
-    def test_los_campos_viejos_se_verifican_adentro_y_no_por_un_flag(self):
-        # AC-074.4. Bug: confiar en un `completa: true` del llamador: tres celdas verdes no son la corrida completa.
-        r = Repo(self)
-        corrida = r.corrida({"ios": "verde", "build": "verde", "cpp-tests-macos": "verde", "windows-cross": "no-corrida"},
-                            completa=True)
-        _, doc, _ = r.registrar(corrida)
-        for k in ("digest", "gates", "versions", "total_seconds"):
-            self.assertNotIn(k, doc)
-
-    def test_guardrails_en_rojo_atestan_las_celdas_pero_no_los_campos_viejos(self):
-        # AC-074.4. Bug: guardrails rojos que igual escriben el «todo verde» viejo (D42).
-        r = Repo(self)
-        for g in ("rojo", "no-corrida"):
-            _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}, guardrails=g))
-            self.assertEqual(set(doc["celdas"]), set(LOCALES))
-            self.assertNotIn("digest", doc)
-
-    def test_un_pin_al_dia_de_menos_impide_los_campos_viejos(self):
-        # AC-074.4. Bug: escribir el esquema viejo con un toolchain que no es el pin.
+    def test_un_pin_distinto_deja_la_celda_sin_atestar_AC_074_4(self):
+        # AC-074.4. Bug: atestar con un toolchain que no es el pin.
         r = Repo(self)
         v = dict(r.pins, mingw_w64_gcc="1.0")
         c = r.corrida({c: "verde" for c in LOCALES})
         c["celdas"]["windows-cross"]["versiones"] = v
         _, doc, _ = r.registrar(c)
-        self.assertNotIn("digest", doc)
         self.assertNotIn("windows-cross", doc["celdas"])
+        self.assertEqual(set(doc["celdas"]), set(LOCALES) - {"windows-cross"})
 
     def test_una_excepcion_inesperada_sale_con_rc_3_y_sin_documento(self):
-        # AC-074.4. Bug: un fallo que nadie previó (acá, gate-digest.py roto) confundido con «deriva» (rc 1)
-        # o con éxito: gate.sh no tiene que poder leerlo como una corrida normal.
+        # AC-074.4. Bug: un fallo que nadie previó (acá, un `arranque` que no es un objeto) confundido con «deriva»
+        # (rc 1) o con éxito: gate.sh no tiene que poder leerlo como una corrida normal.
         r = Repo(self)
-        r.escribir("scripts/gate-digest.py", r.leer("scripts/gate-digest.py").replace(
-            "def digest(entries):\n", "def digest(entries):\n    raise RuntimeError('roto')\n", 1))
-        r.commit()
         c = r.corrida({c: "verde" for c in LOCALES})
-        c["arranque"]["legado"] = "0" * 64
+        c["arranque"] = [1]
         rc, out, err = r.cli("registrar", "--corrida", self._guardar(r, c))
         self.assertEqual((rc, out), (3, ""))
-        self.assertIn("RuntimeError", err)
+        self.assertIn("AttributeError", err)
 
     def test_digest_de_arranque_distinto_es_error_y_no_escribe(self):
         # AC-074.4. Bug: atestar con el digest de ahora lo que se corrió sobre el de antes (D42: deriva).
@@ -943,15 +918,6 @@ class TestRegistrar(unittest.TestCase):
         r.toca(HARNESS)
         rc, out, _ = r.cli("registrar", "--corrida", self._guardar(r, c))
         self.assertEqual((rc, out), (1, ""))
-
-    def test_deriva_del_digest_viejo_en_una_corrida_completa(self):
-        # AC-074.4. Bug: no recomprobar el digest viejo: el campo digest sería el de otro contenido.
-        r = Repo(self)
-        c = r.corrida({c: "verde" for c in LOCALES})
-        c["arranque"]["legado"] = "f" * 64
-        rc, out, err = r.cli("registrar", "--corrida", self._guardar(r, c))
-        self.assertEqual((rc, out), (1, ""))
-        self.assertIn("deriva", err)
 
     def _guardar(self, r, corrida):
         ruta = os.path.join(r.raiz, "c-%d.json" % len(os.listdir(r.raiz)))
@@ -990,61 +956,34 @@ class TestRegistrar(unittest.TestCase):
         r = Repo(self)
         self.assertFalse(os.path.exists(os.path.join(r.d, ATESTACION)))
         rc, doc, _ = r.registrar(r.corrida({"build": "verde"}))
-        self.assertEqual((rc, doc["schema"], list(doc["celdas"])), (0, 1, ["build"]))
-        self.assertNotIn("digest", doc)
+        self.assertEqual((rc, doc["schema"], list(doc["celdas"])), (0, 2, ["build"]))
+        self.assertEqual(list(doc), ["schema", "celdas"])
 
-    def _valida_para_el_ci(self, r, gate):
-        salida = os.path.join(r.raiz, "out-%s-%d" % (gate, len(os.listdir(r.raiz))))
-        subprocess.run(["bash", "scripts/verify-attestation.sh", gate], cwd=r.d, capture_output=True, text=True,
-                       env=_env({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": salida}))
-        with open(salida) as f:
-            return f.read().strip() == "valid=true"
-
-    def test_una_roja_sobre_el_contenido_del_digest_viejo_quita_su_gate_AC_074_4(self):
-        # AC-074.4 (D53). Bug: la celda roja borra su entrada nueva y deja `gates[celda]` en pass: el verificador del CI
-        # sigue diciendo VALIDA sobre un rojo conocido y el PR saltea el job.
+    def test_una_roja_borra_su_entrada_y_deja_las_otras_AC_074_4(self):
+        # AC-074.4 (D42, D44). Bug: la celda roja deja su `pass` anterior, o se lleva las de las demás.
         for roja in LOCALES:
             with self.subTest(roja=roja):
                 r = Repo(self)
                 _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
                 r.doc(doc)
-                for gate in ("ios", "build", "cpp-tests-macos"):
-                    self.assertTrue(self._valida_para_el_ci(r, gate), "el fixture parte de un documento que el CI acepta: " + gate)
                 rc, nuevo, err = r.registrar(r.corrida({roja: "rojo"}))
                 self.assertEqual(rc, 0, err)
                 esperado = json.loads(json.dumps(doc))
-                del esperado["gates"][roja]
                 del esperado["celdas"][roja]
-                self.assertEqual(nuevo, esperado, "cambió algo más que la celda roja")
-                self.assertIn("campos viejos: gates[%s] quitado" % roja, err)
-                self.assertIn("el resto, intactos", err)
-                r.doc(nuevo)
-                for gate in ("ios", "build", "cpp-tests-macos"):
-                    self.assertEqual(self._valida_para_el_ci(r, gate), gate != roja, "%s con %s roja" % (gate, roja))
+                self.assertEqual(nuevo, esperado)
+                self.assertIn("borrada: %s" % roja, err)
 
-    def test_una_roja_con_el_digest_viejo_de_otro_contenido_no_toca_los_campos_viejos_AC_074_4(self):
-        # AC-074.4 (D53). Bug: quitar `gates[celda]` de una prueba que no es de este contenido: el digest viejo ya
-        # no prueba este árbol, y lo que dice de la celda tampoco.
+    def test_un_archivo_en_schema_1_no_aporta_entradas_y_se_reescribe_en_2_AC_074_5(self):
+        # AC-074.5 (D98). Bug: leer un schema 1 como vigente al registrar: sus entradas (selladas y con el digest de
+        # este árbol) viajarían al documento nuevo como si alguien las hubiera corrido bajo el esquema nuevo.
         r = Repo(self)
-        _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
-        doc["digest"] = "f" * 64
-        r.doc(doc)
-        rc, nuevo, err = r.registrar(r.corrida({"ios": "rojo"}))
+        viejo = r.doc_valido(celdas=["ios", "build"])
+        viejo["schema"] = 1
+        r.doc(viejo)
+        rc, doc, err = r.registrar(r.corrida({"windows-cross": "verde"}))
         self.assertEqual(rc, 0, err)
-        self.assertEqual({k: nuevo[k] for k in nuevo if k != "celdas"}, {k: doc[k] for k in doc if k != "celdas"})
-        self.assertNotIn("quitado", err)
-        self.assertNotIn("ios", nuevo["celdas"])
-
-    def test_una_roja_sin_gate_viejo_que_quitar_deja_el_documento_como_estaba_AC_074_4(self):
-        # AC-074.4 (D53). Bug: reescribir `gates` aunque no tenga la celda (el documento cambiaría sin motivo).
-        r = Repo(self)
-        _, doc, _ = r.registrar(r.corrida({c: "verde" for c in LOCALES}))
-        del doc["gates"]["ios"]
-        r.doc(doc)
-        rc, nuevo, err = r.registrar(r.corrida({"ios": "rojo"}))
-        self.assertEqual(rc, 0, err)
-        self.assertEqual({k: nuevo[k] for k in nuevo if k != "celdas"}, {k: doc[k] for k in doc if k != "celdas"})
-        self.assertNotIn("quitado", err)
+        self.assertEqual((doc["schema"], list(doc["celdas"])), (2, ["windows-cross"]))
+        self.assertIn("descartadas: el archivo es schema 1", err)
 
     def test_una_clave_ajena_hostil_se_avisa_en_una_linea_y_sin_escapes_AC_074_4(self):
         # AC-074.4 (D55). Bug: la clave de una «celda» de otra rama se imprime tal cual.
@@ -1076,6 +1015,19 @@ class TestRegistrar(unittest.TestCase):
 
 
 class TestEstado(unittest.TestCase):
+    def test_un_archivo_en_schema_1_no_deja_ninguna_celda_atestada_AC_074_5(self):
+        # AC-074.5 (D98). Bug: `estado` lee un schema 1 como vigente y dice «atestada» de lo que el CI ya no lee.
+        r = Repo(self)
+        d = r.doc_valido()
+        d["schema"] = 1
+        r.rama("f")
+        r.doc(d)
+        r.toca(CPP)
+        filas, _ = r.estado()
+        for c in LOCALES:
+            self.assertNotEqual(filas[c][0], "atestada", c)
+            self.assertIn("schema", filas[c][1], c)
+
     def test_una_linea_por_celda_en_el_orden_del_filtro(self):
         # AC-074.8. Bug: faltan celdas (las que el CI corre) o se pierde su estado.
         r = Repo(self)
@@ -1132,7 +1084,7 @@ class TestEstado(unittest.TestCase):
         r = Repo(self)
         r.rama("f")
         r.toca(CPP)
-        r.doc({"schema": 1, "celdas": {"ios": r.entrada("ios", digest="1" * 64)}})
+        r.doc({"schema": 2, "celdas": {"ios": r.entrada("ios", digest="1" * 64)}})
         rc, out, _ = r.cli("estado", "--base", "master")
         self.assertEqual(rc, 0)
         self.assertNotRegex(out, r"\bpass\b")
@@ -1143,12 +1095,12 @@ class TestEstado(unittest.TestCase):
         r.rama("f")
         r.toca(CPP)
         e = r.entrada(MACOS, salteados_por_recurso=16, sf3=None)
-        r.doc({"schema": 1, "celdas": {MACOS: e}})
+        r.doc({"schema": 2, "celdas": {MACOS: e}})
         filas, _ = r.estado()
         self.assertEqual(filas[MACOS][0], "atestada")
         self.assertIn("salteados por recurso 16", filas[MACOS][1])
         self.assertIn("sf3 ausente", filas[MACOS][1])
-        r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS)}})
+        r.doc({"schema": 2, "celdas": {MACOS: r.entrada(MACOS)}})
         filas, _ = r.estado()
         self.assertIn("sf3 presente (origen ../NoisyPad", filas[MACOS][1])
 
@@ -1172,12 +1124,12 @@ class TestEstado(unittest.TestCase):
         r.rama("f")
         r.escribir("gradle.properties", "version=1.1.0\n")
         r.commit()
-        r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS, sf3=None)}})
+        r.doc({"schema": 2, "celdas": {MACOS: r.entrada(MACOS, sf3=None)}})
         filas, _ = r.estado()
         self.assertEqual(filas[MACOS][0], "falta")
         self.assertIn("release", filas[MACOS][1])
         # AC-074.10. D77: los salteados por recurso se nombran y ya no bloquean; lo que bloquea es el .sf3 ausente.
-        r.doc({"schema": 1, "celdas": {MACOS: r.entrada(MACOS, salteados_por_recurso=28)}})
+        r.doc({"schema": 2, "celdas": {MACOS: r.entrada(MACOS, salteados_por_recurso=28)}})
         filas, _ = r.estado()
         self.assertEqual(filas[MACOS][0], "atestada")
         self.assertIn("salteados por recurso 28", filas[MACOS][1])
@@ -1248,7 +1200,7 @@ def merge(r, a, b, commitear=False):
 class TestResolver(unittest.TestCase):
     def preparar(self, base_doc, doc_a, doc_b, cambios_a=None, cambios_b=None):
         r = Repo(self)
-        r.doc(base_doc(r) if base_doc else {"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.doc(base_doc(r) if base_doc else {"schema": 2, "head": "base", "celdas": {}})
         r.commit("atestación base")
         base = "master"
         lado(r, "a", base, cambios_a or {SOLO_IOS: "// a\n"}, doc_a)
@@ -1263,7 +1215,7 @@ class TestResolver(unittest.TestCase):
     def test_merge_real_con_conflicto_y_cada_lado_con_celdas_distintas(self):
         # AC-074.5. Bug: quedarse con un lado entero (se pierde la prueba del otro) o con ninguno.
         def hacer(celda, head):
-            return lambda r: {"_comment": "c", "schema": 1, "head": head,
+            return lambda r: {"schema": 2, "head": head,
                               "celdas": {celda: r.entrada(celda)}}
         r = self.preparar(None, hacer("ios", "lado-a"), hacer("build", "lado-b"))
         self.assertIn("local-gate.json", r.git("diff", "--name-only", "--diff-filter=U"))
@@ -1283,12 +1235,12 @@ class TestResolver(unittest.TestCase):
 
         def doc_b(r):
             copiada = r.entrada("ios", digest=base_digests["ios"])
-            return {"_comment": "c", "schema": 1, "head": "b", "celdas": {"ios": copiada}}
+            return {"schema": 2, "head": "b", "celdas": {"ios": copiada}}
         r = Repo(self)
         base_digests.update(r.digests())
-        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.doc({"schema": 2, "head": "base", "celdas": {}})
         r.commit()
-        lado(r, "a", "master", {SOLO_IOS: "// a\n"}, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {}})
+        lado(r, "a", "master", {SOLO_IOS: "// a\n"}, lambda r: {"schema": 2, "head": "a", "celdas": {}})
         lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, doc_b)
         merge(r, "a", "b")
         rc, doc, err = self.resolver(r)
@@ -1302,8 +1254,8 @@ class TestResolver(unittest.TestCase):
         def doc_b(r):
             e = r.entrada("build")
             e["sello"] = "0" * 64
-            return {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": e}}
-        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {}}, doc_b)
+            return {"schema": 2, "head": "b", "celdas": {"build": e}}
+        r = self.preparar(None, lambda r: {"schema": 2, "head": "a", "celdas": {}}, doc_b)
         rc, doc, err = self.resolver(r)
         self.assertEqual(doc["celdas"], {})
         self.assertIn("sello", err)
@@ -1314,8 +1266,8 @@ class TestResolver(unittest.TestCase):
             e = r.entrada("ios")
             e["versiones"]["xcode"] = "25.0"
             e["sello"] = sellar("ios", e)
-            return {"_comment": "c", "schema": 1, "head": "a", "celdas": {"ios": e}}
-        r = self.preparar(None, doc_a, lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {}})
+            return {"schema": 2, "head": "a", "celdas": {"ios": e}}
+        r = self.preparar(None, doc_a, lambda r: {"schema": 2, "head": "b", "celdas": {}})
         rc, doc, err = self.resolver(r)
         self.assertNotIn("ios", doc["celdas"])
         self.assertIn("pin propio distinto", err)
@@ -1324,8 +1276,8 @@ class TestResolver(unittest.TestCase):
         # AC-074.5. Bug: el digest de cada lado en vez del del árbol resultante: A cambió un archivo de
         # ios y B otro; la prueba de ios de B (hecha sin el cambio de A) no prueba lo que se mergea.
         def doc_b(r):
-            return {"_comment": "c", "schema": 1, "head": "b", "celdas": {"ios": r.entrada("ios")}}
-        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {}}, doc_b,
+            return {"schema": 2, "head": "b", "celdas": {"ios": r.entrada("ios")}}
+        r = self.preparar(None, lambda r: {"schema": 2, "head": "a", "celdas": {}}, doc_b,
                           {SOLO_IOS: "// a\n"}, {HARNESS: "// b\n"})
         rc, doc, err = self.resolver(r)
         self.assertNotIn("ios", doc["celdas"])
@@ -1336,8 +1288,8 @@ class TestResolver(unittest.TestCase):
         for campo, valor in (("creada_utc", "ayer"), ("head", "no-soy-un-sha")):
             with self.subTest(campo=campo):
                 def doc_b(r):
-                    return {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": r.entrada("build", **{campo: valor})}}
-                r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {}}, doc_b)
+                    return {"schema": 2, "head": "b", "celdas": {"build": r.entrada("build", **{campo: valor})}}
+                r = self.preparar(None, lambda r: {"schema": 2, "head": "a", "celdas": {}}, doc_b)
                 rc, doc, err = self.resolver(r)
                 self.assertEqual(rc, 0, err)
                 self.assertNotIn("build", doc["celdas"])
@@ -1354,9 +1306,9 @@ class TestResolver(unittest.TestCase):
 
         # el resolutor: un conflicto en un archivo de nombre hostil, y una entrada de HEAD con un digest hostil
         r = Repo(self)
-        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.doc({"schema": 2, "head": "base", "celdas": {}})
         r.commit()
-        hacer = lambda h: (lambda r: {"_comment": "c", "schema": 1, "head": h, "celdas": {}})
+        hacer = lambda h: (lambda r: {"schema": 2, "head": h, "celdas": {}})
         nombre = "harness/" + malo + ".kt"
         lado(r, "a", "master", {nombre: "uno\n"}, hacer("a"))
         lado(r, "b", "master", {nombre: "otro\n"}, hacer("b"))
@@ -1368,8 +1320,8 @@ class TestResolver(unittest.TestCase):
         self.assertIn("FALSO", err)
 
         def doc_a(r):
-            return {"_comment": "c", "schema": 1, "head": "a", "celdas": {"ios": r.entrada("ios", digest=malo + "x" * 20)}}
-        r = self.preparar(None, doc_a, lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {}})
+            return {"schema": 2, "head": "a", "celdas": {"ios": r.entrada("ios", digest=malo + "x" * 20)}}
+        r = self.preparar(None, doc_a, lambda r: {"schema": 2, "head": "b", "celdas": {}})
         rc, doc, err = self.resolver(r)
         self.assertEqual(rc, 0, err)
         sin_escapes(err)
@@ -1380,8 +1332,8 @@ class TestResolver(unittest.TestCase):
     def test_si_head_trae_celdas_y_le_falta_una_que_prueba_el_otro_lado_lo_avisa_AC_074_5(self):
         # AC-074.5 (D54). Bug: la prueba del otro lado se conserva sin decir que HEAD no la traía: quien mira el
         # diff del merge no sabe de dónde salió la celda.
-        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {"ios": r.entrada("ios")}},
-                          lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": r.entrada("build")}})
+        r = self.preparar(None, lambda r: {"schema": 2, "head": "a", "celdas": {"ios": r.entrada("ios")}},
+                          lambda r: {"schema": 2, "head": "b", "celdas": {"build": r.entrada("build")}})
         rc, doc, err = self.resolver(r)
         self.assertEqual(rc, 0, err)
         self.assertEqual(set(doc["celdas"]), {"ios", "build"}, "la prueba del otro lado se conserva igual")
@@ -1394,8 +1346,8 @@ class TestResolver(unittest.TestCase):
     def test_si_head_no_trae_el_bloque_celdas_no_hay_aviso_AC_074_5(self):
         # AC-074.5 (D54). Bug: avisar siempre: una rama que nunca tuvo `celdas` (la atestación vieja) llenaría de
         # ruido cada merge.
-        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "head": "a"},
-                          lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {"build": r.entrada("build")}})
+        r = self.preparar(None, lambda r: {"schema": 2, "head": "a"},
+                          lambda r: {"schema": 2, "head": "b", "celdas": {"build": r.entrada("build")}})
         rc, doc, err = self.resolver(r)
         self.assertEqual(rc, 0, err)
         self.assertEqual(set(doc["celdas"]), {"build"})
@@ -1411,9 +1363,9 @@ class TestResolver(unittest.TestCase):
     def test_otro_conflicto_pendiente_se_niega(self):
         # AC-074.5. Bug: resolver con otros archivos en conflicto: se apura un merge a medio hacer.
         r = Repo(self)
-        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.doc({"schema": 2, "head": "base", "celdas": {}})
         r.commit()
-        hacer = lambda h: (lambda r: {"_comment": "c", "schema": 1, "head": h, "celdas": {}})
+        hacer = lambda h: (lambda r: {"schema": 2, "head": h, "celdas": {}})
         lado(r, "a", "master", {HARNESS: "// uno\n"}, hacer("a"))
         lado(r, "b", "master", {HARNESS: "// otro\n"}, hacer("b"))
         merge(r, "a", "b")
@@ -1425,7 +1377,7 @@ class TestResolver(unittest.TestCase):
     def test_un_lado_sin_el_archivo_cuenta_como_vacio_y_lo_dice(self):
         # AC-074.5. Bug: romper (o inventar entradas) cuando un lado nunca tuvo la atestación.
         r = Repo(self)
-        lado(r, "a", "master", {SOLO_IOS: "// a\n"}, lambda r: {"_comment": "c", "schema": 1, "head": "a",
+        lado(r, "a", "master", {SOLO_IOS: "// a\n"}, lambda r: {"schema": 2, "head": "a",
                                                                "celdas": {"ios": r.entrada("ios")}})
         lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, lambda r: None)
         merge(r, "a", "b")
@@ -1437,7 +1389,7 @@ class TestResolver(unittest.TestCase):
     def test_un_lado_ilegible_cuenta_como_vacio_y_lo_dice(self):
         # AC-074.5. Bug: un JSON roto de un lado que tira abajo el resolutor entero.
         r = Repo(self)
-        lado(r, "a", "master", {SOLO_IOS: "// a\n"}, lambda r: {"_comment": "c", "schema": 1, "head": "a",
+        lado(r, "a", "master", {SOLO_IOS: "// a\n"}, lambda r: {"schema": 2, "head": "a",
                                                                "celdas": {"ios": r.entrada("ios")}})
         lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, lambda r: {"x": 1})
         r.escribir(ATESTACION, "{roto")
@@ -1452,16 +1404,16 @@ class TestResolver(unittest.TestCase):
         # entrada híbrida pasa: «celda, digest, versiones, estado» tienen que cerrar juntos.
         r = Repo(self)
         base_e = r.entrada("build")
-        r.doc({"_comment": "c", "schema": 1, "celdas": {"build": base_e}})
+        r.doc({"schema": 2, "celdas": {"build": base_e}})
         r.commit("atestación base")
         d0 = r.digests()["build"]
 
         def doc_a(r):
-            return {"_comment": "c", "schema": 1, "celdas": {"build": r.entrada("build")}}
+            return {"schema": 2, "celdas": {"build": r.entrada("build")}}
 
         def doc_b(r):
             e = dict(base_e, segundos=999)  # sello viejo: nadie lo recalculó
-            return {"_comment": "c", "schema": 1, "celdas": {"build": e}}
+            return {"schema": 2, "celdas": {"build": e}}
         lado(r, "a", "master", {SOLO_BUILD: "// a\n"}, doc_a)
         lado(r, "b", "master", {SOLO_IOS: "// b\n"}, doc_b)
         out = merge(r, "a", "b")
@@ -1479,12 +1431,12 @@ class TestResolver(unittest.TestCase):
     def _dos_validas(self, e_a, e_b):
         # Los dos lados prueban cpp-tests-macos para el mismo árbol (A toca un archivo de ios, B uno de build).
         r = Repo(self)
-        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
+        r.doc({"schema": 2, "head": "base", "celdas": {}})
         r.commit()
         lado(r, "a", "master", {SOLO_IOS: "// a\n"},
-             lambda r: {"_comment": "c", "schema": 1, "head": "a", "celdas": {MACOS: r.entrada(MACOS, **e_a)}})
+             lambda r: {"schema": 2, "head": "a", "celdas": {MACOS: r.entrada(MACOS, **e_a)}})
         lado(r, "b", "master", {SOLO_BUILD: "// b\n"},
-             lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {MACOS: r.entrada(MACOS, **e_b)}})
+             lambda r: {"schema": 2, "head": "b", "celdas": {MACOS: r.entrada(MACOS, **e_b)}})
         merge(r, "a", "b")
         rc, doc, err = self.resolver(r)
         self.assertEqual(rc, 0, err)
@@ -1501,46 +1453,68 @@ class TestResolver(unittest.TestCase):
         self.assertEqual(self._dos_validas(vieja, nueva)["segundos"], 4)
         self.assertEqual(self._dos_validas(nueva, vieja)["segundos"], 4)
 
-    def test_los_campos_viejos_viajan_juntos_del_lado_que_coincide_con_gate_digest(self):
-        # AC-074.5. Bug: mezclar `digest` de un lado con `gates` del otro, o tomar siempre HEAD.
-        r = Repo(self)
-        r.doc({"_comment": "c", "schema": 1, "head": "base", "celdas": {}})
-        r.commit()
-        lado(r, "a", "master", {PROSA: "// a\n"},
-             lambda r: {"_comment": "c", "schema": 1, "digest": "a" * 64, "gates": {"ios": {"status": "pass", "seconds": 1}},
-                        "versions": {"xcode": "A"}, "total_seconds": 1, "created_utc": "2026-12-01T00:00:00Z",
-                        "head": "a", "celdas": {}})
+    def test_el_documento_resuelto_lleva_solo_schema_y_celdas_AC_074_5(self):
+        # AC-074.5 (D98). Bug: copiar al documento resuelto los campos viejos de un lado (`digest`, `gates`, `versions`,
+        # `_comment`) o un schema que no es el 2.
+        def con_viejos(letra):
+            return lambda r: {"schema": 2, "_comment": "x", "digest": letra * 64, "gates": {letra: {}},
+                              "versions": {"xcode": letra}, "total_seconds": 1, "created_utc": "x", "head": letra,
+                              "celdas": {}}
+        r = self.preparar(None, con_viejos("a"), con_viejos("b"))
+        rc, doc, err = self.resolver(r)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(list(doc), ["schema", "celdas"])
+        self.assertEqual(doc["schema"], 2)
 
-        def doc_b(r):
-            legado = subprocess.run([sys.executable, "scripts/gate-digest.py"], cwd=r.d, env=_env(),
-                                    capture_output=True, text=True).stdout.strip()
-            return {"_comment": "c", "schema": 1, "digest": legado, "gates": {"build": {"status": "pass", "seconds": 2}},
-                    "versions": {"xcode": "B"}, "total_seconds": 2, "created_utc": "2026-12-02T00:00:00Z",
-                    "head": "b", "celdas": {}}
-        lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, doc_b)
-        # El árbol resultante tiene el cambio de código de B y la prosa de A: su digest viejo es el de B.
+    def test_un_lado_en_schema_1_no_aporta_ninguna_entrada_AC_074_5(self):
+        # AC-074.5 (D98). Bug: tomar una entrada vigente (sellada, con el digest de este árbol) de un lado que está en el
+        # esquema viejo: lo que el CI nuevo ya no lee volvería a probar algo.
+        for lado_viejo in ("HEAD", "MERGE_HEAD"):
+            with self.subTest(lado_viejo=lado_viejo):
+                r = Repo(self)
+                r.doc({"schema": 2, "head": "base", "celdas": {}})
+                r.commit()
+
+                def doc(letra, schema):
+                    return lambda r: {"schema": schema, "head": letra, "celdas": {"ios": r.entrada("ios")}}
+                lado(r, "a", "master", {PROSA: "// a\n"}, doc("a", 1 if lado_viejo == "HEAD" else 2))
+                lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, doc("b", 1 if lado_viejo == "MERGE_HEAD" else 2))
+                merge(r, "a", "b")
+                rc, nuevo, err = self.resolver(r)
+                self.assertEqual(rc, 0, err)
+                self.assertIn("ios", nuevo["celdas"], "el lado en schema 2 sí aporta")
+                self.assertEqual(
+                    sum(1 for l in err.splitlines() if l.startswith("conservada: ios")), 1, err)
+                self.assertIn("schema 1", err)
+                self.assertIn("conservada: ios de %s" % ("MERGE_HEAD" if lado_viejo == "HEAD" else "HEAD"), err)
+
+    def test_si_los_dos_lados_estan_en_schema_1_no_queda_ninguna_entrada_AC_074_5(self):
+        # AC-074.5 (D98). Bug: «ningún lado en schema 2» tratado como error (rc != 0) o como «conservar lo que haya».
+        r = Repo(self)
+        r.doc({"schema": 2, "head": "base", "celdas": {}})
+        r.commit()
+        lado(r, "a", "master", {PROSA: "// a\n"}, lambda r: {"schema": 1, "head": "a", "celdas": {"ios": r.entrada("ios")}})
+        lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, lambda r: {"schema": 1, "head": "b", "celdas": {"build": r.entrada("build")}})
+        merge(r, "a", "b")
+        rc, doc, err = self.resolver(r)
+        self.assertEqual((rc, doc), (0, {"schema": 2, "celdas": {}}), err)
+
+    def test_el_aviso_de_head_sin_la_celda_no_sale_si_head_esta_en_schema_1_AC_074_5(self):
+        # AC-074.5 (D98). Bug: avisar «HEAD trae el bloque celdas sin X» de un HEAD que, en schema 1, no trae ninguno.
+        r = Repo(self)
+        r.doc({"schema": 2, "head": "base", "celdas": {}})
+        r.commit()
+        lado(r, "a", "master", {PROSA: "// a\n"}, lambda r: {"schema": 1, "head": "a", "celdas": {"build": r.entrada("build")}})
+        lado(r, "b", "master", {SOLO_BUILD: "// b\n"}, lambda r: {"schema": 2, "head": "b", "celdas": {"ios": r.entrada("ios")}})
         merge(r, "a", "b")
         rc, doc, err = self.resolver(r)
         self.assertEqual(rc, 0, err)
-        self.assertEqual((doc["versions"], doc["head"], doc["total_seconds"]), ({"xcode": "B"}, "b", 2))
-        self.assertEqual(doc["gates"], {"build": {"status": "pass", "seconds": 2}})
-        self.assertIn("campos viejos: de MERGE_HEAD", err)
-
-    def test_si_ningun_lado_coincide_los_campos_viejos_son_los_de_head(self):
-        # AC-074.5. Bug: inventar un digest viejo o mezclar lados cuando ninguno prueba el árbol resultante.
-        def viejos(letra):
-            return lambda r: {"_comment": "c", "schema": 1, "digest": letra * 64, "gates": {letra: {}},
-                              "versions": {"xcode": letra}, "total_seconds": 1, "created_utc": "x", "head": letra,
-                              "celdas": {}}
-        r = self.preparar(None, viejos("a"), viejos("b"))
-        rc, doc, err = self.resolver(r)
-        self.assertEqual((doc["digest"], doc["versions"], doc["head"]), ("a" * 64, {"xcode": "a"}, "a"))
-        self.assertIn("campos viejos: de HEAD", err)
+        self.assertNotIn("aviso: HEAD trae el bloque celdas", err)
 
     def test_no_escribe_ni_commitea(self):
         # AC-074.5. Bug: una segunda mano sobre el archivo y el índice (D45: lo hace gate.sh).
-        r = self.preparar(None, lambda r: {"_comment": "c", "schema": 1, "celdas": {}},
-                          lambda r: {"_comment": "c", "schema": 1, "head": "b", "celdas": {}})
+        r = self.preparar(None, lambda r: {"schema": 2, "celdas": {}},
+                          lambda r: {"schema": 2, "head": "b", "celdas": {}})
         antes = r.git("status", "--porcelain")
         head = r.git("rev-parse", "HEAD")
         self.resolver(r)
@@ -1807,7 +1781,7 @@ def entrada_pura(celda, digest=None, pins=None, **over):
 
 
 def doc_puro(celdas=LOCALES, **over):
-    return {"_comment": "c", "schema": 1, "celdas": {c: entrada_pura(c, **over.get(c, {})) for c in celdas}}
+    return {"schema": 2, "celdas": {c: entrada_pura(c, **over.get(c, {})) for c in celdas}}
 
 
 def fuente(nombre, doc, estado="ok", motivo=None):
@@ -1875,7 +1849,7 @@ class TestProbadaFuncion(unittest.TestCase):
         # AC-074.10. Bug: una entrada hecha con otro toolchain contada como vigente.
         viejos = dict(PINS)
         viejos["xcode"] = "0.0"
-        doc = {"schema": 1, "celdas": {c: entrada_pura(c, pins=viejos) for c in LOCALES}}
+        doc = {"schema": 2, "celdas": {c: entrada_pura(c, pins=viejos) for c in LOCALES}}
         res = probada([fuente("el árbol", doc)], jobs_ok())
         for c in LOCALES:
             self.assertFalse(res[c]["ok"], c)
@@ -2133,6 +2107,32 @@ class TestProbadaSubcomando(unittest.TestCase):
         filas = self.verde(r, r.probada())
         self.assertEqual(filas["build"]["fuente"], "origin/master")
 
+    def test_un_arbol_de_S_en_schema_1_no_prueba_ninguna_celda_local_AC_074_5(self):
+        # AC-074.5 (D98). Bug: `probada` lee un schema 1 como vigente: un release saldría con una prueba del esquema retirado.
+        for donde in ("arbol", "master", "rama"):
+            with self.subTest(donde=donde):
+                r = RepoRel(self)
+                viejo = r.doc_valido()
+                viejo["schema"] = 1
+                if donde == "arbol":
+                    r.doc(viejo)
+                    r.commit("atestación en el árbol")
+                    r.suelto()
+                    r.master()
+                    s = r.sha()
+                else:
+                    s = r.escenario(doc_en_arbol=False)
+                    if donde == "master":
+                        r.master(r.aparte(s, {ATESTACION: r.doc_texto(viejo)}))
+                    else:
+                        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto(viejo)}))
+                rc, out, err = r.probada()
+                self.assertEqual(rc, 1, out + err)
+                filas = r.filas(out)
+                for c in LOCALES:
+                    self.assertFalse(filas[c]["ok"], (donde, c))
+                    self.assertIn("schema", filas[c]["motivo"])
+
     def test_la_rama_atestacion_S_prueba_si_desciende_y_toca_sólo_la_atestacion(self):
         # AC-074.11. Bug: que la salida documentada de la negativa no salga (D79): la prueba subida a la rama.
         r = RepoRel(self)
@@ -2140,6 +2140,77 @@ class TestProbadaSubcomando(unittest.TestCase):
         r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto()}))
         filas = self.verde(r, r.probada())
         self.assertEqual(filas["ios"]["fuente"], "atestacion/" + s[:12])
+
+    def _linea_de_punta(self, texto):
+        return [l for l in texto.splitlines() if l.startswith("punta de la rama")]
+
+    def test_la_punta_de_la_rama_se_muestra_con_autor_fecha_y_firma_AC_074_11(self):
+        # AC-074.11 (D101, D93.3). Bug: la rama `atestacion/<S>` es un push directo sin diff: si prueba, quien lee el
+        # resumen no ve quién ni cuándo la dejó ni si git la da por firmada.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.git("config", "user.name", "Ana Perez")
+        punta = r.aparte(s, {ATESTACION: r.doc_texto()})
+        origen = r.sha()
+        r.suelto(punta)
+        r.git("commit", "-q", "--amend", "--no-edit", "--date=2001-02-03T04:05:06+00:00")  # la fecha del autor no es la del commit
+        punta = r.sha()
+        r.suelto(origen)
+        r.rama_att(s, punta)
+        resumen = os.path.join(r.raiz, "resumen.md")
+        rc, out, err = r.probada("--resumen", resumen)
+        self.assertEqual(rc, 0, out + err)
+        fecha = r.git("log", "-1", "--format=%cI", punta).strip()
+        self.assertNotIn("2001-02-03", fecha)
+        lineas = self._linea_de_punta(err)
+        self.assertEqual(len(lineas), 1, err)
+        for esperado in (punta[:12], "autor Ana Perez", "fecha " + fecha, "firma N"):
+            self.assertIn(esperado, lineas[0])
+        with open(resumen, encoding="utf-8") as f:
+            self.assertIn(lineas[0], f.read())
+
+    def test_la_punta_informa_y_no_decide_AC_074_11(self):
+        # AC-074.11 (D101). Bug: que una firma ausente o un autor raro cambie el veredicto: sin llaves en el runner todo
+        # da `N` y trabaría todo release.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        r.git("config", "user.name", "Quien Sea")
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto()}))
+        rc, out, err = r.probada()
+        filas = self.verde(r, (rc, out, err))
+        self.assertEqual(len(self._linea_de_punta(err)), 1)
+        self.assertEqual(filas["ios"]["fuente"], "atestacion/" + s[:12])
+
+    def test_la_punta_no_se_muestra_si_la_rama_no_es_fuente_AC_074_11(self):
+        # AC-074.11 (D101). Bug: mostrar la punta de una rama que no se consultó (el árbol de S ya probó todo).
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=True)
+        r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto()}))
+        rc, out, err = r.probada()
+        self.verde(r, (rc, out, err))
+        self.assertEqual(self._linea_de_punta(err), [])
+
+    def test_el_autor_de_la_punta_es_dato_hostil_AC_074_11(self):
+        # AC-074.11 (D101). Bug: el nombre de autor llega crudo al log y al resumen: `::` al inicio de línea o `##[` es
+        # un comando del runner, y un escape de terminal se ejecuta en la consola de quien lee.
+        r = RepoRel(self)
+        s = r.escenario(doc_en_arbol=False)
+        for malo in ("::add-mask::x", "x ##[error]y", "\x1b[31mrojo\x1b[0m @evil <b>", "a" * 500):
+            with self.subTest(autor=malo[:20]):
+                r.git("config", "user.name", malo)
+                r.rama_att(s, r.aparte(s, {ATESTACION: r.doc_texto()}, "con autor " + malo[:5]))
+                resumen = os.path.join(r.raiz, "resumen-%d.md" % len(os.listdir(r.raiz)))
+                rc, out, err = r.probada("--resumen", resumen)
+                with open(resumen, encoding="utf-8") as f:
+                    md = f.read()
+                self.assertEqual(len(self._linea_de_punta(err)), 1, err)
+                for texto in (out, err, md):
+                    self.assertNotIn("##[", texto)
+                    self.assertNotIn("\x1b", texto)
+                    self.assertNotIn("<b>", texto)
+                    for l in texto.splitlines():
+                        self.assertFalse(l.lstrip().startswith("::"), l)
+                        self.assertLess(len(l), 600)
 
     def test_las_fuentes_se_completan_celda_por_celda(self):
         # AC-074.10. Bug: exigir las cuatro en una sola fuente: la rama puede traer sólo lo que faltaba.
@@ -2214,7 +2285,7 @@ class TestProbadaSubcomando(unittest.TestCase):
         r = RepoRel(self)
         s = r.escenario(doc_en_arbol=False)
         c1 = r.aparte(s, {ATESTACION: r.doc_texto()})
-        c2 = r.aparte(c1, {ATESTACION: r.doc_texto({"schema": 1, "celdas": {}})}, "revierte")
+        c2 = r.aparte(c1, {ATESTACION: r.doc_texto({"schema": 2, "celdas": {}})}, "revierte")
         r.rama_att(s, c2)
         self.negada(r, r.probada(), LOCALES)
 
@@ -2223,7 +2294,7 @@ class TestProbadaSubcomando(unittest.TestCase):
         r = RepoRel(self)
         s = r.escenario(doc_en_arbol=False)
         c1 = r.aparte(s, {ATESTACION: r.doc_texto()})
-        c2 = r.aparte(c1, {ATESTACION: r.doc_texto({"schema": 1, "celdas": {}})}, "revierte")
+        c2 = r.aparte(c1, {ATESTACION: r.doc_texto({"schema": 2, "celdas": {}})}, "revierte")
         r.master(c2)
         self.negada(r, r.probada(), LOCALES)
 
@@ -2638,7 +2709,7 @@ class TestJobsDelRun(unittest.TestCase):
         self.assertEqual(self.escrito()["jobs"]["ios"], "success")
 
     def test_no_mira_la_conclusion_del_run_entero(self):
-        # AC-074.11. Bug (D71): un run en `failure` por la sombra (gate-final) bloquea aunque las ocho celdas estén verdes.
+        # AC-074.11. Bug (D71): un run en `failure` por gate-final (que no es celda) bloquea aunque las ocho celdas estén verdes.
         servir_run(self.api, run_d(conclusion="failure"), ocho_jobs() + [job_d("gate-final", "failure")])
         rc, _, err = self.correr()
         self.assertEqual(rc, 0, err)
@@ -2743,7 +2814,7 @@ class TestJobsDelRun(unittest.TestCase):
             self.assertFalse(os.path.exists(self.salida), nombre)
 
     def test_termina_con_las_ocho_completas_aunque_el_run_siga_corriendo(self):
-        # AC-074.11. Bug: esperar a gate-final (en sombra, no es celda): el publish esperaría por un job que no decide.
+        # AC-074.11. Bug: esperar a gate-final (que no es celda): el publish esperaría por un job que no decide.
         servir_run(self.api, run_d(status="in_progress", conclusion=None), ocho_jobs() + [job_d("gate-final", None, "in_progress")])
         rc, _, err = self.correr()
         self.assertEqual(rc, 0, err)
@@ -2880,6 +2951,178 @@ class TestJobsDelRun(unittest.TestCase):
         servir_run(self.api, run_d(), ocho_jobs())
         self.assertEqual(self.correr()[0], 0)
         self.assertEqual(self.escrito()["sha"], SHA_A)
+
+
+def sha_n(i):
+    return "%040x" % (0x1000 + i)
+
+
+class TestBasesVerdes(unittest.TestCase):
+    """AC-074.9: la base por celda de un push a master, sobre respuestas grabadas (`bases-verdes`)."""
+
+    def setUp(self):
+        self.api = Api(self)
+
+    def correr(self, *shas, env=None):
+        return cli_api(self.api, "bases-verdes", *shas, env=env)
+
+    def tabla(self, out):
+        filas = [l.split("\t") for l in out.splitlines()]
+        self.assertEqual([f[0] for f in filas], OCHO, out)
+        return {f[0]: f[1] for f in filas}
+
+    def servir(self, i, numero=1, **concl):
+        s = sha_n(i)
+        servir_run(self.api, run_d(id=900 + i, numero=numero, sha=s), ocho_jobs(sha=s, run_id=900 + i, **concl))
+
+    def test_la_base_es_distinta_por_celda_AC_074_9(self):
+        # AC-074.9. Bug: una sola base para todas (el último verde del run entero): ios rojo en el más nuevo y lints verde ahí.
+        self.servir(1, ios="failure", build="failure")
+        self.servir(2, ios="failure")
+        self.servir(3)
+        rc, out, err = self.correr(sha_n(1), sha_n(2), sha_n(3))
+        self.assertEqual(rc, 0, err)
+        t = self.tabla(out)
+        self.assertEqual(t["lints"], sha_n(1))
+        self.assertEqual(t["build"], sha_n(2))
+        self.assertEqual(t["ios"], sha_n(3))
+        self.api.solo_get(self)
+
+    def test_un_job_skipped_no_es_base_AC_074_9(self):
+        # AC-074.9. Bug: tomar un job `skipped` (verde en la UI) como «corrió»: ios no corrió en ese commit.
+        self.servir(1, ios="skipped", cpp_tests_macos="skipped")
+        self.servir(2)
+        rc, out, err = self.correr(sha_n(1), sha_n(2))
+        self.assertEqual(rc, 0, err)
+        t = self.tabla(out)
+        self.assertEqual((t["ios"], t["cpp-tests-macos"], t["lints"]), (sha_n(2), sha_n(2), sha_n(1)))
+
+    def test_un_job_sin_terminar_no_es_base_AC_074_9(self):
+        # AC-074.9. Bug: un job en curso (sin conclusión) tomado como verde.
+        self.servir(1, ios=None)
+        self.servir(2)
+        rc, out, err = self.correr(sha_n(1), sha_n(2))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["ios"], sha_n(2))
+
+    def test_lee_solo_el_ultimo_intento_filter_latest_AC_074_9(self):
+        # AC-074.9 (D89). Bug: mirar todos los intentos: un success viejo tapa el failure del último intento.
+        s1 = sha_n(1)
+        self.api.poner(ep_runs(s1), {"total_count": 1, "workflow_runs": [run_d(id=901, sha=s1)]})
+        self.api.poner(ep_jobs(901), {"total_count": 8, "jobs": ocho_jobs(sha=s1, run_id=901, ios="failure")})
+        self.api.poner(ep_jobs(901).replace("filter=latest", "filter=all"),
+                       {"total_count": 9, "jobs": ocho_jobs(sha=s1, run_id=901) + [job_d("ios", sha=s1, run_id=901)]})
+        self.servir(2)
+        rc, out, err = self.correr(s1, sha_n(2))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["ios"], sha_n(2))
+        self.assertTrue(all("filter=latest" in a[-1] for a in self.api.llamadas() if "/jobs" in a[-1]), self.api.llamadas())
+
+    def test_no_mira_la_conclusion_del_run_AC_074_9(self):
+        # AC-074.9. Bug: el run en success (el check final) y el job de ios en failure: ios no es base.
+        s1 = sha_n(1)
+        servir_run(self.api, run_d(id=901, sha=s1, conclusion="success"), ocho_jobs(sha=s1, run_id=901, ios="failure"))
+        self.servir(2)
+        rc, out, err = self.correr(s1, sha_n(2))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["ios"], sha_n(2))
+
+    def test_el_run_en_failure_con_el_job_en_success_si_es_base_AC_074_9(self):
+        # AC-074.9. Bug: exigir el run entero verde: el job de lints corrió y terminó bien aunque otro job falló.
+        s1 = sha_n(1)
+        servir_run(self.api, run_d(id=901, sha=s1, conclusion="failure"), ocho_jobs(sha=s1, run_id=901, ios="failure"))
+        rc, out, err = self.correr(s1)
+        self.assertEqual(rc, 0, err)
+        t = self.tabla(out)
+        self.assertEqual((t["lints"], t["ios"]), (s1, "-"))
+
+    def test_toma_el_run_de_mayor_run_number_AC_074_9(self):
+        # AC-074.9. Bug: el primer run de la lista: un re-run completo (otro run_number) que falló no puede tapar al último.
+        s1 = sha_n(1)
+        self.api.poner(ep_runs(s1), {"total_count": 2, "workflow_runs": [run_d(id=901, numero=5, sha=s1), run_d(id=902, numero=9, sha=s1)]})
+        self.api.poner(ep_jobs(901), {"total_count": 8, "jobs": ocho_jobs(sha=s1, run_id=901)})
+        self.api.poner(ep_jobs(902), {"total_count": 8, "jobs": ocho_jobs(sha=s1, run_id=902, build="failure")})
+        rc, out, err = self.correr(s1)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["build"], "-")
+
+    def test_un_run_de_otra_rama_o_evento_no_cuenta_AC_074_9(self):
+        # AC-074.9. Bug: contar el run de un PR (o de otra rama) del mismo sha: sólo valen runs push de master.
+        s1 = sha_n(1)
+        self.api.poner(ep_runs(s1), {"total_count": 2, "workflow_runs": [
+            run_d(id=901, numero=3, sha=s1, rama="otra"), run_d(id=902, numero=4, sha=s1, evento="pull_request")]})
+        rc, out, err = self.correr(s1)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(self.tabla(out).values()), {"-"})
+        self.assertFalse([a for a in self.api.llamadas() if "/jobs" in a[-1]])
+
+    def test_un_ancestro_sin_run_se_salta_AC_074_9(self):
+        # AC-074.9. Bug: cortar en el primer ancestro sin run (un commit que el CI no corrió) y dar «sin base».
+        self.api.poner(ep_runs(sha_n(1)), {"total_count": 0, "workflow_runs": []})
+        self.servir(2)
+        rc, out, err = self.correr(sha_n(1), sha_n(2))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(self.tabla(out).values()), {sha_n(2)})
+
+    def test_una_celda_repetida_en_el_run_no_es_base_AC_074_9(self):
+        # AC-074.9. Bug: elegir una de dos entradas de la misma celda sin saber cuál vale.
+        s1 = sha_n(1)
+        servir_run(self.api, run_d(id=901, sha=s1), ocho_jobs(sha=s1, run_id=901) + [job_d("ios", "failure", sha=s1, run_id=901)])
+        rc, out, err = self.correr(s1)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.tabla(out)["ios"], "-")
+
+    def test_corta_al_tener_las_ocho_AC_074_9(self):
+        # AC-074.9. Bug: leer los treinta ancestros aunque ya haya base para todas (30 runs, 60 lecturas).
+        self.servir(1)
+        rc, out, err = self.correr(*[sha_n(i) for i in range(1, 31)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(self.tabla(out).values()), {sha_n(1)})
+        self.assertEqual(len(self.api.llamadas()), 2)
+
+    def test_tope_de_treinta_ancestros_AC_074_9(self):
+        # AC-074.9. Bug: sin tope, una historia larga sin verde lee cientos de runs.
+        rc, out, err = self.correr(*[sha_n(i) for i in range(1, 32)])
+        self.assertEqual((rc, out), (2, ""), err)
+        self.assertEqual(self.api.llamadas(), [])
+        self.servir(30)
+        for i in range(1, 30):
+            self.api.poner(ep_runs(sha_n(i)), {"total_count": 0, "workflow_runs": []})
+        rc, out, err = self.correr(*[sha_n(i) for i in range(1, 31)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(set(self.tabla(out).values()), {sha_n(30)})
+
+    def test_sin_base_en_el_tope_la_celda_sale_sin_sha_AC_074_9(self):
+        # AC-074.9. Bug: inventar una base (el último ancestro) cuando ninguno corrió la celda.
+        self.servir(1, ios="failure")
+        self.servir(2, ios="failure")
+        rc, out, err = self.correr(sha_n(1), sha_n(2))
+        self.assertEqual(rc, 0, err)
+        t = self.tabla(out)
+        self.assertEqual((t["ios"], t["lints"]), ("-", sha_n(1)))
+
+    def test_api_ilegible_es_error_sin_salida_AC_074_9(self):
+        # AC-074.9. Bug: una lectura rota tomada como «sin base» (o peor, como una base).
+        self.servir(1)
+        self.api.poner(ep_runs(sha_n(2)), rc=1, stderr="gh: HTTP 502\n")
+        rc, out, err = self.correr(sha_n(2), sha_n(1))
+        self.assertEqual((rc, out), (3, ""), err)
+        rc, out, err = self.correr(sha_n(3))
+        self.assertEqual((rc, out), (3, ""), err)
+
+    def test_un_job_de_otro_commit_es_error_AC_074_9(self):
+        # AC-074.9. Bug: aceptar jobs de un commit que no es el pedido: la base sería de otro árbol.
+        s1 = sha_n(1)
+        servir_run(self.api, run_d(id=901, sha=s1), ocho_jobs(sha=sha_n(9), run_id=901))
+        rc, out, err = self.correr(s1)
+        self.assertEqual((rc, out), (3, ""), err)
+
+    def test_un_sha_mal_formado_es_uso_incorrecto_AC_074_9(self):
+        # AC-074.9. Bug: un argumento que no es un sha llega a la URL de la API.
+        for malo in ("HEAD", "../x", sha_n(1)[:39], SHA_A.upper()):
+            rc, out, _ = self.correr(malo)
+            self.assertEqual((rc, out), (2, ""), malo)
+        self.assertEqual(self.api.llamadas(), [])
 
 
 def pr_d(numero, merged="2026-12-01T10:00:00Z", label="autorelease: pending", sha=SHA_A, base="master",
@@ -3172,12 +3415,11 @@ import json, os, subprocess, sys, tempfile
 def run(*a):
     return subprocess.run(a, check=True, capture_output=True, text=True).stdout
 digs = dict(l.split("\t") for l in run("python3", "scripts/gate-attestation.py", "digest").splitlines())
-legado = run("python3", "scripts/gate-digest.py").strip()
 pins = {k: v for k, v in json.load(open(".github/toolchain-pins.json")).items() if not k.startswith("_")}
 sf3 = json.loads(run("python3", "scripts/gate-attestation.py", "sf3"))
 celdas = {c: {"resultado": "verde", "segundos": 1, "versiones": pins} for c in digs}
 celdas["cpp-tests-macos"]["extra"] = {"tests": 10, "salteados_por_recurso": 2, "salteados_otros": 0, "sf3": sf3}
-corrida = {"arranque": {"digests": digs, "legado": legado}, "guardrails": "verde", "total_seconds": 1, "celdas": celdas}
+corrida = {"arranque": {"digests": digs}, "celdas": celdas}
 fd, ruta = tempfile.mkstemp()
 with os.fdopen(fd, "w") as f:
     json.dump(corrida, f)
@@ -4012,9 +4254,79 @@ class TestWorkflowCorte(WorkflowsBase, unittest.TestCase):
         ps = self.pasos("cortar")
         for n in ("Exigir que la action creo el release", "El tag apunta al commit verificado"):
             self.assertEqual(wf_paso(wf_nombrado(ps, n), "if"), "needs.verificar.outputs.corte == 'true'", n)
-        self.assertEqual(wf_paso(ps[1], "if"), "needs.verificar.outputs.corte == 'true'")
+        self.assertEqual(wf_paso(wf_nombrado(ps, "Crear el tag y el release (sin PR)"), "if"),
+                         "needs.verificar.outputs.corte == 'true'")
         self.assertIsNone(wf_paso(ps[-1], "if"))
         self.assertEqual(wf_val(ps[-1], "uses", 8), RELEASE_PLEASE_FIJADA)
+
+    RECHEQUEO = "El PR de release sigue siendo el que se verificó"
+
+    def test_cortar_vuelve_a_leer_el_pr_antes_de_cualquier_action_AC_074_10(self):
+        # AC-074.10 (D101, D93.4). Bug: `cortar` crea el tag sobre lo que `verificar` probó hace hasta 45 min sin volver a
+        # mirar el PR: si cambió el PR pendiente, se tagea un commit que nadie verificó.
+        ps = self.pasos("cortar")
+        p = wf_nombrado(ps, self.RECHEQUEO)
+        acc = [i for i, q in enumerate(ps) if wf_val(q, "uses", 8) == RELEASE_PLEASE_FIJADA]
+        self.assertLess(ps.index(p), acc[0])
+        self.assertIsNone(wf_paso(p, "if"), "corre también sin corte: un corte que apareció no se ignora")
+        self.assertEqual(wf_hijos(p, "env", 8), {"GH_TOKEN": "${{ github.token }}",
+                                                 "CORTE": "${{ needs.verificar.outputs.corte }}",
+                                                 "SHA": "${{ needs.verificar.outputs.sha }}"})
+        self.assertIn("python3 -I scripts/gate-attestation.py pr-de-release", wf_run(p))
+        self.assertEqual(self.permisos("cortar"), {"contents": "write", "pull-requests": "write"},
+                         "sin permisos nuevos: leer los PR ya lo cubre pull-requests")
+
+    def test_el_motivo_de_una_lectura_rota_sale_saneado_AC_074_10(self):
+        # AC-074.10 (D101). Bug: mandar al log de `verificar` (que no lo tiene) o volcar el .err crudo: una línea
+        # `::add-mask::` o `##[group]` del script sería un comando del runner.
+        veneno = "::add-mask::x\n##[group]y\na\r::add-mask::t\nx\r##[group]y\nmotivo-real\n"
+        run = wf_run(wf_nombrado(self.pasos("cortar"), self.RECHEQUEO))
+        tmp = tempfile.mkdtemp(prefix="wma-rechequeo.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "scripts"))
+        with open(os.path.join(tmp, "scripts", "gate-attestation.py"), "w") as f:
+            f.write("import sys\nsys.stderr.write(%r)\nsys.exit(1)\n" % veneno)
+        rc, _, todo = wf_correr_bash(run, {"RUNNER_TEMP": tmp, "CORTE": "true", "SHA": "a" * 40, "GH_TOKEN": "x"}, cwd=tmp)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("motivo-real", todo)
+        self.assertNotIn("##[", todo)
+        for l in todo.splitlines():
+            if l.startswith("::error::no se pudo"):
+                continue
+            self.assertFalse(l.startswith("::"), repr(l))
+            self.assertFalse(l.startswith(("::", "##[")), repr(l))
+            if "add-mask" in l or "group" in l or "motivo-real" in l:
+                self.assertTrue(l.startswith("> "), repr(l))
+        self.assertNotIn("log del job verificar", todo)
+
+    def _rechequeo(self, salida, corte, sha, rc_script=0):
+        run = wf_run(wf_nombrado(self.pasos("cortar"), self.RECHEQUEO))
+        tmp = tempfile.mkdtemp(prefix="wma-rechequeo.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "scripts"))
+        with open(os.path.join(tmp, "scripts", "gate-attestation.py"), "w") as f:
+            f.write("import sys\nsys.stdout.write(%r)\nsys.exit(%d)\n" % (salida, rc_script))
+        return wf_correr_bash(run, {"RUNNER_TEMP": tmp, "CORTE": corte, "SHA": sha, "GH_TOKEN": "x"}, cwd=tmp)
+
+    def test_el_rechequeo_pasa_con_el_mismo_pr_y_se_niega_si_cambio_AC_074_10(self):
+        # AC-074.10 (D101). Bug: comparar mal (o no comparar) el sha, o tomar una lectura rota como «sin cambios».
+        a, b = "a" * 40, "b" * 40
+        rc, _, _ = self._rechequeo("corte=true\nsha=%s\npr=7\n" % a, "true", a)
+        self.assertEqual(rc, 0)
+        rc, _, _ = self._rechequeo("corte=false\n", "false", "")
+        self.assertEqual(rc, 0, "sin corte antes y ahora: sigue el PR del próximo release")
+        casos = {"otro sha": ("corte=true\nsha=%s\npr=7\n" % b, "true", a, 0, "ya no es el que se verificó"),
+                 "apareció un corte": ("corte=true\nsha=%s\npr=7\n" % a, "false", "", 0, "ya no es el que se verificó"),
+                 "desapareció el corte": ("corte=false\n", "true", a, 0, "ya no es el que se verificó"),
+                 "el corte cambió con el mismo sha": ("corte=false\nsha=%s\n" % a, "true", a, 0, "ya no es el que se verificó"),
+                 "dos sha": ("corte=true\nsha=%s\nsha=%s\n" % (a, a), "true", a, 0, "ya no es el que se verificó"),
+                 "sin salida": ("", "true", a, 0, "ya no es el que se verificó"),
+                 "no se pudo leer": ("corte=true\nsha=%s\npr=7\n" % a, "true", a, 1, "no se pudo volver a leer")}
+        for nombre, (salida, corte, sha, rc_script, mensaje) in casos.items():
+            with self.subTest(nombre):
+                rc, _, todo = self._rechequeo(salida, corte, sha, rc_script)
+                self.assertNotEqual(rc, 0, todo)
+                self.assertIn(mensaje, todo)
 
     def test_release_created_se_exige_con_el_valor_exacto_AC_074_10(self):
         # AC-074.10. Bug: la action sale verde sin crear nada si el PR no parsea; sin esta exigencia el corte «pasa» sin tag.

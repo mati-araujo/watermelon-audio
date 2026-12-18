@@ -20,10 +20,8 @@
 # de la corrida y el documento; este script corre, mide y escribe (tmp + mv). Toda corrida que no es `--only`
 # atesta lo que dio verde, tambien si otra celda o los guardrails dieron rojo; una celda roja borra su entrada.
 # Una celda sin herramienta no corre («no corrido: falta X», rc 1 en la completa, rc 0 en --afectados); con un pin
-# propio distinto corre y no se atesta. Los campos viejos (`digest`, `gates`, `versions`) los mueve SOLO una
-# corrida con los guardrails y las cuatro celdas verdes, todos los pins al dia y ningun otro rojo (un sanitizer);
-# un rojo sobre el mismo contenido que prueba el `digest` viejo sólo les quita `gates[celda]` (D53). `--only` no atesta ni enmienda;
-# si su celda da rojo con el arbol limpio y sin deriva, borra su entrada vigente. `lints` no tiene entrada: `--only lints`
+# propio distinto corre y no se atesta. El documento es `schema: 2`: sólo `schema` y `celdas` (D98); no hay campos
+# de «todo verde» que mover. `--only` no atesta ni enmienda; si su celda da rojo con el arbol limpio y sin deriva, borra su entrada vigente. `lints` no tiene entrada: `--only lints`
 # nunca toca el archivo, tampoco en rojo (MINI-069).
 #
 # GATE_TIMINGS_FILE=<archivo>: si esta definida, cada paso AGREGA una linea
@@ -549,12 +547,10 @@ fi
 ARRANCO_LIMPIO=0
 if [ -z "$(git status --porcelain --untracked-files=normal)" ] && [ -z "$(hidden_changes)" ]; then ARRANCO_LIMPIO=1; fi
 
-# Los digests de ARRANQUE: el de cada celda (gate-attestation.py) y el viejo. Se capturan en el mismo instante
-# que la precondicion de arriba —y por eso viven pegados a ella— porque es contra esto que se re-chequea al
+# Los digests de ARRANQUE de cada celda (gate-attestation.py). Se capturan en el mismo instante que la
+# precondicion de arriba —y por eso viven pegados a ella— porque es contra esto que se re-chequea al
 # final, antes de atestar. El porque entero esta en el bloque "atestacion".
-DIGEST_T0=""
 START_DIGESTS="$(python3 scripts/gate-attestation.py digest 2>/dev/null)" || START_DIGESTS=""
-[ "$MODE" != only ] && DIGEST_T0="$(python3 scripts/gate-digest.py 2>/dev/null)"
 
 # D52 — HEAD y la rama a la que apunta, tambien al arrancar: otra sesion en este worktree puede commitear, o cambiar de
 # rama sobre el mismo commit, mientras corren los gates, y lo que el amend reescribiria seria trabajo de otro.
@@ -1166,7 +1162,6 @@ GLOBAL_WATCHER=$!
 
 : > "$CELDAS_FILE"
 : > "$PALABRAS_FILE"
-GUARD=no-corrida
 INCOMPLETA=0
 
 if [ "$MODE" = only ]; then
@@ -1176,8 +1171,7 @@ else
     say "plan  (base ${BASE})"
     awk -F'\t' '{ printf "  %-16s %-20s %s\n", $1, $2, $3 }' "$PLAN_FILE"
     # Los guardrails corren SIEMPRE y un rojo no frena a las celdas: lo que dieron verde se atesta igual (D42).
-    GUARD=verde
-    if ! gate_guardrails; then GUARD=rojo; RC=1; nota_fallo; fi
+    if ! gate_guardrails; then RC=1; nota_fallo; fi
     for c in $CELDAS_LOCALES; do
         case "$(plan_accion "$c")" in
             correr|correr-sin-atestar) run_cell "$c" ;;
@@ -1213,14 +1207,8 @@ extra_celda() {
 }
 
 armar_corrida() {
-    local c sep="" guardrails="$GUARD"
-    [ "$MODE" = only ] && guardrails=no-corrida
-    # Los campos viejos prometen «todo verde»: un rojo de CUALQUIER parte de la corrida (guardrails, una celda, un
-    # sanitizer) los deja donde estaban, salvo `gates[celda]` de una celda roja sobre el mismo contenido (D53: lo quita
-    # `registrar`). Las entradas por celda verdes se atestan igual.
-    [ "$RC" -ne 0 ] && [ "$guardrails" = verde ] && guardrails=rojo
-    printf '{"arranque":{"digests":%s,"legado":"%s"},"guardrails":"%s","total_seconds":%s,"celdas":{' \
-        "$(digests_json)" "$DIGEST_T0" "$guardrails" "$TOTAL"
+    local c sep=""
+    printf '{"arranque":{"digests":%s},"celdas":{' "$(digests_json)"
     for c in $CELDAS_LOCALES; do
         printf '%s' "$sep"
         sep=","
@@ -1272,16 +1260,13 @@ enmendar() {
 }
 
 # Lo que se dice de una deriva: con `--only` la entrada no se toca; en las demas, no se escribe nada. Lee DRIFT, y los
-# DIGEST, DIRT y HIDDEN de `atestar` (que la llama).
+# DIRT y HIDDEN de `atestar` (que la llama).
 informar_deriva() {
     ATT_MOTIVO="$DRIFT"
     if [ "$MODE" = only ]; then
         printf '  la entrada de %s no se toca: %s.\n' "$ONLY" "$DRIFT"
     else
         printf '  no se escribe nada: %s.\n' "$DRIFT"
-        if [ -n "$DIGEST_T0" ] && [ -n "$DIGEST" ] && [ "$DIGEST" != "$DIGEST_T0" ]; then
-            printf '    al arrancar : %s\n    ahora       : %s\n' "$DIGEST_T0" "$DIGEST"
-        fi
         [ -n "$DIRT" ] && { git status --short; [ -n "$HIDDEN" ] && printf '%s\n' "$HIDDEN"; }
     fi
 }
@@ -1320,12 +1305,12 @@ atestar() {
     # Ver docs/ci/local_first.md §7.12.
     #
     # Se re-chequean las DOS cosas que la precondicion garantizaba, porque prueban
-    # cosas distintas: el DIGEST es lo que el CI compara, y el ARBOL LIMPIO es lo
+    # cosas distintas: el DIGEST de cada celda es lo que el CI compara, y el ARBOL LIMPIO es lo
     # que hace que los gates hayan corrido sobre el indice y no sobre otra cosa. Un
     # cambio de prosa mueve el segundo y no el primero, y se rechaza igual: enumerar
     # que prosa puede o no influir en un gate es probar una ausencia, y sale mas
     # caro que la corrida de CI que cuesta equivocarse. El digest de CADA celda lo
-    # re-chequea `registrar` contra el de arranque (el viejo, ademas, si la corrida es completa).
+    # re-chequea `registrar` contra el de arranque.
     #
     # Va ANTES de escribir la atestacion, y eso es load-bearing: una corrida deja el
     # arbol con EXACTAMENTE un archivo modificado —.github/local-gate.json— y lo
@@ -1336,8 +1321,7 @@ atestar() {
     # (tampoco un borrado: con deriva no se sabe que contenido dio rojo). Fail-closed
     # sobre la PRUEBA, nunca sobre el gate: el unico costo es que el CI corra lo que
     # no quedo atestado.
-    local DIGEST DIRT HIDDEN
-    DIGEST="$(python3 scripts/gate-digest.py)"
+    local DIRT HIDDEN
     DIRT="$(git status --porcelain --untracked-files=normal)"
     HIDDEN="$(hidden_changes)"
     [ -n "$HIDDEN" ] && DIRT="$DIRT${DIRT:+$'\n'}$HIDDEN"
@@ -1352,12 +1336,6 @@ atestar() {
         elif [ ! -f "$ATTESTATION" ]; then
             DRIFT="no hay $ATTESTATION de donde borrar"
         fi
-    elif [ -z "$DIGEST_T0" ]; then
-        DRIFT="no se pudo computar el digest al arrancar"
-    elif [ -z "$DIGEST" ]; then
-        DRIFT="no se pudo recomputar el digest"
-    elif [ "$DIGEST" != "$DIGEST_T0" ]; then
-        DRIFT="el contenido cambio MIENTRAS corrian los gates"
     elif [ -n "$DIRT" ]; then
         DRIFT="el arbol de trabajo se ensucio MIENTRAS corrian los gates"
     fi
@@ -1466,34 +1444,19 @@ fi
 
 ATESTADAS="$(for c in $CELDAS_LOCALES; do [ "$(palabra_de "$c")" = atestada ] && printf '%s ' "$c"; done)"
 
-# D53: una celda roja sobre el contenido que prueba el digest viejo quita su `gates[celda]` (registrar lo dice en su
-# salida). Sólo se lo nombra donde el documento quedo escrito (ver `que_paso_con_la_atestacion`).
-GATES_QUITADOS=""
-if [ -f "$WORK_DIR/registrar.err" ]; then
-    GATES_QUITADOS="$(sed -n 's/^campos viejos: gates\[\([a-z-]*\)\] quitado.*/\1/p' "$WORK_DIR/registrar.err" | tr '\n' ',' | sed -e 's/,$//' -e 's/,/, /g')"
-fi
-quito_gates() {
-    [ -n "$GATES_QUITADOS" ] || return 0
-    if [ "$AMENDADO" -eq 1 ]; then
-        printf ' Quito gates[%s] de los campos viejos: el CI ya no da esa celda por probada; el resto de los campos viejos queda intacto.' "$GATES_QUITADOS"
-    else
-        printf ' Quito gates[%s] de los campos viejos, pero el archivo quedo sin commitear: el CI sigue decidiendo con el de HEAD; el resto de los campos viejos queda intacto.' "$GATES_QUITADOS"
-    fi
-}
-
 # Lo que paso con la atestacion en una corrida roja, dicho como fue: «se atesto igual» sólo si se atesto.
 que_paso_con_la_atestacion() {
     if [ "$ONLY" = lints ]; then
         printf -- '--only no atesta, y los lints no tienen entrada.'
     elif [ "$MODE" = only ]; then
-        if [ "$ATT_OK" -eq 1 ]; then printf -- '--only no atesta: borro la entrada vigente de %s, si la habia.%s' "$ONLY" "$(quito_gates)"
+        if [ "$ATT_OK" -eq 1 ]; then printf -- '--only no atesta: borro la entrada vigente de %s, si la habia.' "$ONLY"
         else printf -- '--only no atesta%s.' "${ATT_MOTIVO:+; la entrada de $ONLY no se toco: $ATT_MOTIVO}"; fi
     elif [ "$ATT_OK" -ne 1 ]; then
         printf 'No se atesto nada: %s.' "${ATT_MOTIVO:-no se escribio la atestacion}"
     elif [ -n "$ATESTADAS" ]; then
-        printf 'Se atesto: %s; lo rojo y lo no corrido, no.%s' "${ATESTADAS% }" "$(quito_gates)"
+        printf 'Se atesto: %s; lo rojo y lo no corrido, no.' "${ATESTADAS% }"
     else
-        printf 'No se atesto ninguna celda.%s' "$(quito_gates)"
+        printf 'No se atesto ninguna celda.'
     fi
 }
 
@@ -1531,11 +1494,11 @@ EOF
     exit 0
 fi
 
-if ! grep -q 'campos viejos: escritos' "$WORK_DIR/registrar.err" 2>/dev/null; then
-    CI_DICE="Los campos viejos no se tocaron: el CI sigue decidiendo con ellos."
+if [ -z "$ATESTADAS" ]; then
+    CI_DICE="Ninguna celda quedo atestada: el CI corre lo que el PR afecta."
 elif [ "$AMENDADO" -eq 1 ]; then
-    CI_DICE="El CI va a saltear ios, build y cpp-tests-macos en el PR."
+    CI_DICE="El CI va a saltear en el PR las celdas atestadas."
 else
-    CI_DICE="Los campos viejos quedaron escritos SIN commitear: el CI sigue decidiendo con los de HEAD."
+    CI_DICE="La atestacion quedo escrita SIN commitear: el CI no la ve."
 fi
 printf '\n\033[1mGATE VERDE\033[0m en %s. Atestadas: %s. %s\n' "$(fmt_elapsed "$TOTAL")" "${ATESTADAS:-ninguna}" "$CI_DICE"
