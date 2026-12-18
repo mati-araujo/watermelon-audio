@@ -34,7 +34,7 @@ cualquier otro número (`docs/dev/conteos-que-envejecen.md`).
 | `analysis-files` | 23 | fuentes .h/.cpp en cpp/analysis/ (sin tests/) |
 | `callers-baseline` | 1 callback-externo / 16 deuda / 3 entrada / 89 sonda-de-tests | reparto del baseline de llamadores |
 | `ver-kotlin` | 2.4.21 | version de Kotlin |
-| `ver-agp` | 9.5.0 | version de AGP |
+| `ver-agp` | 9.5.3 | version de AGP |
 <!-- END conteos-medidos -->
 
 ## Innegociables
