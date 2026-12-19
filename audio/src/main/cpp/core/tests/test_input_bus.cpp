@@ -1212,6 +1212,22 @@ TEST(InputBusFader, AC_065_1_9_RepublishedNodeAtZeroVolumeHasNoMicInMix) {
     expectRepublishedNodeAtZeroVolumeHasNoMic(Mode::Mix);
 }
 
+// Camino directo: un bloque con más frames de los que entran en el temporal de la etapa de salida
+// (4096 frames; no lo alcanza `renderBlock`, que respeta el máximo declarado, sino el backend) no
+// puede dejar en `outputData` lo que había: el bloque sale en cero.
+// Atrapa: el `return CONTINUE` de esa guarda sin poner la salida en cero: el parlante repite basura.
+TEST(InputBusGuard, DirectPathZeroesTheOutputWhenTheTempBufferIsTooSmall) {
+    Rig rig;
+    rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
+    constexpr int kHuge = 4097;   // el temporal reserva 8192 muestras = 4096 frames estéreo
+    std::vector<float> in(static_cast<size_t>(kHuge) * 2, 0.2f);
+    std::vector<float> out(static_cast<size_t>(kHuge) * 2, 0.5f);   // basura a propósito
+    rig.engine.onAudioReady(out.data(), in.data(), kHuge);
+    for (size_t i = 0; i < out.size(); ++i) {
+        ASSERT_EQ(out[i], 0.0f) << "muestra " << i << ": el bloque no se entregó y la salida no es cero";
+    }
+}
+
 // ===========================================================================
 // Guardas de no-regresión del camino directo (no-negociable de negocio de S1: lo que hoy suena y la
 // etapa no nombra, suena igual). Corren contra master 96ad6361 y contra la rama.

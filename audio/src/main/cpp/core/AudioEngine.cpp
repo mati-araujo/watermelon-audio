@@ -2819,6 +2819,7 @@ watermelon_audio::IAudioCallback::Result AudioEngine::onAudioReady(
         if (mOutputStage.getTempBufferSize() < static_cast<size_t>(totalSamples)) {
             // Note: Resize should not happen in audio thread normally,
             // but this is a safety check
+            std::fill_n(outputData, static_cast<size_t>(totalSamples), 0.0f);
             return watermelon_audio::IAudioCallback::Result::CONTINUE;
         }
 
