@@ -445,12 +445,16 @@ TEST(NoiseLadder, RealRoomNoiseTakes) {
                 EXPECT_LE(run.prerollWithCents, worstPrevio) << at;                  // AC-4
                 EXPECT_LE(run.attacksInPreroll, worstAttacks) << at;                 // AC-4
                 EXPECT_LE(run.convergedFar, worstFar) << at;                         // AC-2
-                if (anyConverged) EXPECT_LE(run.convMaxErrCents, worstErr) << at;    // AC-2
-                if (run.convEvaluable > 0 && std::isfinite(worstCoverage))           // AC-2
+                if (anyConverged) {                                                  // AC-2
+                    EXPECT_LE(run.convMaxErrCents, worstErr) << at;
+                }
+                if (run.convEvaluable > 0 && std::isfinite(worstCoverage)) {         // AC-2
                     EXPECT_GE(static_cast<double>(run.convWithin2Sigma) / run.convEvaluable, worstCoverage) << at;
+                }
                 EXPECT_GE(run.sustainTicks, worstSustain - 1) << at;                 // AC-3 (±1 tick)
-                if (!std::isnan(worstTConv))                                         // AC-2
+                if (!std::isnan(worstTConv)) {                                       // AC-2
                     EXPECT_LE(run.tConvSec, worstTConv) << at << " (NaN: no convergio)";
+                }
             }
         }
     }
