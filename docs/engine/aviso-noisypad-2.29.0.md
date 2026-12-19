@@ -63,15 +63,17 @@ de entrada, el bloqueo de DC y la compuerta no actuaban. Ahora actúan, igual qu
 | Nivel a la salida con la cadena vacía (fader 0,7) | 7,065e-3 | 1,969e-2 | +8,9 dB |
 | Misma escena con la ganancia en 0 dB y el fader en 1,0 | 7,065e-3 | 7,067e-3 | 0 dB |
 
-**Dos cambios más que se oyen en ese camino:**
+**Tres cambios más en ese camino:**
 - En USB/iOS, con el oscilador apagado y el **monitoreo apagado**, el micrófono **deja de sonar**
   (antes sonaba por la cadena): `INPUT_FX` suena con el monitoreo encendido, como en Oboe. El medidor y
   el afinador siguen recibiendo la entrada.
-- El **afinador ahora recibe señal** en el camino por callback: antes no le llegaba nada.
+- El **afinador ahora recibe señal** en `INPUT_FX` por callback: antes no le llegaba nada. En `MIX` por
+  callback ya la recibía.
 - Android con LIBUSB y `wma_input_start` (el stream propio del nodo corriendo a la vez que el backend
-  entrega la entrada): `INPUT_FX` toma el micrófono del stream propio, por el ring de monitoreo, como
-  en Oboe, y **no** de la entrada que entrega el backend en el callback. Si el stream propio no corre,
-  sigue el camino por callback de arriba.
+  entrega la entrada): **la entrada del callback manda** y el bloque del stream propio se descarta (no
+  escribe ni el DSP de entrada ni los rings). Vale para `INPUT_FX` y para `MIX`. Es el flujo Guitar FX
+  con un DAC USB: suena la guitarra del DAC, no la entrada por defecto de Oboe. El micrófono interno ya
+  no se mezcla con nada, así que no hay un cambio audible negativo que contar.
 
 **Les pedimos:** que NoisyPad pase su default de ganancia de entrada a **0 dB en USB/iOS, en el mismo
 bump**. Con 0 dB y el volumen de monitoreo en 1,0 el camino por callback queda como hoy. **El default
@@ -97,7 +99,7 @@ _Pendiente: cada etapa agrega acá su sección (S2 en adelante)._
 _Pendiente: se completa al cerrar el REQ._
 
 ## 4 · Cómo lo verificamos
-- **S1 (host):** 32 casos `InputBus*` (`test_input_bus.cpp`), más la suite de host completa
+- **S1 (host):** 37 casos `InputBus*` (`test_input_bus.cpp`), más la suite de host completa
   en verde, y `InputBus*` limpio bajo TSan. Cada guarda de la tabla de Mutación tiene un mutante que
   pone un test en rojo.
 - Los niveles de §2.1 salen de un arnés offline que corre master y la rama con la misma escena; el
