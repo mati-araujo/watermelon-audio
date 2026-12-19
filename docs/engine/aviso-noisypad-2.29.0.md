@@ -97,7 +97,7 @@ _Pendiente: cada etapa agrega acá su sección (S2 en adelante)._
 _Pendiente: se completa al cerrar el REQ._
 
 ## 4 · Cómo lo verificamos
-- **S1 (host):** 26 casos `InputBus*` (`test_input_bus.cpp`), más la suite de host completa
+- **S1 (host):** 32 casos `InputBus*` (`test_input_bus.cpp`), más la suite de host completa
   en verde, y `InputBus*` limpio bajo TSan. Cada guarda de la tabla de Mutación tiene un mutante que
   pone un test en rojo.
 - Los niveles de §2.1 salen de un arnés offline que corre master y la rama con la misma escena; el
