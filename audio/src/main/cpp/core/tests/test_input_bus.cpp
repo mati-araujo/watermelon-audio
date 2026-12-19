@@ -173,7 +173,6 @@ public:
         engine.setInputNode(node);
         engine.setMasterVolume(1.0f);
         engine.setFrequencyAndAmplitude(440.0f, 0.0f);
-        gInputNodeForceStreamRunning.store(true, std::memory_order_release);
     }
 
     ~Rig() {
@@ -224,6 +223,9 @@ public:
 
     /// Un bloque de salida entregado por el camino pedido. Devuelve lo que devolvió `renderBlock`.
     bool step(Delivery d, ToneSource& src, std::vector<float>& out) {
+        // El stream propio del nodo "corre" sólo cuando la entrada llega por Oboe (D33): por
+        // callback, el camino directo no tendría por qué cederle el DSP al hilo de captura.
+        gInputNodeForceStreamRunning.store(d == Delivery::Oboe, std::memory_order_release);
         out.assign(static_cast<size_t>(kBlock) * 2, 0.0f);
         switch (d) {
             case Delivery::None:
@@ -343,6 +345,7 @@ TEST(InputBusRender, AC_065_2_1_LooperAndTransportAdvanceWhenTheRingRunsDry) {
 
     // Los dos primeros bloques son el arranque de la pista (su mezclador sube desde cero): no se miden.
     // Bloque b feed si b % 3 == 0: 0..2 de calentamiento + 9 medidos.
+    gInputNodeForceStreamRunning.store(true, std::memory_order_release);
     int badTransport = 0, badHead = 0, mute = 0;
     for (int b = 0; b < 12; ++b) {
         const bool measured = b >= 3;
@@ -434,6 +437,7 @@ TEST(InputBusRender, AC_065_2_2_OboeInputFxReadsTheRingOncePerBlock) {
         }
     };
 
+    gInputNodeForceStreamRunning.store(true, std::memory_order_release);
     std::atomic<int> produced{0};   // bloques que la captura ya terminó de escribir
     std::atomic<int> started{0};    // bloques cuyo render ya empezó
     std::atomic<bool> abortRun{false};
@@ -828,6 +832,81 @@ TEST(InputBusFader, AC_065_1_9_AStoppedEngineHonoursAMonitoringVolumeOfZero) {
     }
 
     engine.setInputNode(nullptr);
+}
+
+namespace {
+
+/// Los DOS primeros bloques del motor, sin calentamiento, con la entrada pedida (concatenados). Dos
+/// y no uno: el limitador de salida del camino completo retiene 5 ms (240 frames > un bloque de
+/// 192), así que lo que el fader hace en el bloque 0 se oye en la cabeza del bloque 1.
+std::vector<float> firstBlocks(Mode mode, Delivery d, float volume, float inputAmp) {
+    Rig rig;
+    rig.setScene(mode, /*monitoring=*/true, /*instrumentOn=*/false);
+    rig.node->setMonitoringVolume(volume);
+    ToneSource src(kToneHz, inputAmp);
+    std::vector<float> out, all;
+    for (int b = 0; b < 2; ++b) {
+        EXPECT_TRUE(rig.step(d, src, out));
+        all.insert(all.end(), out.begin(), out.end());
+    }
+    return all;
+}
+
+/// Con volumen 0,0 los dos primeros bloques no llevan micrófono: son bit a bit los de la misma
+/// escena con la entrada muda (no se afirma «cero» a secas: el arranque de la cadena de salida deja
+/// un residuo de ~6e-6 que no es del micrófono, con o sin entrada). El control: con volumen 1,0 la
+/// misma entrada SÍ cambia la salida, o la igualdad sería trivial.
+void expectFirstBlocksHaveNoMicAtZeroVolume(Mode mode, Delivery d) {
+    const auto muted = firstBlocks(mode, d, 0.0f, 0.2f);
+    const auto silentInput = firstBlocks(mode, d, 0.0f, 0.0f);
+    ASSERT_EQ(muted.size(), silentInput.size());
+    for (size_t i = 0; i < muted.size(); ++i) {
+        ASSERT_EQ(muted[i], silentInput[i])
+            << "muestra " << i << " de los dos primeros bloques: con volumen 0,0 el micrófono no puede "
+               "sonar (el fader partió de un valor previo que nadie puso)";
+    }
+    EXPECT_FALSE(bitIdentical(firstBlocks(mode, d, 1.0f, 0.2f), silentInput))
+        << "control: con volumen 1,0 la entrada tiene que llegar a la salida en los primeros bloques";
+}
+
+}  // namespace
+
+// AC-065.1.9 — motor parado: el primer bloque con volumen 0,0 y monitoreo encendido sale en cero
+// exacto desde la muestra 0, sin calentamiento (el escenario: setInputNode y onAudioReady).
+// Atrapa: el fader que arranca en 1,0 sin cebado (`mMonitorVolumePrev{1.0f}`): el primer bloque saca
+// el micrófono con una rampa de 1 a 0.
+TEST(InputBusFader, AC_065_1_9_AStoppedEngineFirstBlockAtZeroVolumeIsSilent) {
+    AudioEngine engine;   // nunca arrancado
+    auto node = std::make_shared<InputNode>();
+    node->prepare(kRate, 4096);
+    node->setInputGain(0.0f);
+    node->setMonitoringVolume(0.0f);
+    node->setMonitoringEnabled(true);
+    engine.setInputNode(node);
+    engine.setMasterVolume(1.0f);
+
+    ToneSource src(kToneHz, 0.2f);
+    std::vector<float> in, out(static_cast<size_t>(kBlock) * 2, 0.5f);
+    src.fill(in, kBlock);
+    engine.onAudioReady(out.data(), in.data(), kBlock);
+    for (size_t i = 0; i < out.size(); ++i) {
+        ASSERT_EQ(out[i], 0.0f) << "muestra " << i << " del primer bloque con el motor parado";
+    }
+    engine.setInputNode(nullptr);
+}
+
+// AC-065.1.7 — la primera entrada a INPUT_FX, por los dos caminos, con volumen 0,0: sin micrófono
+// desde la muestra 0. Atrapa: el mismo arranque en 1,0 (rampa 1 → 0 en el primer bloque).
+WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_f_FirstInputFxBlockAtZeroVolumeIsSilent) {
+    SCOPED_TRACE(name(path));
+    expectFirstBlocksHaveNoMicAtZeroVolume(Mode::InputFx, delivery(path));
+}
+
+// AC-065.1.7 — la primera entrada a MIX, con volumen 0,0: sin micrófono desde la muestra 0.
+// Atrapa: el mismo arranque en 1,0 en el fader de MIX.
+WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_g_FirstMixBlockAtZeroVolumeIsSilent) {
+    SCOPED_TRACE(name(path));
+    expectFirstBlocksHaveNoMicAtZeroVolume(Mode::Mix, delivery(path));
 }
 
 // ===========================================================================

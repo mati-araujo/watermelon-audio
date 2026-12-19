@@ -1265,7 +1265,10 @@ private:
 
     // Fader del volumen de monitoreo (REQ-065 D22), estado del thread de audio. `Prev` es el valor
     // del bloque anterior; Start/End la rampa del bloque en curso (beginMonitorFader).
+    // `Primed`: `Prev` lo puso un bloque real con nodo. Sin eso (arranque, o el bloque anterior sin
+    // nodo) la rampa no tiene de donde partir y se ceba con el volumen actual.
     float mMonitorVolumePrev{1.0f};
+    bool mMonitorVolumePrimed{false};
     float mMonitorFaderStart{1.0f};
     float mMonitorFaderEnd{1.0f};
 

@@ -1374,12 +1374,16 @@ void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames,
 void AudioEngine::beginMonitorFader(InputNode* inputNode, bool monitoringEnabled) {
     mMonitorFaderStart = 1.0f;
     mMonitorFaderEnd = 1.0f;
-    if (inputNode == nullptr) return;
+    if (inputNode == nullptr) {
+        mMonitorVolumePrimed = false;
+        return;
+    }
 
     const float volume = inputNode->getMonitoringVolume();
-    mMonitorFaderStart = monitoringEnabled ? mMonitorVolumePrev : volume;
+    mMonitorFaderStart = (monitoringEnabled && mMonitorVolumePrimed) ? mMonitorVolumePrev : volume;
     mMonitorFaderEnd = volume;
     mMonitorVolumePrev = volume;
+    mMonitorVolumePrimed = true;
 }
 
 void AudioEngine::renderSilentBlock(float* output, int32_t numFrames,
