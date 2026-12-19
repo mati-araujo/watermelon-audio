@@ -2751,6 +2751,13 @@ watermelon_audio::IAudioCallback::Result AudioEngine::onAudioReady(
         }
     } callbackGuard(mActiveCallbacks, mStopCondition);
 
+    // REQ-065 D33 — un solo productor del DSP de entrada, y es este callback: si el backend trae la
+    // entrada, el bloque del stream propio del nodo (el que `wma_input_start` abre en Android) se
+    // descarta. Se publica antes que nada, en cada bloque, tambien el que sale en silencio.
+    if (InputNode* publishNode = mInputNodeRt.load(std::memory_order_acquire)) {
+        publishNode->setExternalInputDelivery(inputData != nullptr);
+    }
+
     // REQ-006.1 — la compuerta del quiesce.
     //
     // Va ACA, en el punto de entrada, por la misma razon que la barrera de
@@ -2793,14 +2800,8 @@ watermelon_audio::IAudioCallback::Result AudioEngine::onAudioReady(
     // process input directly through effect chain without going through InputNode.
     // This eliminates ~100ms of latency from double buffering.
     bool oscillatorEnabled = mOscillatorEnabled.load(std::memory_order_acquire);
-    // REQ-065 D33 — si el stream propio del nodo corre (Android con LIBUSB y `wma_input_start`), SU
-    // hilo de captura escribe el DSP de entrada y el ring del afinador; el camino directo los
-    // escribiria tambien desde este hilo. Entonces INPUT_FX va por el snapshot del ring
-    // (processAudioBlock), que tiene un solo productor.
     InputNode* directNode = mInputNodeRt.load(std::memory_order_acquire);
-    const bool ownStreamDelivers = directNode && directNode->isOwnStreamDeliveringCaptures();
-    bool isUsbInputFxMode = (inputData != nullptr) && !oscillatorEnabled && (numFrames > 0)
-                            && !ownStreamDelivers;
+    bool isUsbInputFxMode = (inputData != nullptr) && !oscillatorEnabled && (numFrames > 0);
 
     // WD-1.1 — aca vivia un bloque `WMA_AUDIT` que cada 300 callbacks
     // formateaba once argumentos y hacia un syscall de logging, adentro de un
@@ -3158,6 +3159,10 @@ void AudioEngine::setInputNode(std::shared_ptr<InputNode> inputNode) {
                  static_cast<long long>(kRetireTimeout.count()));
             std::lock_guard<std::mutex> lock(mInputNodeMutex);
             mUndrainedInputNodes.push_back(std::move(previous));
+        } else {
+            // REQ-065 D33 — el nodo que sale no queda con la entrega externa publicada: si vuelve
+            // a engancharse a un backend con Oboe propio, su stream no empieza descartado.
+            previous->setExternalInputDelivery(false);
         }
     }
 

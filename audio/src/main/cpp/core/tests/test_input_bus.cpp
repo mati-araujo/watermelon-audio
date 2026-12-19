@@ -57,6 +57,7 @@ constexpr int kTrackFrames = kBlock * 64;   // 12288: un número entero de ciclo
 constexpr double kTrackHz = 390.625;        // 100 ciclos exactos en kTrackFrames a 48 kHz
 constexpr float kTrackAmp = 0.3f;
 constexpr double kToneHz = 1013.0;     // no potencia de dos, no múltiplo del bloque
+constexpr double kCaptureHz = 6011.0;  // lo que entrega el stream propio forzado (D33): jamás debe sonar
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kTrack = 0;
 
@@ -176,6 +177,7 @@ public:
     }
 
     ~Rig() {
+        stopOwnStream();
         gInputNodeForceStreamRunning.store(false, std::memory_order_release);
         engine.setInputNode(nullptr);
         engine.stop();
@@ -221,12 +223,62 @@ public:
 
     int64_t playFrame() const { return engine.getTransport().getPlayFrame(); }
 
+    /// REQ-065 D33 — el stream propio del nodo corre (Android con LIBUSB y `wma_input_start`): un
+    /// hilo de captura entrega un tono DISTINTO (`kCaptureHz`) por `processInputBlock`, acompasado
+    /// con `step` por contadores de bloque (REQ-002). Arranca recién en el segundo `step`: el primero
+    /// publica que la entrada es externa, y un bloque de captura anterior a eso no sería D33 sino
+    /// la carrera de arranque, que cubre el test de transición.
+    void startOwnStream() {
+        if (mOwnStream.joinable()) return;
+        mOwnStreamStop.store(false, std::memory_order_release);
+        gInputNodeForceStreamRunning.store(true, std::memory_order_release);
+        mOwnStream = std::thread([this] {
+            ToneSource mic(kCaptureHz, 0.2f);
+            std::vector<float> buf;
+            for (int b = 1;; ++b) {
+                if (!spinUntil([&] { return mOwnStreamGo.load(std::memory_order_acquire) >= b
+                                            || mOwnStreamStop.load(std::memory_order_acquire); })
+                    || mOwnStreamStop.load(std::memory_order_acquire)) {
+                    return;
+                }
+                mic.fill(buf, kBlock);
+                node->processInputBlock(buf.data(), kBlock, 2, InputNode::kCaptureXRunsUnknown);
+                mOwnStreamDone.store(b, std::memory_order_release);
+            }
+        });
+    }
+
+    void stopOwnStream() {
+        if (!mOwnStream.joinable()) return;
+        mOwnStreamStop.store(true, std::memory_order_release);
+        mOwnStream.join();
+    }
+
     /// Un bloque de salida entregado por el camino pedido. Devuelve lo que devolvió `renderBlock`.
     bool step(Delivery d, ToneSource& src, std::vector<float>& out) {
-        // El stream propio del nodo "corre" sólo cuando la entrada llega por Oboe (D33): por
-        // callback, el camino directo no tendría por qué cederle el DSP al hilo de captura.
-        gInputNodeForceStreamRunning.store(d == Delivery::Oboe, std::memory_order_release);
+        // El stream propio del nodo "corre" cuando la entrada llega por Oboe, o cuando
+        // `startOwnStream` lo fuerza (D33).
+        const bool ownStream = mOwnStream.joinable();
+        gInputNodeForceStreamRunning.store(d == Delivery::Oboe || ownStream,
+                                           std::memory_order_release);
         out.assign(static_cast<size_t>(kBlock) * 2, 0.0f);
+        const bool ok = stepBlock(d, src, out);
+        if (ownStream && mSteps > 1) {
+            // El bloque de captura del paso `mSteps` corrió en paralelo con el render: se espera
+            // su fin antes del próximo paso.
+            if (!spinUntil([&] { return mOwnStreamDone.load(std::memory_order_acquire) >= mSteps - 1; })) {
+                ADD_FAILURE() << "el hilo de captura dejó de entregar";
+            }
+        }
+        return ok;
+    }
+
+private:
+    bool stepBlock(Delivery d, ToneSource& src, std::vector<float>& out) {
+        ++mSteps;
+        if (mOwnStream.joinable() && mSteps > 1) {
+            mOwnStreamGo.store(mSteps - 1, std::memory_order_release);
+        }
         switch (d) {
             case Delivery::None:
                 return engine.renderBlock(out.data(), nullptr, kBlock);
@@ -241,9 +293,17 @@ public:
         return false;
     }
 
+public:
     AudioEngine engine;
     std::shared_ptr<InputNode> node;
     std::vector<float> in;
+
+private:
+    std::thread mOwnStream;
+    std::atomic<int> mOwnStreamGo{0};
+    std::atomic<int> mOwnStreamDone{0};
+    std::atomic<bool> mOwnStreamStop{false};
+    int mSteps = 0;
 };
 
 }  // namespace
@@ -796,15 +856,15 @@ TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
 
 // D33 — con el stream propio del nodo corriendo (Android + LIBUSB + `wma_input_start`), el hilo de
 // captura (`processInputBlock`) y el de salida (`renderBlock` con `in` no nulo) corren A LA VEZ y el
-// camino directo NO toca el DSP del nodo (DC blocker, compuerta, medidor, ring del afinador): INPUT_FX
-// sale del snapshot del ring, que tiene un solo productor. Se afirma que la salida lleva el tono de
-// la CAPTURA (1013 Hz) y nada del tono que trae `in` (2917 Hz, más fuerte), y que TSan no reporta.
+// callback es el ÚNICO productor del DSP de entrada: INPUT_FX lleva el tono de `in` (2917 Hz) y nada
+// del tono que entrega el stream propio (1013 Hz, el de la entrada por defecto de Oboe), y los
+// bloques del stream propio se cuentan como descartados.
 // Sincronización por contadores de bloque (REQ-002), nunca por tiempo: la captura escribe el bloque b
-// cuando el render empezó el b−1 (se pisan de verdad) y el render lee el b cuando la captura lo terminó.
-// Atrapa: el camino directo que llama a `processDirectInputBlock` aunque el stream corra: la salida
-// lleva el tono de `in` (assert de comportamiento) y los dos hilos escriben el mismo DC blocker y el
-// mismo `AnalysisRing` (TSan, con `halt_on_error`).
-TEST(InputBusRender, D33_DirectPathLeavesTheNodeDspToTheCaptureThreadWhileItsStreamRuns) {
+// cuando el render empezó el b (se pisan de verdad) y el render b+1 sale cuando la captura lo terminó.
+// Atrapa: el stream propio que escribe el DSP de entrada cuando el callback trae la entrada (la D33
+// vieja): la salida lleva el tono de la captura y se pierde la guitarra del DAC USB.
+// AC-065.1.8
+TEST(InputBusRender, D33_CallbackInputIsTheOnlyProducerWhileTheOwnStreamRuns) {
     constexpr int kBlocks = 400;
     constexpr double kInHz = 2917.0;
     Rig rig;
@@ -820,7 +880,7 @@ TEST(InputBusRender, D33_DirectPathLeavesTheNodeDspToTheCaptureThreadWhileItsStr
         ToneSource mic(kToneHz, 0.2f);
         std::vector<float> buf;
         for (int b = 0; b < kBlocks; ++b) {
-            if (!spinUntil([&] { return started.load(std::memory_order_acquire) >= b
+            if (!spinUntil([&] { return started.load(std::memory_order_acquire) >= b + 1
                                         || abortRun.load(std::memory_order_acquire); })
                 || abortRun.load(std::memory_order_acquire)) {
                 return;
@@ -839,7 +899,7 @@ TEST(InputBusRender, D33_DirectPathLeavesTheNodeDspToTheCaptureThreadWhileItsStr
     int renderFailures = 0, quietBlocks = 0, leakBlocks = 0, firstBad = -1;
     bool timedOut = false;
     for (int b = 0; b < kBlocks; ++b) {
-        if (!spinUntil([&] { return produced.load(std::memory_order_acquire) >= b + 1; })) {
+        if (!spinUntil([&] { return produced.load(std::memory_order_acquire) >= b; })) {
             timedOut = true;
             break;
         }
@@ -848,8 +908,8 @@ TEST(InputBusRender, D33_DirectPathLeavesTheNodeDspToTheCaptureThreadWhileItsStr
         out.assign(static_cast<size_t>(kBlock) * 2, 0.0f);
         if (!rig.engine.renderBlock(out.data(), in.data(), kBlock)) ++renderFailures;
         if (b < 8) continue;   // arranque del DC blocker y del limitador de salida
-        const bool quiet = toneAmplitude(out.data(), kBlock, kToneHz) < 0.1;
-        const bool leak = toneAmplitude(out.data(), kBlock, kInHz) > 0.05;
+        const bool quiet = toneAmplitude(out.data(), kBlock, kInHz) < 0.1;
+        const bool leak = toneAmplitude(out.data(), kBlock, kToneHz) > 0.06;
         quietBlocks += quiet;
         leakBlocks += leak;
         if ((quiet || leak) && firstBad < 0) firstBad = b;
@@ -860,10 +920,102 @@ TEST(InputBusRender, D33_DirectPathLeavesTheNodeDspToTheCaptureThreadWhileItsStr
     ASSERT_FALSE(timedOut) << "la captura dejó de entregar: el test no pudo correr los bloques";
     EXPECT_EQ(renderFailures, 0);
     EXPECT_EQ(rejected.load(), 0) << "processInputBlock rechazó bloques: el gancho no está activo";
-    EXPECT_EQ(quietBlocks, 0) << "bloques sin el tono de la captura (el primero: " << firstBad << ")";
+    EXPECT_EQ(quietBlocks, 0) << "bloques sin el tono de `in` (el primero: " << firstBad << ")";
     EXPECT_EQ(leakBlocks, 0)
-        << "bloques con el tono de `in` (el primero: " << firstBad
-        << "): el camino directo procesó la entrada del callback con el stream propio corriendo";
+        << "bloques con el tono de la captura (el primero: " << firstBad
+        << "): el stream propio escribió el DSP de entrada con el callback entregando la entrada";
+    EXPECT_GT(rig.node->getOwnStreamBlocksDropped(), 0u)
+        << "el stream propio no descartó ningún bloque";
+}
+
+// D33 — la transición. El stream propio corre todo el tiempo y el backend alterna bloque a bloque
+// entre entregar la entrada por callback y no entregarla (y el gancho de test arranca y para el
+// stream propio): en cada borde los dos hilos pueden llegar al DSP de entrada a la vez, y lo único
+// que los ordena es la bandera de exclusión sin espera. Bajo TSan (con `halt_on_error`) una escritura
+// concurrente al DC blocker, a la compuerta o al `AnalysisRing` mata el proceso. Pacing por contadores
+// de bloque (REQ-002).
+// Atrapa: la bandera de exclusión que falta (o el chequeo por bloque sin ella): un bloque con dos
+// escritores en cada arranque o parada del stream propio.
+// AC-065.1.8
+TEST(InputBusRender, D33_TransitionBetweenCallbackAndOwnStreamHasOneWriterAtATime) {
+    constexpr int kBlocks = 400;
+    Rig rig;
+    rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
+
+    std::atomic<int> produced{0};
+    std::atomic<int> started{0};
+    std::atomic<bool> abortRun{false};
+    std::thread capture([&] {
+        ToneSource mic(kCaptureHz, 0.2f);
+        std::vector<float> buf;
+        for (int b = 0; b < kBlocks; ++b) {
+            if (!spinUntil([&] { return started.load(std::memory_order_acquire) >= b + 1
+                                        || abortRun.load(std::memory_order_acquire); })
+                || abortRun.load(std::memory_order_acquire)) {
+                return;
+            }
+            mic.fill(buf, kBlock);
+            rig.node->processInputBlock(buf.data(), kBlock, 2, InputNode::kCaptureXRunsUnknown);
+            produced.store(b + 1, std::memory_order_release);
+        }
+    });
+
+    ToneSource callbackIn(2917.0, 0.5f);
+    std::vector<float> in, out;
+    int renderFailures = 0;
+    bool timedOut = false;
+    for (int b = 0; b < kBlocks; ++b) {
+        if (!spinUntil([&] { return produced.load(std::memory_order_acquire) >= b; })) {
+            timedOut = true;
+            break;
+        }
+        // El stream propio "arranca y para" por el gancho y la entrega alterna por callback: los
+        // dos bordes (D33 se publica / se retira) pasan cada pocos bloques.
+        gInputNodeForceStreamRunning.store(b % 5 != 4, std::memory_order_release);
+        started.store(b + 1, std::memory_order_release);
+        callbackIn.fill(in, kBlock);
+        out.assign(static_cast<size_t>(kBlock) * 2, 0.0f);
+        const bool delivers = (b / 3) % 2 == 0;
+        if (!rig.engine.renderBlock(out.data(), delivers ? in.data() : nullptr, kBlock)) {
+            ++renderFailures;
+        }
+    }
+    abortRun.store(true, std::memory_order_release);
+    capture.join();
+    gInputNodeForceStreamRunning.store(false, std::memory_order_release);
+
+    ASSERT_FALSE(timedOut) << "la captura dejó de entregar: el test no pudo correr los bloques";
+    EXPECT_EQ(renderFailures, 0);
+    EXPECT_GT(rig.node->getOwnStreamBlocksDropped(), 0u);
+}
+
+// D33 en MIX — el mic entra por `feedExternalInput` (oscilador encendido, entrada por callback) con el
+// stream propio forzado y su hilo de captura activo: sale el mic de `in` (2917 Hz) y nada del que
+// entrega el stream propio. En master los dos escribían el mismo ring de monitoreo y el DSP.
+// Atrapa: el stream propio que escribe el DSP y el ring de monitoreo de MIX cuando el callback trae
+// la entrada: la salida mezcla (o reemplaza) el mic con el de la captura.
+// AC-065.1.7
+TEST(InputBusRender, D33_MixCallbackInputIsTheOnlyProducerWhileTheOwnStreamRuns) {
+    constexpr double kInHz = 2917.0;
+    Rig rig;
+    rig.setScene(Mode::Mix, /*monitoring=*/true, /*instrument=*/false);
+    rig.startOwnStream();
+    ToneSource src(kInHz, 0.2f);
+    std::vector<float> out;
+    int quiet = 0, leak = 0, firstBad = -1;
+    constexpr int kBlocks = 120, kWarm = 24;   // la rampa del mezclador de MIX dura ~10 bloques
+    for (int b = 0; b < kBlocks; ++b) {
+        ASSERT_TRUE(rig.step(Delivery::Callback, src, out));
+        if (b < kWarm) continue;
+        const bool q = toneAmplitude(out.data(), kBlock, kInHz) < 0.05;
+        const bool l = toneAmplitude(out.data(), kBlock, kCaptureHz) > 0.02;
+        quiet += q;
+        leak += l;
+        if ((q || l) && firstBad < 0) firstBad = b;
+    }
+    EXPECT_EQ(quiet, 0) << "bloques sin el mic de `in` (el primero: " << firstBad << ")";
+    EXPECT_EQ(leak, 0) << "bloques con el tono del stream propio (el primero: " << firstBad << ")";
+    EXPECT_GT(rig.node->getOwnStreamBlocksDropped(), 0u);
 }
 
 // AC-065.1.8 — condición de modo de D18: INPUT_FX con el monitoreo APAGADO no suena en el camino
@@ -1028,9 +1180,12 @@ std::vector<float> renderBlocks(Rig& rig, Delivery d, ToneSource& src, int block
 // fade deja la salida en cero EXACTO (la pausa silencia los loops, como hoy) y reanudar los devuelve.
 // Control positivo del mismo test: antes de pausar la pista suena.
 // Atrapa: el fade aplicado antes del looper en el camino directo (la convergencia de D18 dejaba los
-// loops sonando en pausa).
+// loops sonando en pausa). Corre también con el stream propio forzado (D33, AC-065.2.1).
 TEST(InputBusGuard, AC_065_2_1_DirectPathPausedSilencesTheLoops) {
+  for (bool ownStream : {false, true}) {
+    SCOPED_TRACE(ownStream ? "con el stream propio forzado (D33)" : "sin stream propio");
     Rig rig;
+    if (ownStream) rig.startOwnStream();
     rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
     rig.recordTrack();
     ToneSource src(kToneHz, 0.0f);   // entrada muda: lo único que suena es el looper
@@ -1049,13 +1204,17 @@ TEST(InputBusGuard, AC_065_2_1_DirectPathPausedSilencesTheLoops) {
     renderBlocks(rig, Delivery::Callback, src, kFadeBlocks);
     EXPECT_GT(rmsOf(renderBlocks(rig, Delivery::Callback, src, 4)), kAudible)
         << "al reanudar la pista tiene que volver";
+  }
 }
 
 // AC-065.2.1 — la pausa también silencia el micrófono monitoreado del camino directo (sin pista), y el
 // fade cierra la señal: el bloque de la rampa baja y no sube.
 // Atrapa: el fade que no llega al mic en INPUT_FX por callback.
 TEST(InputBusGuard, AC_065_2_1_DirectPathPausedSilencesTheMonitoredInput) {
+  for (bool ownStream : {false, true}) {
+    SCOPED_TRACE(ownStream ? "con el stream propio forzado (D33)" : "sin stream propio");
     Rig rig;
+    if (ownStream) rig.startOwnStream();
     rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
     ToneSource src(kToneHz, 0.2f);
     renderBlocks(rig, Delivery::Callback, src, 8);
@@ -1067,14 +1226,18 @@ TEST(InputBusGuard, AC_065_2_1_DirectPathPausedSilencesTheMonitoredInput) {
     for (size_t i = 0; i < paused.size(); ++i) {
         ASSERT_EQ(paused[i], 0.0f) << "muestra " << i;
     }
+  }
 }
 
 // AC-065.2.1 — el volumen del instrumento NO toca el camino directo (hoy no lo lleva): la salida de
 // INPUT_FX por callback, con mic y pista, es bit a bit la misma con synthVolume 0,5 que con 1,0.
 // Atrapa: el synthVolume aplicado en el camino directo al converger con applyEffectsAndLooper.
 TEST(InputBusGuard, AC_065_2_1_DirectPathIgnoresTheSynthVolume) {
-    auto render = [](float synthVolume) {
+  for (bool ownStream : {false, true}) {
+    SCOPED_TRACE(ownStream ? "con el stream propio forzado (D33)" : "sin stream propio");
+    auto render = [ownStream](float synthVolume) {
         Rig rig;
+        if (ownStream) rig.startOwnStream();
         rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
         rig.recordTrack();
         rig.engine.setSynthVolume(synthVolume);
@@ -1085,6 +1248,7 @@ TEST(InputBusGuard, AC_065_2_1_DirectPathIgnoresTheSynthVolume) {
     ASSERT_GT(rmsOf(full), kAudible);
     EXPECT_TRUE(bitIdentical(full, render(0.5f)))
         << "el volumen del instrumento cambió la salida del camino directo";
+  }
 }
 
 // AC-065.2.1 — en CHAOS_PAD y en MIX con entrada por callback la pausa NO silencia los loops (el fade
@@ -1093,8 +1257,11 @@ TEST(InputBusGuard, AC_065_2_1_DirectPathIgnoresTheSynthVolume) {
 // caminos (los loops de las escenas de NoisyPad se callarían al cambiar de escena).
 TEST(InputBusGuard, AC_065_2_1_PausedChaosPadAndMixKeepTheLoopsPlaying) {
     for (Mode mode : {Mode::ChaosPad, Mode::Mix}) {
-        SCOPED_TRACE(name(mode));
+      for (bool ownStream : {false, true}) {
+        SCOPED_TRACE(std::string(name(mode)) + (ownStream ? ", con el stream propio forzado (D33)"
+                                                          : ", sin stream propio"));
         Rig rig;
+        if (ownStream) rig.startOwnStream();
         rig.setScene(mode, /*monitoring=*/true, /*instrument=*/false);
         rig.recordTrack();
         ToneSource src(kToneHz, 0.0f);
@@ -1104,6 +1271,7 @@ TEST(InputBusGuard, AC_065_2_1_PausedChaosPadAndMixKeepTheLoopsPlaying) {
         renderBlocks(rig, Delivery::Callback, src, kFadeBlocks);
         EXPECT_GT(rmsOf(renderBlocks(rig, Delivery::Callback, src, 4)), kAudible)
             << "con el motor en pausa el looper dejó de sonar";
+      }
     }
 }
 

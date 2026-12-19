@@ -465,6 +465,7 @@ audio/src/main/cpp/modulators/GateModulator.h::GateModulator::process
 audio/src/main/cpp/modulators/PWMModulator.h::PWMModulator::process
 audio/src/main/cpp/modulators/RingModulator.h::RingModulator::process
 audio/src/main/cpp/nodes/EffectChainNode.cpp::EffectChainNode::process
+audio/src/main/cpp/nodes/InputNode.cpp::DspTurn::owned
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::applyInputDsp
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::clampToWorkBuffers
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::feedExternalInput
@@ -479,6 +480,7 @@ audio/src/main/cpp/nodes/InputNode.cpp::InputNode::processDirectInputBlock
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::processInputBlock
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::publishToAnalysisRing
 audio/src/main/cpp/nodes/InputNode.h::InputNode::getCaptureSampleRate
+audio/src/main/cpp/nodes/InputNode.h::InputNode::setExternalInputDelivery
 audio/src/main/cpp/nodes/MixerNode.cpp::MixerNode::calculatePanGainLeft
 audio/src/main/cpp/nodes/MixerNode.cpp::MixerNode::calculatePanGainRight
 audio/src/main/cpp/nodes/MixerNode.cpp::MixerNode::process

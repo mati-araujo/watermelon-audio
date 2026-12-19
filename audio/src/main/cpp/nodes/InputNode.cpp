@@ -286,6 +286,28 @@ bool InputNode::isOwnStreamDeliveringCaptures() const {
     return corriendo;
 }
 
+namespace {
+
+/// Toma de `InputNode::mInputDspBusy`: un `test_and_set` sin espera. `owned()` falso = el otro lado
+/// esta escribiendo el DSP de entrada; el llamador saltea su bloque.
+class DspTurn {
+public:
+    explicit DspTurn(std::atomic_flag& flag) noexcept
+        : mFlag(flag), mOwned(!flag.test_and_set(std::memory_order_acquire)) {}
+    ~DspTurn() {
+        if (mOwned) mFlag.clear(std::memory_order_release);
+    }
+    DspTurn(const DspTurn&) = delete;
+    DspTurn& operator=(const DspTurn&) = delete;
+    bool owned() const noexcept { return mOwned; }
+
+private:
+    std::atomic_flag& mFlag;
+    const bool mOwned;
+};
+
+}  // namespace
+
 int InputNode::clampToWorkBuffers(int numFrames) {
     if (numFrames <= 0) return 0;
     const size_t needed = static_cast<size_t>(numFrames) * 2;
@@ -416,6 +438,20 @@ bool InputNode::processInputBlock(float* audioData, int numFrames, int channelCo
         // consumio sin incidente —de ahi el `true`—, pero se perdio, y por eso
         // se cuenta: es una discontinuidad para el que este integrando.
         mCaptureGatedBlocks.bump();
+        return true;
+    }
+
+    // REQ-065 D33 — el callback entrega la entrada: este bloque no escribe nada (ni DSP, ni rings,
+    // ni la costura de xruns, que tambien escribe el ring del afinador).
+    if (mExternalInputDelivery.load(std::memory_order_acquire)) {
+        mOwnStreamBlocksDropped.bump();
+        return true;
+    }
+    // La ventana de la transicion: si el hilo de salida esta adentro del DSP, este bloque no entra.
+    // Antes de tocar `mTempBuffer`, que `feedExternalInput` usa tambien.
+    DspTurn turn(mInputDspBusy);
+    if (!turn.owned()) {
+        mOwnStreamBlocksDropped.bump();
         return true;
     }
 
@@ -651,6 +687,12 @@ void InputNode::feedExternalInput(const float* inputData, int numFrames) {
     if (inputData == nullptr || numFrames <= 0) {
         return;
     }
+    // REQ-065 D33 — exclusion con el hilo de captura del stream propio: sin la bandera, este
+    // bloque no aporta mic.
+    DspTurn turn(mInputDspBusy);
+    if (!turn.owned()) {
+        return;
+    }
 
     // El recorte va ANTES de la copia y su resultado lo usa TODO lo de abajo.
     // Antes no: `numSamples` se calculaba antes de recortar y quedaba `const`,
@@ -668,6 +710,11 @@ void InputNode::feedExternalInput(const float* inputData, int numFrames) {
 
 int InputNode::processDirectInputBlock(const float* inputData, int numFrames, float* out) {
     if (inputData == nullptr || out == nullptr || numFrames <= 0) {
+        return 0;
+    }
+    // REQ-065 D33 — misma exclusion que `feedExternalInput`: sin la bandera el bloque sale sin mic.
+    DspTurn turn(mInputDspBusy);
+    if (!turn.owned()) {
         return 0;
     }
     numFrames = clampToWorkBuffers(numFrames);

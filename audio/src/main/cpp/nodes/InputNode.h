@@ -235,9 +235,16 @@ public:
 
     /// El stream propio del nodo entrega capturas (hilo de captura de Oboe): `processInputBlock`
     /// escribe el DSP de entrada y el ring del afinador desde AHI. Es `isInputStreamRunning` MAS el
-    /// gancho de test que la fuerza en host. El hilo de salida lo consulta (REQ-065 D33) para no
-    /// tocar ese mismo DSP por `processDirectInputBlock`: dos escritores, y el ring es SPSC.
+    /// gancho de test que la fuerza en host.
     bool isOwnStreamDeliveringCaptures() const;
+
+    /// REQ-065 D33 — el motor publica por bloque (hilo de SALIDA) si el backend entrega la entrada
+    /// por callback (`inputData != nullptr`). Mientras sea true, el bloque del stream propio se
+    /// descarta y se cuenta: el callback es el unico productor del DSP de entrada. Vive en el nodo
+    /// y no en el motor para que el hilo de captura lo lea sin conocer al motor.
+    void setExternalInputDelivery(bool delivering) noexcept {
+        mExternalInputDelivery.store(delivering, std::memory_order_release);
+    }
 
     // Configuration
     void setInputSource(InputSource source);
@@ -472,6 +479,13 @@ private:
     std::atomic<bool> mCaptureGateClosed{false};///< el control pidio que no entre nadie
     wma::RtCounter    mCaptureGatedBlocks;      ///< bloques que la encontraron cerrada
 
+    // REQ-065 D33 — un solo productor del DSP de entrada.
+    std::atomic<bool> mExternalInputDelivery{false};  ///< el callback trae la entrada este bloque
+    /// Exclusion sin espera de la transicion: rodea DSP + rings. El que no la obtiene saltea su
+    /// bloque; nunca espera.
+    std::atomic_flag  mInputDspBusy = ATOMIC_FLAG_INIT;
+    wma::RtCounter    mOwnStreamBlocksDropped;  ///< bloques del stream propio descartados por D33
+
 public:
     uint64_t getMonitorOverflowBlocks() const { return mMonitorOverflowBlocks.get(); }
     uint64_t getMonitorPartialReads() const { return mMonitorPartialReads.get(); }
@@ -485,6 +499,10 @@ public:
     /// sea una discontinuidad. S3 la convierte en la costura que el afinador
     /// necesita para no integrar a traves del hueco.
     uint64_t capturedBlocksGated() const { return mCaptureGatedBlocks.get(); }
+
+    /// Bloques del stream propio descartados porque el callback entrega la entrada (REQ-065 D33),
+    /// o porque el hilo de salida estaba escribiendo el DSP de entrada en ese instante.
+    uint64_t getOwnStreamBlocksDropped() const { return mOwnStreamBlocksDropped.get(); }
 
     /**
      * @brief Re-prepara el DSP de entrada para `sampleRate`. Thread de CONTROL.
