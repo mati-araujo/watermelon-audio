@@ -62,6 +62,7 @@ add_executable(analysis_tests
     test_wav_file_dump_sink.cpp
     test_early_reading.cpp
     test_noise_control.cpp
+    test_noise_ladder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../dsp/McLeodPitch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../dsp/BiquadFilter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../AnalysisRing.cpp

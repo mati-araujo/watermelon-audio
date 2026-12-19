@@ -108,10 +108,14 @@ inline int64_t takeSilenceWindowStart(int64_t frame, int rate, const std::vector
 }
 
 /// Registra las publicaciones (`kPublished`) del ring drenado hasta vacio.
+/// `onDrain()` corre despues de CADA `drainOnce()`: lo que el motor reinicia adentro de una vuelta (los
+/// conteos del strobe con cada `setTarget`) solo se lee entero ahi (MINI-071, `NoiseLadder.h`).
+template <class OnDrain>
 inline void drainTakeRing(wma::analysis::AnalysisRing& ring, wma::analysis::AnalysisSnapshot& snapshot,
-                          wma::analysis::AnalysisThread& analysis, TakeFeedRun* run) {
+                          wma::analysis::AnalysisThread& analysis, TakeFeedRun* run, OnDrain&& onDrain) {
     for (;;) {
         const auto outcome = analysis.drainOnce();
+        onDrain();
         if (outcome == wma::analysis::AnalysisThread::DrainOutcome::kRingEmpty) break;
         // `kSkipped` (el tramo de una costura) NO publica: el snapshot sigue siendo el viejo, y
         // registrarlo fecharia una lectura vieja adentro del hueco (lo encontro `ASeamDiscardsExactlyItsSpan`).
@@ -129,6 +133,11 @@ inline void drainTakeRing(wma::analysis::AnalysisRing& ring, wma::analysis::Anal
         run->pubs.push_back(p);
         run->snaps.push_back(v);
     }
+}
+
+inline void drainTakeRing(wma::analysis::AnalysisRing& ring, wma::analysis::AnalysisSnapshot& snapshot,
+                          wma::analysis::AnalysisThread& analysis, TakeFeedRun* run) {
+    drainTakeRing(ring, snapshot, analysis, run, [] {});
 }
 
 /// El aviso de un corte, en su INI, con el ring DRENADO (D38). Corte en el frame 0: nada.
