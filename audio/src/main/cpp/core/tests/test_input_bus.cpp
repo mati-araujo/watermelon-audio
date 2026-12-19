@@ -788,15 +788,29 @@ TEST(InputBusDirect, AC_065_1_8_InputGainActsOnTheCallbackPath) {
 // filtros) está en las dos salidas y se cancela. Techo: `kBlock` (1 bloque).
 // Atrapa: `processDirectInputBlock` escribiendo el ring de monitoreo sin que nadie lo lea (D18): al
 // pasar a MIX el mic sale atrasado y por la salida sigue el tono de los 2 s anteriores.
-// Mutante verificado: `processDirectInputBlock` que mantiene en el ring de monitoreo los últimos D
-// frames reales de entrada (el pasado verdadero). Atraso medido / pasa o cae:
-//   D = 0, 96, 192 -> 0, 96, 192 / pasa;   D = 193, 200, 216, 240, 300, 336 -> 193, 200, 216, 240,
-//   300, 336 / cae.
+// Mutante verificado: el pasado verdadero atrasado D frames (una línea de retardo que `processDirectInputBlock`
+// alimenta con la entrada real y que el nodo lee en MIX; independiente del ring de 1 s, para que
+// D = 12000 y 48000 quepan). Lag / pico normalizado / tono viejo / resultado:
+//   D = 0 -> 0 / 1,000 / 0,00073 / pasa;     D = 192 -> 192 / 0,994 / 0,00097 / pasa;
+//   D = 193 -> 193 / 0,994 / 0,00096 / cae;  D = 240 -> 240 / 0,991 / 0,00117 / cae;
+//   D = 481 -> 481 / 0,964 / 0,00165 / cae;  D = 600 -> 600 / 0,945 / 0,00092 / cae;
+//   D = 1000 -> 1000 / 0,877 / 0,01142 / cae; D = 2400 -> 818 / 0,050 / 0,099 / cae;
+//   D = 12000 -> 936 / 0,026 / 0,128 / cae;  D = 48000 -> 1023 / 0,026 / 0,128 / cae.
+// Con D mayor que la ventana (`kMaxLag`) el lag es espurio: lo atrapan el pico y el tono viejo.
+// Y el mutante «`processDirectInputBlock` escribe el ring de monitoreo» (pico 0,026, tono 0,128): cae.
 // AC-065.1.8
 TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
     constexpr int kTwoSecondsInBlocks = 2 * kRate / kBlock;   // 500
-    constexpr int kProbe = 12;
-    constexpr int kMaxLag = 480;
+    constexpr int kProbe = 16;
+    constexpr int kMaxLag = 6 * kBlock;
+    constexpr int kStaleFrom = 5 * kBlock;
+    // Umbrales medidos (mutante de atraso real, MUT_D frames; ver abajo). Pico normalizado: D = 0 y
+    // D = 192 dan 1,000 y 0,994; con D >= 2400 el mayor pico espurio es 0,050. Mínimo 0,5: margen de
+    // 10x sobre el espurio y 2x bajo el válido. Tono viejo (1013 Hz) en la salida desde el frame
+    // `kStaleFrom`: D = 0 y 192 dan 0,00073 y 0,00097; D >= 2400 da >= 0,099 (tono 0,2 de entrada).
+    // Máximo 0,01: 10x sobre el válido y 10x bajo el viejo.
+    constexpr double kMinPeak = 0.5;
+    constexpr double kStaleMax = 0.01;
 
     // Ruido blanco determinista (LCG), el mismo para la referencia y el caso.
     struct Noise {
@@ -823,23 +837,26 @@ TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
         return true;
     };
 
-    // Atraso de `probe` respecto de `ref`: el lag de la correlación cruzada (canal izquierdo) máxima.
+    // Atraso de `probe` respecto de `ref`: el lag que maximiza la correlación cruzada NORMALIZADA
+    // (canal izquierdo, sobre la ventana comparada), y ese pico.
+    struct Lag { int lag = -1; double peak = 0.0; };
     auto lagOf = [&](const std::vector<float>& ref, const std::vector<float>& probe) {
         const int n = kProbe * kBlock;
-        int bestLag = -1;
-        double best = 0.0;
+        Lag best;
         for (int lag = 0; lag <= kMaxLag; ++lag) {
-            double acc = 0.0;
+            double acc = 0.0, nr = 0.0, np = 0.0;
             for (int i = lag; i < n; ++i) {
-                acc += static_cast<double>(probe[static_cast<size_t>(i) * 2])
-                       * ref[static_cast<size_t>(i - lag) * 2];
+                const double p = probe[static_cast<size_t>(i) * 2];
+                const double r = ref[static_cast<size_t>(i - lag) * 2];
+                acc += p * r;
+                np += p * p;
+                nr += r * r;
             }
-            if (acc > best) {
-                best = acc;
-                bestLag = lag;
-            }
+            const double norm = std::sqrt(nr * np);
+            const double peak = norm > 0.0 ? acc / norm : 0.0;
+            if (peak > best.peak) best = {lag, peak};
         }
-        return bestLag;
+        return best;
     };
 
     // El MIX de referencia: marcador desde el primer bloque, sin pasado.
@@ -866,10 +883,18 @@ TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
     std::vector<float> probe;
     ASSERT_TRUE(renderProbe(rig, noise, probe));
 
-    const int lag = lagOf(refProbe, probe);
-    ASSERT_GE(lag, 0) << "la salida no correlaciona con el marcador";
-    EXPECT_LE(lag, kBlock)
-        << "el marcador sale " << lag << " frames más tarde que en la referencia sin pasado (techo: "
+    const Lag found = lagOf(refProbe, probe);
+    const double stale = toneAmplitude(probe.data() + static_cast<size_t>(kStaleFrom) * 2,
+                                       kProbe * kBlock - kStaleFrom, kToneHz);
+    ASSERT_GE(found.lag, 0) << "la salida no correlaciona con el marcador";
+    EXPECT_GE(found.peak, kMinPeak)
+        << "el marcador no está en la salida: pico de correlación normalizado " << found.peak
+        << " (mínimo " << kMinPeak << ")";
+    EXPECT_LT(stale, kStaleMax)
+        << "sigue saliendo el tono de los 2 s anteriores (" << stale << ", máximo " << kStaleMax
+        << "): el ring de monitoreo quedó lleno de entrada vieja";
+    EXPECT_LE(found.lag, kBlock)
+        << "el marcador sale " << found.lag << " frames más tarde que en la referencia sin pasado (techo: "
         << kBlock << "): más de 1 bloque de atraso del micrófono en MIX";
 }
 
