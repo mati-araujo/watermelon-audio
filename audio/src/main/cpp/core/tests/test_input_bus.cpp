@@ -779,54 +779,78 @@ TEST(InputBusDirect, AC_065_1_8_InputGainActsOnTheCallbackPath) {
 
 // AC-065.1.8 — tras 2 s (500 bloques de 192 frames, contados, no tiempo real) en INPUT_FX por
 // callback, pasar a MIX: el mic sale con ≤ 1 bloque de atraso respecto de la MISMA escena arrancada
-// sin pasado. El marcador es un tono bien separado del viejo (8003 Hz contra 1013 Hz) que entra en el
-// frame 0 del bloque del cambio; el onset se busca con ventanas de 48 frames con ventana de Hann
-// (cuyo derrame a 7 bins de distancia es despreciable, y por eso el umbral puede ser bajo, 0,0002: el Goertzel rectangular de 24 muestras dejaba
-// pasar 0,068 del tono viejo contra un umbral de 0,001, y un atraso real de 336 frames pasaba).
-// El onset medido se compara con el de la referencia (el mismo MIX sin pasado, que lleva la misma
-// latencia del limitador y de la rampa del mezclador): techo `refOnset + kBlock`. Un atraso constante
-// de la cadena no lo mueve; el del ring con entrada vieja sí.
+// sin pasado. El marcador es ruido blanco determinista que entra en el frame 0 del bloque del cambio
+// (el tono viejo, 1013 Hz, es lo que saldría del ring si hubiera quedado lleno de entrada vieja).
+// El atraso se mide por correlación cruzada entre la salida de la referencia y la del caso: el pico
+// cae en el atraso real y no depende de la rampa del mezclador de MIX (~10 bloques), que escala las
+// dos salidas por igual y sólo ensancha el pico; un detector de umbral de amplitud (onset) la leía
+// 40-50 frames corta y dejaba pasar 240 frames de atraso. La latencia de la cadena (limitador,
+// filtros) está en las dos salidas y se cancela. Techo: `kBlock` (1 bloque).
 // Atrapa: `processDirectInputBlock` escribiendo el ring de monitoreo sin que nadie lo lea (D18): al
 // pasar a MIX el mic sale atrasado y por la salida sigue el tono de los 2 s anteriores.
 // Mutante verificado: `processDirectInputBlock` que mantiene en el ring de monitoreo los últimos D
-// frames reales de entrada (el pasado verdadero): con D = 300 (onset +256 sobre la referencia) y
-// D = 336 (+288) este test cae; con D = 0 y D = 192 pasa.
+// frames reales de entrada (el pasado verdadero). Atraso medido / pasa o cae:
+//   D = 0, 96, 192 -> 0, 96, 192 / pasa;   D = 193, 200, 216, 240, 300, 336 -> 193, 200, 216, 240,
+//   300, 336 / cae.
+// AC-065.1.8
 TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
-    constexpr double kMarkerHz = 8003.0;
     constexpr int kTwoSecondsInBlocks = 2 * kRate / kBlock;   // 500
-    constexpr int kProbe = 8;
+    constexpr int kProbe = 12;
+    constexpr int kMaxLag = 480;
 
-    // Onset del marcador en `probe`: primer frame de una ventana de Hann de 48 frames, con paso 8, cuya
-    // amplitud pasa el umbral (por encima del derrame del tono viejo y del residuo de la cadena).
-    auto onsetOf = [](const std::vector<float>& probe) {
-        constexpr int kWindow = 48, kStep = 8;
-        constexpr double kOnsetAmp = 0.0002;
-        std::vector<float> win(static_cast<size_t>(kWindow) * 2);
-        for (int w = 0; w + kWindow <= kProbe * kBlock; w += kStep) {
-            for (int i = 0; i < kWindow; ++i) {
-                const float h = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * i / (kWindow - 1)));
-                win[static_cast<size_t>(i) * 2] = probe[(static_cast<size_t>(w) + i) * 2] * h;
-                win[static_cast<size_t>(i) * 2 + 1] = 0.0f;
+    // Ruido blanco determinista (LCG), el mismo para la referencia y el caso.
+    struct Noise {
+        uint32_t state = 12345u;
+        void fill(std::vector<float>& stereo, int frames) {
+            stereo.assign(static_cast<size_t>(frames) * 2, 0.0f);
+            for (int i = 0; i < frames; ++i) {
+                state = state * 1664525u + 1013904223u;
+                const float v = 0.4f * (static_cast<float>(state >> 8) / 16777216.0f - 0.5f);
+                stereo[static_cast<size_t>(i) * 2] = v;
+                stereo[static_cast<size_t>(i) * 2 + 1] = v;
             }
-            if (toneAmplitude(win.data(), kWindow, kMarkerHz) > kOnsetAmp) return w;
         }
-        return -1;
+    };
+
+    auto renderProbe = [&](Rig& rig, Noise& noise, std::vector<float>& probe) {
+        std::vector<float> out;
+        for (int b = 0; b < kProbe; ++b) {
+            noise.fill(rig.in, kBlock);
+            out.assign(static_cast<size_t>(kBlock) * 2, 0.0f);
+            if (!rig.engine.renderBlock(out.data(), rig.in.data(), kBlock)) return false;
+            probe.insert(probe.end(), out.begin(), out.end());
+        }
+        return true;
+    };
+
+    // Atraso de `probe` respecto de `ref`: el lag de la correlación cruzada (canal izquierdo) máxima.
+    auto lagOf = [&](const std::vector<float>& ref, const std::vector<float>& probe) {
+        const int n = kProbe * kBlock;
+        int bestLag = -1;
+        double best = 0.0;
+        for (int lag = 0; lag <= kMaxLag; ++lag) {
+            double acc = 0.0;
+            for (int i = lag; i < n; ++i) {
+                acc += static_cast<double>(probe[static_cast<size_t>(i) * 2])
+                       * ref[static_cast<size_t>(i - lag) * 2];
+            }
+            if (acc > best) {
+                best = acc;
+                bestLag = lag;
+            }
+        }
+        return bestLag;
     };
 
     // El MIX de referencia: marcador desde el primer bloque, sin pasado.
-    int refOnset = -1;
+    std::vector<float> refProbe;
     {
         Rig rig;
         rig.setScene(Mode::Mix, /*monitoring=*/true, /*instrument=*/false);
-        ToneSource src(kMarkerHz, 0.2f);
-        std::vector<float> out, probe;
-        for (int b = 0; b < kProbe; ++b) {
-            ASSERT_TRUE(rig.step(Delivery::Callback, src, out));
-            probe.insert(probe.end(), out.begin(), out.end());
-        }
-        refOnset = onsetOf(probe);
+        Noise noise;
+        ASSERT_TRUE(renderProbe(rig, noise, refProbe));
+        ASSERT_GT(rmsOf(refProbe), kAudible) << "el MIX de referencia no deja pasar el marcador";
     }
-    ASSERT_GE(refOnset, 0) << "el MIX de referencia no deja pasar el marcador";
 
     Rig rig;
     rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
@@ -838,19 +862,15 @@ TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
     ASSERT_GT(rmsOf(out), kAudible) << "durante los 2 s el INPUT_FX por callback tiene que sonar";
 
     rig.engine.setOscillatorEnabled(true);   // INPUT_FX → MIX (el oscilador sigue en amplitud 0)
-    src.setHz(kMarkerHz);
+    Noise noise;
     std::vector<float> probe;
-    for (int b = 0; b < kProbe; ++b) {
-        ASSERT_TRUE(rig.step(Delivery::Callback, src, out));
-        probe.insert(probe.end(), out.begin(), out.end());
-    }
+    ASSERT_TRUE(renderProbe(rig, noise, probe));
 
-    const int onset = onsetOf(probe);
-    ASSERT_GE(onset, 0) << "el marcador no apareció en la salida";
-    EXPECT_LE(onset, refOnset + kBlock)
-        << "el marcador aparece en el frame " << onset << " tras el cambio y en el " << refOnset
-        << " en la referencia sin pasado (techo: +" << kBlock << "): más de 1 bloque de atraso del "
-        << "micrófono en MIX";
+    const int lag = lagOf(refProbe, probe);
+    ASSERT_GE(lag, 0) << "la salida no correlaciona con el marcador";
+    EXPECT_LE(lag, kBlock)
+        << "el marcador sale " << lag << " frames más tarde que en la referencia sin pasado (techo: "
+        << kBlock << "): más de 1 bloque de atraso del micrófono en MIX";
 }
 
 // D33 — con el stream propio del nodo corriendo (Android + LIBUSB + `wma_input_start`), el hilo de
