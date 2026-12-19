@@ -3160,10 +3160,6 @@ void AudioEngine::setInputNode(std::shared_ptr<InputNode> inputNode) {
                  static_cast<long long>(kRetireTimeout.count()));
             std::lock_guard<std::mutex> lock(mInputNodeMutex);
             mUndrainedInputNodes.push_back(std::move(previous));
-        } else {
-            // REQ-065 D33 — el nodo que sale no queda con la entrega externa publicada: si vuelve
-            // a engancharse a un backend con Oboe propio, su stream no empieza descartado.
-            previous->setExternalInputDelivery(false);
         }
     }
 

@@ -1017,6 +1017,63 @@ TEST(InputBusRender, D33_MixCallbackInputIsTheOnlyProducerWhileTheOwnStreamRuns)
     EXPECT_GT(rig.node->getOwnStreamBlocksDropped(), 0u);
 }
 
+namespace {
+
+/// D33 — republicar el MISMO nodo (`wma_tuner_start` lo hace cada vez) no borra la entrega externa:
+/// con el callback trayendo la entrada y el stream propio forzado, un bloque de captura que llega
+/// entre la republicación y el próximo `renderBlock` se descarta. Un solo hilo: se secuencia.
+void expectRepublishKeepsExternalDelivery(Mode mode) {
+    constexpr double kInHz = 2917.0;
+    constexpr int kWarm = 40, kAfter = 24;   // la rampa del mezclador de MIX dura ~10 bloques
+    Rig rig;
+    rig.setScene(mode, /*monitoring=*/true, /*instrument=*/false);
+    gInputNodeForceStreamRunning.store(true, std::memory_order_release);
+    ToneSource src(kInHz, 0.2f);
+    ToneSource mic(kCaptureHz, 0.2f);
+    std::vector<float> out, capture;
+    auto render = [&] {
+        src.fill(rig.in, kBlock);
+        out.assign(static_cast<size_t>(kBlock) * 2, 0.0f);
+        return rig.engine.renderBlock(out.data(), rig.in.data(), kBlock);
+    };
+    for (int b = 0; b < kWarm; ++b) ASSERT_TRUE(render());
+
+    const uint64_t droppedBefore = rig.node->getOwnStreamBlocksDropped();
+    rig.engine.setInputNode(rig.node);   // el MISMO puntero
+    mic.fill(capture, kBlock);
+    rig.node->processInputBlock(capture.data(), kBlock, 2, InputNode::kCaptureXRunsUnknown);
+    EXPECT_EQ(rig.node->getOwnStreamBlocksDropped(), droppedBefore + 1)
+        << "el bloque de captura entre la republicación y el próximo render no se descartó";
+
+    int leak = 0, firstBad = -1;
+    for (int b = 0; b < kAfter; ++b) {
+        ASSERT_TRUE(render());
+        if (toneAmplitude(out.data(), kBlock, kCaptureHz) > 0.02) {
+            if (firstBad < 0) firstBad = b;
+            ++leak;
+        }
+    }
+    EXPECT_EQ(leak, 0) << "bloques con el tono de la captura tras republicar (el primero: "
+                       << firstBad << ")";
+}
+
+}  // namespace
+
+// D33 — republicar el mismo nodo con el stream propio corriendo (el afinador, sobre Guitar FX con
+// LIBUSB). En INPUT_FX por el camino directo.
+// Atrapa: `setInputNode` que baja la entrega externa al republicar el mismo nodo: hasta un bloque de
+// captura entra al DSP de entrada en la ventana hasta el próximo `onAudioReady`.
+// AC-065.1.8
+TEST(InputBusDirect, D33_RepublishingTheSameNodeKeepsTheExternalDeliveryInputFx) {
+    expectRepublishKeepsExternalDelivery(Mode::InputFx);
+}
+
+// Atrapa: lo mismo en MIX (`feedExternalInput`, oscilador encendido).
+// AC-065.1.7
+TEST(InputBusRender, D33_RepublishingTheSameNodeKeepsTheExternalDeliveryMix) {
+    expectRepublishKeepsExternalDelivery(Mode::Mix);
+}
+
 // AC-065.1.8 — condición de modo de D18: INPUT_FX con el monitoreo APAGADO no suena en el camino
 // directo — sólo se oye lo que ponga el looper, y acá no hay pista.
 // Atrapa: el camino directo que entra a INPUT_FX con el monitoreo apagado (hoy lo hace: la
