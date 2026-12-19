@@ -305,7 +305,7 @@ TEST(NoiseLadder, TodaysEngineMatchesItsBaseline) {
     // comparacion es EXACTA: es la red que dice que este commit no cambio el motor.
     const std::string dir = corpus::defaultCorpusDir();
     const corpus::State state = corpus::stateOf(dir, corpus::manifestPath());
-    if (!corpus::shouldRunRobustness(state)) GTEST_SKIP() << "corpus " << corpus::describe(state) << " en " << dir;
+    if (!corpus::shouldRunRobustness(state)) GTEST_SKIP() << "sin corpus utilizable (" << corpus::describe(state) << ") en " << dir;
 
     const std::vector<LadderCell> cells = runSuiteSubset(dir);
     ASSERT_EQ(cells.size(), std::size(kSuiteClips) * std::size(kSuiteSteps));
@@ -343,7 +343,7 @@ TEST(NoiseLadder, TodaysEngineMatchesItsBaseline) {
 
 TEST(NoiseLadder, FullMeasurement) {
     const char* out = std::getenv("WMA_NOISE_LADDER_FULL");
-    if (out == nullptr) GTEST_SKIP() << "medicion completa: correr con WMA_NOISE_LADDER_FULL=<ruta.tsv>";
+    if (out == nullptr) GTEST_SKIP() << "medicion a pedido: WMA_NOISE_LADDER_FULL=<ruta.tsv>";
     const std::string dir = corpus::defaultCorpusDir();
     const corpus::State state = corpus::stateOf(dir, corpus::manifestPath());
     ASSERT_TRUE(corpus::shouldRunRobustness(state)) << "corpus " << corpus::describe(state);
@@ -374,7 +374,7 @@ TEST(NoiseLadder, FullMeasurement) {
 TEST(NoiseLadder, RealRoomNoiseTakes) {
     const corpus::State state = roomNoiseState();
     if (state == corpus::State::kAbsent)
-        GTEST_SKIP() << "AC-M071.6: sin tomas de sala (WMA_ROOM_NOISE_DIR + " << roomNoiseManifestPath() << ")";
+        GTEST_SKIP() << "sin tomas de sala para AC-M071.6 (WMA_ROOM_NOISE_DIR + " << roomNoiseManifestPath() << ")";
     ASSERT_EQ(state, corpus::State::kVerified) << "tomas de sala: " << corpus::describe(state);
     // Con tomas verificadas: cada toma, llevada al rate del clip y a rms 1, reemplaza al sintetico en el
     // subconjunto de la suite. AC-M071.6 no exige 0 cents sobre el ruido previo (el motor de hoy da 4
