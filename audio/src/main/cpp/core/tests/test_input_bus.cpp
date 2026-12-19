@@ -758,11 +758,33 @@ TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
     rig.engine.setOscillatorEnabled(true);   // INPUT_FX → MIX (el oscilador sigue en amplitud 0)
     src.setHz(kMarkerHz);
     double marker[kProbe] = {}, stale[kProbe] = {};
+    std::vector<float> probeOut;
     for (int b = 0; b < kProbe; ++b) {
         ASSERT_TRUE(rig.step(Delivery::Callback, src, out));
         marker[b] = toneAmplitude(out.data(), kBlock, kMarkerHz);
         stale[b] = toneAmplitude(out.data(), kBlock, kToneHz);
+        probeOut.insert(probeOut.end(), out.begin(), out.end());
     }
+
+    // El criterio ABSOLUTO. Comparar contra la referencia no ve un atraso constante: la referencia lo
+    // lleva igual (un MIX con 2 bloques de atraso pasaba). El marcador entra en el frame 0 del bloque
+    // del cambio; en la salida aparece tras la latencia de la etapa de protección (el limitador
+    // retiene 5 ms = 240 frames) y la rampa del mezclador: medido, ~288 frames con 0 bloques de
+    // atraso; 1 bloque más son ~480 y 2 son ~672. El techo, 3 bloques (576), deja pasar ≤ 1.
+    constexpr int kWindow = 24;
+    constexpr double kOnsetAmp = 0.001;
+    constexpr int kOnsetCeiling = 3 * kBlock;
+    int onset = -1;
+    for (int w = 0; w + kWindow <= kProbe * kBlock; w += kWindow) {
+        if (toneAmplitude(probeOut.data() + static_cast<size_t>(w) * 2, kWindow, kMarkerHz) > kOnsetAmp) {
+            onset = w;
+            break;
+        }
+    }
+    ASSERT_GE(onset, 0) << "el marcador no apareció en la salida";
+    EXPECT_LT(onset, kOnsetCeiling)
+        << "el marcador aparece en el frame " << onset << " tras el cambio (techo " << kOnsetCeiling
+        << "): más de 1 bloque de atraso del micrófono en MIX";
     for (int j = 3; j < kProbe; ++j) {
         EXPECT_GT(marker[j], 0.5 * refMarker[j - 1])
             << "bloque " << j << " tras el cambio: el marcador no llegó (más de 1 bloque de atraso)";
