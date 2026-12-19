@@ -471,6 +471,7 @@ audio/src/main/cpp/nodes/InputNode.cpp::InputNode::feedExternalInput
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::getMonitoringSamples
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::getMonitoringVolume
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::isMonitoringEnabled
+audio/src/main/cpp/nodes/InputNode.cpp::InputNode::isOwnStreamDeliveringCaptures
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::noteCaptureXRuns
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::process
 audio/src/main/cpp/nodes/InputNode.cpp::InputNode::processCapturedBlock
