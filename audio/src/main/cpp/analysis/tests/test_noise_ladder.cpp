@@ -413,9 +413,14 @@ TEST(NoiseLadder, RealRoomNoiseTakes) {
                 const LadderTake t = buildTake(mono, rate, t0, snr, n);
                 LadderRun run = feedLadder(t.mixed, rate, e.trueHz, e.candidatesHz, t.pre);
                 scoreLadder(run, t, e.trueHz, &oracle);
-                // El peor sintetico en cada metrica de AC-2 a AC-4. t_conv NaN (no convergio) es el peor.
+                // El peor sintetico en cada metrica de AC-2 a AC-4. t_conv NaN (no convergio) es el peor. El
+                // error y la cobertura solo se juzgan si algun sintetico convergio: "no convergio" da error 0,
+                // que no es el peor sino el mejor valor, y exigir <= 0 a una sala que SI converge seria un rojo
+                // que manda a REQ (D9) cuando la sala es mejor.
                 int worstPrevio = 0, worstFar = 0, worstAttacks = 0, worstSustain = std::numeric_limits<int>::max();
                 double worstTConv = 0.0, worstErr = 0.0;
+                double worstCoverage = std::numeric_limits<double>::infinity();
+                bool anyConverged = false;
                 for (Noise kind : {Noise::kWhite, Noise::kWhiteHum, Noise::kPink}) {
                     const LadderRun& s = runCell(mono, rate, t0, e, &oracle, kind, snr, seedFor(name)).run;
                     worstPrevio = std::max(worstPrevio, s.prerollWithCents);
@@ -424,7 +429,12 @@ TEST(NoiseLadder, RealRoomNoiseTakes) {
                     worstSustain = std::min(worstSustain, s.sustainTicks);
                     worstTConv = std::isnan(s.tConvSec) || std::isnan(worstTConv) ? std::numeric_limits<double>::quiet_NaN()
                                                                                     : std::max(worstTConv, s.tConvSec);
-                    worstErr = std::max(worstErr, s.convMaxErrCents);
+                    if (s.converged + s.convergedFar > 0) {
+                        anyConverged = true;
+                        worstErr = std::max(worstErr, s.convMaxErrCents);
+                    }
+                    if (s.convEvaluable > 0)
+                        worstCoverage = std::min(worstCoverage, static_cast<double>(s.convWithin2Sigma) / s.convEvaluable);
                 }
                 std::printf("  [MINI-071 AC-6] %s %s %.0f dB: previo_cents=%d (<= %d) ataques=%d (<= %d) lejos=%d (<= %d) "
                             "sustain=%d (>= %d) t_conv=%.3f (<= %.3f) err_max=%.3f (<= %.3f)\n",
@@ -435,7 +445,9 @@ TEST(NoiseLadder, RealRoomNoiseTakes) {
                 EXPECT_LE(run.prerollWithCents, worstPrevio) << at;                  // AC-4
                 EXPECT_LE(run.attacksInPreroll, worstAttacks) << at;                 // AC-4
                 EXPECT_LE(run.convergedFar, worstFar) << at;                         // AC-2
-                EXPECT_LE(run.convMaxErrCents, worstErr) << at;                      // AC-2
+                if (anyConverged) EXPECT_LE(run.convMaxErrCents, worstErr) << at;    // AC-2
+                if (run.convEvaluable > 0 && std::isfinite(worstCoverage))           // AC-2
+                    EXPECT_GE(static_cast<double>(run.convWithin2Sigma) / run.convEvaluable, worstCoverage) << at;
                 EXPECT_GE(run.sustainTicks, worstSustain - 1) << at;                 // AC-3 (±1 tick)
                 if (!std::isnan(worstTConv))                                         // AC-2
                     EXPECT_LE(run.tConvSec, worstTConv) << at << " (NaN: no convergio)";
