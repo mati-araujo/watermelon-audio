@@ -778,33 +778,55 @@ TEST(InputBusDirect, AC_065_1_8_InputGainActsOnTheCallbackPath) {
 }
 
 // AC-065.1.8 — tras 2 s (500 bloques de 192 frames, contados, no tiempo real) en INPUT_FX por
-// callback, pasar a MIX: el mic sale con ≤ 1 bloque de atraso. El marcador es un tono distinto
-// (2917 Hz) que entra en el bloque del cambio; el tono viejo (1013 Hz) es lo que saldría si el ring
-// hubiera quedado lleno de entrada vieja (~1 s de atraso).
-// La referencia es el mismo MIX arrancado con el tono nuevo y sin pasado: el mezclador del MIX
-// sube el nivel del mic con una rampa de ~10 bloques (medido), así que se compara bloque a bloque
-// contra ella y no contra un nivel fijo. Con ≤ 1 bloque de atraso, el bloque j trae al menos lo que
-// la referencia traía en el j−1.
+// callback, pasar a MIX: el mic sale con ≤ 1 bloque de atraso respecto de la MISMA escena arrancada
+// sin pasado. El marcador es un tono bien separado del viejo (8003 Hz contra 1013 Hz) que entra en el
+// frame 0 del bloque del cambio; el onset se busca con ventanas de 48 frames con ventana de Hann
+// (cuyo derrame a 7 bins de distancia es despreciable, y por eso el umbral puede ser bajo, 0,0002: el Goertzel rectangular de 24 muestras dejaba
+// pasar 0,068 del tono viejo contra un umbral de 0,001, y un atraso real de 336 frames pasaba).
+// El onset medido se compara con el de la referencia (el mismo MIX sin pasado, que lleva la misma
+// latencia del limitador y de la rampa del mezclador): techo `refOnset + kBlock`. Un atraso constante
+// de la cadena no lo mueve; el del ring con entrada vieja sí.
 // Atrapa: `processDirectInputBlock` escribiendo el ring de monitoreo sin que nadie lo lea (D18): al
-// pasar a MIX el mic sale ~1 s atrasado y por la salida sigue el tono de los 2 s anteriores.
+// pasar a MIX el mic sale atrasado y por la salida sigue el tono de los 2 s anteriores.
+// Mutante verificado: `processDirectInputBlock` que mantiene en el ring de monitoreo los últimos D
+// frames reales de entrada (el pasado verdadero): con D = 300 (onset +256 sobre la referencia) y
+// D = 336 (+288) este test cae; con D = 0 y D = 192 pasa.
 TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
-    constexpr double kMarkerHz = 2917.0;
+    constexpr double kMarkerHz = 8003.0;
     constexpr int kTwoSecondsInBlocks = 2 * kRate / kBlock;   // 500
-    constexpr int kProbe = 6;
+    constexpr int kProbe = 8;
 
-    // El MIX de referencia: marcador desde el primer bloque.
-    double refMarker[kProbe] = {};
+    // Onset del marcador en `probe`: primer frame de una ventana de Hann de 48 frames, con paso 8, cuya
+    // amplitud pasa el umbral (por encima del derrame del tono viejo y del residuo de la cadena).
+    auto onsetOf = [](const std::vector<float>& probe) {
+        constexpr int kWindow = 48, kStep = 8;
+        constexpr double kOnsetAmp = 0.0002;
+        std::vector<float> win(static_cast<size_t>(kWindow) * 2);
+        for (int w = 0; w + kWindow <= kProbe * kBlock; w += kStep) {
+            for (int i = 0; i < kWindow; ++i) {
+                const float h = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * i / (kWindow - 1)));
+                win[static_cast<size_t>(i) * 2] = probe[(static_cast<size_t>(w) + i) * 2] * h;
+                win[static_cast<size_t>(i) * 2 + 1] = 0.0f;
+            }
+            if (toneAmplitude(win.data(), kWindow, kMarkerHz) > kOnsetAmp) return w;
+        }
+        return -1;
+    };
+
+    // El MIX de referencia: marcador desde el primer bloque, sin pasado.
+    int refOnset = -1;
     {
         Rig rig;
         rig.setScene(Mode::Mix, /*monitoring=*/true, /*instrument=*/false);
         ToneSource src(kMarkerHz, 0.2f);
-        std::vector<float> out;
+        std::vector<float> out, probe;
         for (int b = 0; b < kProbe; ++b) {
             ASSERT_TRUE(rig.step(Delivery::Callback, src, out));
-            refMarker[b] = toneAmplitude(out.data(), kBlock, kMarkerHz);
+            probe.insert(probe.end(), out.begin(), out.end());
         }
+        refOnset = onsetOf(probe);
     }
-    ASSERT_GT(refMarker[2], 0.01) << "el MIX de referencia no deja pasar el marcador";
+    ASSERT_GE(refOnset, 0) << "el MIX de referencia no deja pasar el marcador";
 
     Rig rig;
     rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
@@ -817,41 +839,18 @@ TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
 
     rig.engine.setOscillatorEnabled(true);   // INPUT_FX → MIX (el oscilador sigue en amplitud 0)
     src.setHz(kMarkerHz);
-    double marker[kProbe] = {}, stale[kProbe] = {};
-    std::vector<float> probeOut;
+    std::vector<float> probe;
     for (int b = 0; b < kProbe; ++b) {
         ASSERT_TRUE(rig.step(Delivery::Callback, src, out));
-        marker[b] = toneAmplitude(out.data(), kBlock, kMarkerHz);
-        stale[b] = toneAmplitude(out.data(), kBlock, kToneHz);
-        probeOut.insert(probeOut.end(), out.begin(), out.end());
+        probe.insert(probe.end(), out.begin(), out.end());
     }
 
-    // El criterio ABSOLUTO. Comparar contra la referencia no ve un atraso constante: la referencia lo
-    // lleva igual (un MIX con 2 bloques de atraso pasaba). El marcador entra en el frame 0 del bloque
-    // del cambio; en la salida aparece tras la latencia de la etapa de protección (el limitador
-    // retiene 5 ms = 240 frames) y la rampa del mezclador: medido, ~288 frames con 0 bloques de
-    // atraso; 1 bloque más son ~480 y 2 son ~672. El techo, 3 bloques (576), deja pasar ≤ 1.
-    constexpr int kWindow = 24;
-    constexpr double kOnsetAmp = 0.001;
-    constexpr int kOnsetCeiling = 3 * kBlock;
-    int onset = -1;
-    for (int w = 0; w + kWindow <= kProbe * kBlock; w += kWindow) {
-        if (toneAmplitude(probeOut.data() + static_cast<size_t>(w) * 2, kWindow, kMarkerHz) > kOnsetAmp) {
-            onset = w;
-            break;
-        }
-    }
+    const int onset = onsetOf(probe);
     ASSERT_GE(onset, 0) << "el marcador no apareció en la salida";
-    EXPECT_LT(onset, kOnsetCeiling)
-        << "el marcador aparece en el frame " << onset << " tras el cambio (techo " << kOnsetCeiling
-        << "): más de 1 bloque de atraso del micrófono en MIX";
-    for (int j = 3; j < kProbe; ++j) {
-        EXPECT_GT(marker[j], 0.5 * refMarker[j - 1])
-            << "bloque " << j << " tras el cambio: el marcador no llegó (más de 1 bloque de atraso)";
-        EXPECT_LT(stale[j], 0.25 * refMarker[j - 1])
-            << "bloque " << j << " tras el cambio: sigue saliendo el tono de los 2 s anteriores "
-               "(el ring quedó lleno de entrada vieja)";
-    }
+    EXPECT_LE(onset, refOnset + kBlock)
+        << "el marcador aparece en el frame " << onset << " tras el cambio y en el " << refOnset
+        << " en la referencia sin pasado (techo: +" << kBlock << "): más de 1 bloque de atraso del "
+        << "micrófono en MIX";
 }
 
 // D33 — con el stream propio del nodo corriendo (Android + LIBUSB + `wma_input_start`), el hilo de
