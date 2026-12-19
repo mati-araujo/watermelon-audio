@@ -233,6 +233,19 @@ public:
 
     bool isInputStreamRunning() const;
 
+    /// El stream propio del nodo entrega capturas (hilo de captura de Oboe): `processInputBlock`
+    /// escribe el DSP de entrada y el ring del afinador desde AHI. Es `isInputStreamRunning` MAS el
+    /// gancho de test que la fuerza en host.
+    bool isOwnStreamDeliveringCaptures() const;
+
+    /// REQ-065 D33 — el motor publica por bloque (hilo de SALIDA) si el backend entrega la entrada
+    /// por callback (`inputData != nullptr`). Mientras sea true, el bloque del stream propio se
+    /// descarta y se cuenta: el callback es el unico productor del DSP de entrada. Vive en el nodo
+    /// y no en el motor para que el hilo de captura lo lea sin conocer al motor.
+    void setExternalInputDelivery(bool delivering) noexcept {
+        mExternalInputDelivery.store(delivering, std::memory_order_release);
+    }
+
     // Configuration
     void setInputSource(InputSource source);
     InputSource getInputSource() const;
@@ -356,7 +369,27 @@ public:
     // as native microphone input (INPUT_FX mode, vocoder, etc.)
     void feedExternalInput(const float* inputData, int numFrames);
 
+    /**
+     * @brief REQ-065 D18 — el DSP de entrada para el camino DIRECTO (entrada por callback en INPUT_FX).
+     *
+     * Copia `numFrames` frames estereo de `inputData` a `out` y los procesa IN PLACE con el mismo DSP
+     * que el resto de los caminos: ganancia, DC blocker, compuerta, medidor y ring del afinador.
+     * NO escribe el ring de monitoreo ni el de captura: la salida va a la cadena del thread de
+     * salida, y un ring que nadie lee dejaria entrada vieja para el primer bloque de MIX.
+     *
+     * Devuelve los frames procesados (menos que `numFrames` si hubo que recortar al buffer de
+     * trabajo; el llamador completa con ceros). Corre en el thread de SALIDA: RT-safe.
+     */
+    int processDirectInputBlock(const float* inputData, int numFrames, float* out);
+
 private:
+    /// Ganancia, DC blocker, compuerta y medidor, IN PLACE. Lo comparten `processCapturedBlock` y
+    /// `processDirectInputBlock`.
+    void applyInputDsp(float* stereo, int numFrames);
+
+    /// El ring del afinador recibe el bloque ya procesado (REQ-001 S1 1.11).
+    void publishToAnalysisRing(const float* stereo, int numFrames);
+
     // Abren y cierran el stream propio SIN tocar los dueños. Privados a proposito: nadie
     // abre ni cierra salteando el registro. Requieren `mCaptureMutex` tomado.
     bool startInputStream();
@@ -446,6 +479,13 @@ private:
     std::atomic<bool> mCaptureGateClosed{false};///< el control pidio que no entre nadie
     wma::RtCounter    mCaptureGatedBlocks;      ///< bloques que la encontraron cerrada
 
+    // REQ-065 D33 — un solo productor del DSP de entrada.
+    std::atomic<bool> mExternalInputDelivery{false};  ///< el callback trae la entrada este bloque
+    /// Exclusion sin espera de la transicion: rodea DSP + rings. El que no la obtiene saltea su
+    /// bloque; nunca espera.
+    std::atomic_flag  mInputDspBusy = ATOMIC_FLAG_INIT;
+    wma::RtCounter    mOwnStreamBlocksDropped;  ///< bloques del stream propio descartados por D33
+
 public:
     uint64_t getMonitorOverflowBlocks() const { return mMonitorOverflowBlocks.get(); }
     uint64_t getMonitorPartialReads() const { return mMonitorPartialReads.get(); }
@@ -459,6 +499,10 @@ public:
     /// sea una discontinuidad. S3 la convierte en la costura que el afinador
     /// necesita para no integrar a traves del hueco.
     uint64_t capturedBlocksGated() const { return mCaptureGatedBlocks.get(); }
+
+    /// Bloques del stream propio descartados porque el callback entrega la entrada (REQ-065 D33),
+    /// o porque el hilo de salida estaba escribiendo el DSP de entrada en ese instante.
+    uint64_t getOwnStreamBlocksDropped() const { return mOwnStreamBlocksDropped.get(); }
 
     /**
      * @brief Re-prepara el DSP de entrada para `sampleRate`. Thread de CONTROL.

@@ -278,6 +278,36 @@ bool InputNode::isInputStreamRunning() const {
     return mInputStreamRunning.load();
 }
 
+bool InputNode::isOwnStreamDeliveringCaptures() const {
+    bool corriendo = mInputStreamRunning.load();
+#if defined(WMA_TEST_HOOKS)
+    corriendo = corriendo || gInputNodeForceStreamRunning.load(std::memory_order_acquire);
+#endif
+    return corriendo;
+}
+
+namespace {
+
+/// Toma de `InputNode::mInputDspBusy`: un `test_and_set` sin espera. `owned()` falso = el otro lado
+/// esta escribiendo el DSP de entrada; el llamador saltea su bloque.
+class DspTurn {
+public:
+    explicit DspTurn(std::atomic_flag& flag) noexcept
+        : mFlag(flag), mOwned(!flag.test_and_set(std::memory_order_acquire)) {}
+    ~DspTurn() {
+        if (mOwned) mFlag.clear(std::memory_order_release);
+    }
+    DspTurn(const DspTurn&) = delete;
+    DspTurn& operator=(const DspTurn&) = delete;
+    bool owned() const noexcept { return mOwned; }
+
+private:
+    std::atomic_flag& mFlag;
+    const bool mOwned;
+};
+
+}  // namespace
+
 int InputNode::clampToWorkBuffers(int numFrames) {
     if (numFrames <= 0) return 0;
     const size_t needed = static_cast<size_t>(numFrames) * 2;
@@ -287,10 +317,8 @@ int InputNode::clampToWorkBuffers(int numFrames) {
     return static_cast<int>(room / 2);
 }
 
-void InputNode::processCapturedBlock(float* stereo, int numFrames,
-                                     wma::RtCounter& monitorOverflowCounter) {
+void InputNode::applyInputDsp(float* stereo, int numFrames) {
     const size_t numSamples = static_cast<size_t>(numFrames) * 2;
-
     // Ganancia de entrada
     const float gain = mInputGainLinear.load(std::memory_order_relaxed);
     if (std::abs(gain - 1.0f) > 0.001f) {
@@ -311,12 +339,9 @@ void InputNode::processCapturedBlock(float* stereo, int numFrames,
     // Medicion de nivel — publica atomicos que lee el thread de control
     // (getInputLevel / isNoiseGateOpen). WD-1.1: era ademas un log periodico.
     mLevelMeter.process(stereo, numFrames);
+}
 
-    // Ring de captura, para el grafo de audio.
-    if (mRingBuffer.availableToWrite() >= numSamples) {
-        mRingBuffer.write(stereo, numSamples);
-    }
-
+void InputNode::publishToAnalysisRing(const float* stereo, int numFrames) {
     // REQ-001 S1 (1.11) — el ring del afinador. Va DESPUES del DSP de entrada
     // (ganancia, DC blocker, gate) porque el afinador tiene que analizar lo
     // mismo que el usuario escucha, no la senal cruda del conversor.
@@ -332,21 +357,30 @@ void InputNode::processCapturedBlock(float* stereo, int numFrames,
         ring->setCaptureRate(mCaptureSampleRate.load(std::memory_order_relaxed));
         ring->writeStereo(stereo, numFrames);
     }
+}
+
+void InputNode::processCapturedBlock(float* stereo, int numFrames,
+                                     wma::RtCounter& monitorOverflowCounter) {
+    const size_t numSamples = static_cast<size_t>(numFrames) * 2;
+
+    applyInputDsp(stereo, numFrames);
+
+    // Ring de captura, para el grafo de audio.
+    if (mRingBuffer.availableToWrite() >= numSamples) {
+        mRingBuffer.write(stereo, numSamples);
+    }
+
+    publishToAnalysisRing(stereo, numFrames);
 
     // Ring de monitoreo.
     if (!mMonitoringEnabled.load(std::memory_order_relaxed)) {
         return;
     }
-    const float monitorVolume = mMonitoringVolume.load(std::memory_order_relaxed);
-    const float* toWrite = stereo;
-    if (std::abs(monitorVolume - 1.0f) > 0.001f) {
-        for (size_t i = 0; i < numSamples; ++i) {
-            mMonitorTempBuffer[i] = stereo[i] * monitorVolume;
-        }
-        toWrite = mMonitorTempBuffer.data();
-    }
+    // REQ-065 D17 — el ring lleva la entrada SECA (despues de ganancia, DC y compuerta): el
+    // volumen de monitoreo es un fader del thread de salida (AudioEngine), no parte de la
+    // senal. Escalarla aca hacia que la cadena de efectos viera la entrada ya bajada.
     if (mMonitoringBuffer.availableToWrite() >= numSamples) {
-        mMonitoringBuffer.write(toWrite, numSamples);
+        mMonitoringBuffer.write(stereo, numSamples);
     } else {
         // WD-1.1 — era un LOGW, y los macros de este archivo NO son
         // condicionales: sobrevivia a release. Ademas un overflow de monitoring
@@ -381,11 +415,7 @@ bool InputNode::processInputBlock(float* audioData, int numFrames, int channelCo
     // la llama `AudioEngine::onAudioReady`, que ya flusheo en su propio thread.
     wma::platform::flushDenormalsRtSafe();
 
-    bool corriendo = mInputStreamRunning.load();
-#if defined(WMA_TEST_HOOKS)
-    corriendo = corriendo || gInputNodeForceStreamRunning.load(std::memory_order_acquire);
-#endif
-    if (!corriendo) {
+    if (!isOwnStreamDeliveringCaptures()) {
         return false;
     }
 
@@ -408,6 +438,20 @@ bool InputNode::processInputBlock(float* audioData, int numFrames, int channelCo
         // consumio sin incidente —de ahi el `true`—, pero se perdio, y por eso
         // se cuenta: es una discontinuidad para el que este integrando.
         mCaptureGatedBlocks.bump();
+        return true;
+    }
+
+    // REQ-065 D33 — el callback entrega la entrada: este bloque no escribe nada (ni DSP, ni rings,
+    // ni la costura de xruns, que tambien escribe el ring del afinador).
+    if (mExternalInputDelivery.load(std::memory_order_acquire)) {
+        mOwnStreamBlocksDropped.bump();
+        return true;
+    }
+    // La ventana de la transicion: si el hilo de salida esta adentro del DSP, este bloque no entra.
+    // Antes de tocar `mTempBuffer`, que `feedExternalInput` usa tambien.
+    DspTurn turn(mInputDspBusy);
+    if (!turn.owned()) {
+        mOwnStreamBlocksDropped.bump();
         return true;
     }
 
@@ -643,6 +687,12 @@ void InputNode::feedExternalInput(const float* inputData, int numFrames) {
     if (inputData == nullptr || numFrames <= 0) {
         return;
     }
+    // REQ-065 D33 — exclusion con el hilo de captura del stream propio: sin la bandera, este
+    // bloque no aporta mic.
+    DspTurn turn(mInputDspBusy);
+    if (!turn.owned()) {
+        return;
+    }
 
     // El recorte va ANTES de la copia y su resultado lo usa TODO lo de abajo.
     // Antes no: `numSamples` se calculaba antes de recortar y quedaba `const`,
@@ -656,6 +706,25 @@ void InputNode::feedExternalInput(const float* inputData, int numFrames) {
 
     std::copy(inputData, inputData + numSamples, mTempBuffer.data());
     processCapturedBlock(mTempBuffer.data(), numFrames, mUsbFeedDrops);
+}
+
+int InputNode::processDirectInputBlock(const float* inputData, int numFrames, float* out) {
+    if (inputData == nullptr || out == nullptr || numFrames <= 0) {
+        return 0;
+    }
+    // REQ-065 D33 — misma exclusion que `feedExternalInput`: sin la bandera el bloque sale sin mic.
+    DspTurn turn(mInputDspBusy);
+    if (!turn.owned()) {
+        return 0;
+    }
+    numFrames = clampToWorkBuffers(numFrames);
+    if (numFrames <= 0) {
+        return 0;
+    }
+    std::copy(inputData, inputData + static_cast<size_t>(numFrames) * 2, out);
+    applyInputDsp(out, numFrames);
+    publishToAnalysisRing(out, numFrames);
+    return numFrames;
 }
 
 // ========== REQ-012 S2 — RE-PREPARAR AL RATE REAL ==========

@@ -1275,7 +1275,9 @@ int AudioEngine::getWaveformSamples(float* buffer, int size) {
 
 // ========== RENDER SUB-METHODS (Step 8 decomposition) ==========
 
-void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames) {
+void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames,
+                                        float monitorGainStart, float monitorGainEnd,
+                                        bool fadeDownstream) {
     // DC block
     mOutputStage.dcBlock(mOutputStage.getTempBuffer(), numFrames);
 
@@ -1325,31 +1327,37 @@ void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames) {
     // capture the fade-out + transition + fade-in; callers that care about
     // clean takes must abort recording before triggering the fade (handled
     // on the NoisyPad side via the scene-change orchestrator).
-    float fadeStart, fadeEnd;
-    mFadeCtrl.processFadeBlock(numFrames, fadeStart, fadeEnd);
-    if (mFadeCtrl.isPaused()) { fadeStart = 0.0f; fadeEnd = 0.0f; }
+    // El camino directo (`fadeDownstream`) NO lo aplica aca: su fade silencia todo el bloque,
+    // looper incluido, y lo aplica el llamador despues, junto con el master (como hoy). Tampoco
+    // toca el volumen del instrumento: el camino directo nunca lo llevo.
+    if (!fadeDownstream) {
+        float fadeStart, fadeEnd;
+        mFadeCtrl.processFadeBlock(numFrames, fadeStart, fadeEnd);
+        if (mFadeCtrl.isPaused()) { fadeStart = 0.0f; fadeEnd = 0.0f; }
 
-    // ---- SYNTH VOLUME ----
-    // El nivel del instrumento comparte posición y semántica con el fade
-    // (synth + FX, sin loops), así que viaja DENTRO del mismo ramp en vez de
-    // pedir una segunda pasada sobre el buffer: cuesta dos multiplicaciones por
-    // bloque en lugar de 2*numFrames.
-    //
-    // El ramp va del valor del bloque anterior al actual, que es lo que evita el
-    // zipper noise cuando el usuario arrastra el control. Sin eso, un salto de
-    // 1.0 a 0.2 entre bloques es un escalón en la forma de onda.
-    const float synthVol = mSynthVolume.load(std::memory_order_acquire);
-    fadeStart *= mSynthVolumePrev;
-    fadeEnd *= synthVol;
-    mSynthVolumePrev = synthVol;
+        // ---- SYNTH VOLUME ----
+        // El nivel del instrumento comparte posición y semántica con el fade
+        // (synth + FX, sin loops), así que viaja DENTRO del mismo ramp en vez de
+        // pedir una segunda pasada sobre el buffer: cuesta dos multiplicaciones por
+        // bloque en lugar de 2*numFrames.
+        //
+        // El ramp va del valor del bloque anterior al actual, que es lo que evita el
+        // zipper noise cuando el usuario arrastra el control. Sin eso, un salto de
+        // 1.0 a 0.2 entre bloques es un escalón en la forma de onda.
+        const float synthVol = mSynthVolume.load(std::memory_order_acquire);
+        fadeStart *= mSynthVolumePrev;
+        fadeEnd *= synthVol;
+        mSynthVolumePrev = synthVol;
 
-    simd::applyStereoGainRamp(output, numFrames, fadeStart, fadeEnd);
+        simd::applyStereoGainRamp(output, numFrames, fadeStart, fadeEnd);
+    }
 
     // ---- LOOPER TAP + PLAYBACK MIX ----
     // Captures the faded synth/FX signal for recording; then mixes the loop
     // playback into `output`. Loop playback is intentionally NOT scaled by
     // the engine fade so loops remain audible during scene changes.
-    mAudioLooper.process(output, numFrames, playFrameAtBlockStart);
+    // El fader de monitoreo (REQ-065 D22) va DENTRO de process(), entre el tap y la suma de pistas.
+    mAudioLooper.process(output, numFrames, playFrameAtBlockStart, monitorGainStart, monitorGainEnd);
 
     // The master volume and the output protection chain used to live here, and
     // that is exactly what made the master miss the monitored input: this
@@ -1361,6 +1369,32 @@ void AudioEngine::applyEffectsAndLooper(float* output, int32_t numFrames) {
     // Note what did NOT move: the looper's recording tap above still runs
     // upstream of the master, so the master is not baked into takes — it never
     // was, whatever the ticket said.
+}
+
+void AudioEngine::beginMonitorFader(InputNode* inputNode, bool monitoringEnabled) {
+    mMonitorFaderStart = 1.0f;
+    mMonitorFaderEnd = 1.0f;
+    if (inputNode == nullptr) {
+        mMonitorVolumePrimed = false;
+        return;
+    }
+
+    const float volume = inputNode->getMonitoringVolume();
+    mMonitorFaderStart = (monitoringEnabled && mMonitorVolumePrimed) ? mMonitorVolumePrev : volume;
+    mMonitorFaderEnd = volume;
+    mMonitorVolumePrev = volume;
+    mMonitorVolumePrimed = true;
+}
+
+void AudioEngine::renderSilentBlock(float* output, int32_t numFrames,
+                                    float monitorGainStart, float monitorGainEnd,
+                                    bool fadeDownstream) {
+    // REQ-065 D5 — un camino sin fuente (oscilador apagado, sin datos de entrada, sin engine) NO
+    // sale con la salida en ceros: pone en cero el buffer TEMPORAL y pasa por la cadena. Asi el
+    // looper y el tick del transport corren una vez por bloque y las colas de reverb/delay decaen.
+    // La salida la escribe applyEffectsAndLooper; ponerla en cero aca la dejaba sin looper.
+    simd::clearBuffer(mOutputStage.getTempBuffer(), numFrames * 2);
+    applyEffectsAndLooper(output, numFrames, monitorGainStart, monitorGainEnd, fadeDownstream);
 }
 
 void AudioEngine::captureMonitoringBlock(InputNode* inputNode, int32_t numFrames,
@@ -1423,6 +1457,11 @@ watermelon_audio::IAudioCallback::Result AudioEngine::handleNotRunning(
             output[i] = 0.0f;
         }
 
+        // Fader de monitoreo (REQ-065 D22): el ring ya no trae el volumen.
+        if (mMonitorFaderStart != 1.0f || mMonitorFaderEnd != 1.0f) {
+            simd::applyStereoGainRamp(output, numFrames, mMonitorFaderStart, mMonitorFaderEnd);
+        }
+
         // A stopped engine is still an output path, and it used to be the only
         // one that handed the microphone to the device raw: no master, and no
         // protection at all, with the default +12 dB of input gain in front of
@@ -1441,7 +1480,7 @@ watermelon_audio::IAudioCallback::Result AudioEngine::handleNotRunning(
     return watermelon_audio::IAudioCallback::Result::CONTINUE;
 }
 
-void AudioEngine::renderInputFx(float* output, int32_t numFrames, InputNode* inputNode) {
+void AudioEngine::renderInputFx(float* output, int32_t numFrames) {
     const int32_t totalSamples = numFrames * 2;
 
     // WD-1.1 — aca vivian DOS `wma::logMessage` directos mas, que la auditoria
@@ -1449,22 +1488,26 @@ void AudioEngine::renderInputFx(float* output, int32_t numFrames, InputNode* inp
     // los bloques de onAudioReady —llamada directa, saltea los macros, sobrevive
     // a NDEBUG— y en un path que corre por bloque en modo INPUT_FX de Oboe.
 
-    // 1. Read input samples into temp buffer
+    // REQ-065 D6 — la entrada sale del snapshot que dejo captureMonitoringBlock(), NO del ring:
+    // el ring ya se leyo una vez en este bloque y una segunda lectura lo encontraba vacio (el
+    // bloque salia mudo y el looper no corria). Nadie mas que captureMonitoringBlock lee el ring
+    // en el thread de salida.
     if (mOutputStage.getTempBufferSize() >= static_cast<size_t>(totalSamples)) {
-        int framesRead = inputNode->getMonitoringSamples(mOutputStage.getTempBuffer(), numFrames);
+        const int framesRead = std::min(mMonitoringFramesRead, numFrames);
 
         if (framesRead > 0) {
+            const int32_t samplesRead = framesRead * 2;
+            std::copy_n(mMonitoringBuffer.data(), samplesRead, mOutputStage.getTempBuffer());
             // Zero-pad if fewer frames than requested
             if (framesRead < numFrames) {
-                int32_t samplesRead = framesRead * 2;
                 std::fill_n(mOutputStage.getTempBuffer() + samplesRead,
                             totalSamples - samplesRead, 0.0f);
             }
 
-            // DC block + effects + fade + output
-            applyEffectsAndLooper(output, numFrames);
+            // DC block + effects + fade + fader de monitoreo + output
+            applyEffectsAndLooper(output, numFrames, mMonitorFaderStart, mMonitorFaderEnd);
         } else {
-            std::fill_n(output, totalSamples, 0.0f);
+            renderSilentBlock(output, numFrames, mMonitorFaderStart, mMonitorFaderEnd);
         }
     } else {
         std::fill_n(output, totalSamples, 0.0f);
@@ -1474,7 +1517,7 @@ void AudioEngine::renderInputFx(float* output, int32_t numFrames, InputNode* inp
 void AudioEngine::renderSoundFont(float* output, int32_t numFrames) {
     auto* sfEngine = mEngineDispatcher.getSoundFontEngine();
     if (!sfEngine) {
-        std::fill_n(output, numFrames * 2, 0.0f);
+        renderSilentBlock(output, numFrames);
         return;
     }
 
@@ -1582,7 +1625,7 @@ void AudioEngine::renderSingleTouch(float* output, int32_t numFrames,
         applyEffectsAndLooper(output, numFrames);
 
     } else {
-        std::fill_n(output, totalSamples, 0.0f);
+        renderSilentBlock(output, numFrames);
     }
 }
 
@@ -1645,7 +1688,7 @@ void AudioEngine::renderDualTouch(float* output, int32_t numFrames,
 
     } else {
         mDualTouch.abandonSlotVoices();
-        std::fill_n(output, totalSamples, 0.0f);
+        renderSilentBlock(output, numFrames);
     }
 }
 
@@ -1674,6 +1717,14 @@ void AudioEngine::handleMixMonitoring(float* output, int32_t numFrames,
 
     // Only mix input in MIX mode (oscillator enabled + input monitoring enabled)
     if (!oscillatorEnabled || !hasInputMonitoring) return;
+
+    // Fader de monitoreo (REQ-065 D22) sobre el snapshot, EN SU LUGAR y despues de que el vocoder
+    // tomo su copia (feedVocoderModulator corre antes, en el render): el modulador recibe la
+    // entrada sin fader. Una sola pasada, y ninguna con el fader en 1,0.
+    if (mMonitoringFramesRead > 0 && (mMonitorFaderStart != 1.0f || mMonitorFaderEnd != 1.0f)) {
+        simd::applyStereoGainRamp(mMonitoringBuffer.data(), mMonitoringFramesRead,
+                                  mMonitorFaderStart, mMonitorFaderEnd);
+    }
 
     if (mMixerNode) {
         // 1. Copy the instrument bus to mOscillatorBuffer (non-interleaved).
@@ -1793,6 +1844,8 @@ watermelon_audio::IAudioCallback::Result AudioEngine::processAudioBlock(
         // stopped path below does too.
         const bool monitoringEnabled = inputNode && inputNode->isMonitoringEnabled();
         captureMonitoringBlock(inputNode, numFrames, monitoringEnabled);
+        // El ring lleva la entrada SECA (D17): el volumen de monitoreo es un fader de este thread.
+        beginMonitorFader(inputNode, monitoringEnabled);
 
         // Not-Running: silence + monitoring
         if (state != EngineState::Running) {
@@ -1822,7 +1875,7 @@ watermelon_audio::IAudioCallback::Result AudioEngine::processAudioBlock(
         // Render per mode
         bool rendersDual = false;
         if (!oscillatorEnabled && hasInputMonitoring) {
-            renderInputFx(outputData, numFrames, inputNode);
+            renderInputFx(outputData, numFrames);
 
         } else if (cachedEngineType == static_cast<int>(EngineTypeId::SOUNDFONT)
                    && mEngineDispatcher.getSoundFontEngine() && oscillatorEnabled) {
@@ -2698,6 +2751,13 @@ watermelon_audio::IAudioCallback::Result AudioEngine::onAudioReady(
         }
     } callbackGuard(mActiveCallbacks, mStopCondition);
 
+    // REQ-065 D33 — un solo productor del DSP de entrada, y es este callback: si el backend trae la
+    // entrada, el bloque del stream propio del nodo (el que `wma_input_start` abre en Android) se
+    // descarta. Se publica antes que nada, en cada bloque, tambien el que sale en silencio.
+    if (InputNode* publishNode = mInputNodeRt.load(std::memory_order_acquire)) {
+        publishNode->setExternalInputDelivery(inputData != nullptr);
+    }
+
     // REQ-006.1 — la compuerta del quiesce.
     //
     // Va ACA, en el punto de entrada, por la misma razon que la barrera de
@@ -2740,6 +2800,7 @@ watermelon_audio::IAudioCallback::Result AudioEngine::onAudioReady(
     // process input directly through effect chain without going through InputNode.
     // This eliminates ~100ms of latency from double buffering.
     bool oscillatorEnabled = mOscillatorEnabled.load(std::memory_order_acquire);
+    InputNode* directNode = mInputNodeRt.load(std::memory_order_acquire);
     bool isUsbInputFxMode = (inputData != nullptr) && !oscillatorEnabled && (numFrames > 0);
 
     // WD-1.1 — aca vivia un bloque `WMA_AUDIT` que cada 300 callbacks
@@ -2758,50 +2819,52 @@ watermelon_audio::IAudioCallback::Result AudioEngine::onAudioReady(
         if (mOutputStage.getTempBufferSize() < static_cast<size_t>(totalSamples)) {
             // Note: Resize should not happen in audio thread normally,
             // but this is a safety check
+            std::fill_n(outputData, static_cast<size_t>(totalSamples), 0.0f);
             return watermelon_audio::IAudioCallback::Result::CONTINUE;
         }
 
-        // 1. Copy USB input to temp buffer for processing
-        std::memcpy(mOutputStage.getTempBuffer(), inputData, totalSamples * sizeof(float));
+        // REQ-065 D18 — la entrada pasa por el DSP de entrada del nodo (ganancia, DC, compuerta,
+        // medidor, afinador) y NO por una copia cruda. No escribe el ring de monitoreo: este camino
+        // la consume aca mismo, y un ring que nadie lee dejaria ~1 s de entrada vieja para MIX.
+        //
+        // La condicion de modo es la de processAudioBlock: INPUT_FX suena con el monitoreo
+        // ENCENDIDO. Apagado, el DSP de entrada corre igual (medidor, afinador) pero el bloque sale
+        // sin el microfono y con lo que ponga el looper.
+        InputNode* inputNode = directNode;
+        const bool monitoringEnabled = inputNode && inputNode->isMonitoringEnabled();
+        const int framesIn = inputNode
+            ? inputNode->processDirectInputBlock(inputData, numFrames, mOutputStage.getTempBuffer())
+            : 0;
+        beginMonitorFader(inputNode, monitoringEnabled);
 
-        // 2. Apply DC blocking
-        mOutputStage.dcBlock(mOutputStage.getTempBuffer(), numFrames);
+        // Un solo looper, pre-roll, tick, fade y fader: el de applyEffectsAndLooper, el mismo que
+        // los demas caminos (DC block y pistas ruteadas a la cadena incluidos).
+        if (monitoringEnabled && framesIn > 0) {
+            if (framesIn < numFrames) {
+                std::fill_n(mOutputStage.getTempBuffer() + static_cast<size_t>(framesIn) * 2,
+                            static_cast<size_t>(numFrames - framesIn) * 2, 0.0f);
+            }
+            applyEffectsAndLooper(outputData, numFrames, mMonitorFaderStart, mMonitorFaderEnd,
+                                  /*fadeDownstream=*/true);
+        } else if (monitoringEnabled) {
+            renderSilentBlock(outputData, numFrames, mMonitorFaderStart, mMonitorFaderEnd,
+                              /*fadeDownstream=*/true);
+        } else {
+            renderSilentBlock(outputData, numFrames, 1.0f, 1.0f, /*fadeDownstream=*/true);
+        }
 
-        // 2b. Pistas ruteadas a la cadena (REQ-007). VA ACÁ, y no es decorativo:
-        // este camino rápido tiene su propio `mAudioLooper.process()` más abajo,
-        // y esa pasada SALTEA las pistas marcadas. Sin esta llamada, una pista
-        // marcada no la mezclaría nadie y quedaría MUDA con USB INPUT_FX activo
-        // — un modo entero donde el flag apagaría la pista en vez de rutearla.
-        const int64_t usbPlayFrameAtBlockStart = mTransport.getPlayFrame();
-        mAudioLooper.beginBlock(usbPlayFrameAtBlockStart, numFrames);
-        mAudioLooper.mixFxTracks(mOutputStage.getTempBuffer(), numFrames);
-
-        // 3. Process through effect chain (INPUT → EFFECTS → OUTPUT)
-        mEffectChain.process(mOutputStage.getTempBuffer(), outputData, numFrames);
-
-        // 3b. Looper integration (post-FX, pre-master). Mirrors applyEffectsAndLooper.
-        // Without this the USB direct INPUT_FX fast-path bypasses the looper entirely:
-        // no recording, no playback of existing tracks, no transport advance.
-        mPreRollRing.write(outputData, numFrames);
-        mTransport.tick(numFrames, mAudioLooper);
-        mAudioLooper.process(outputData, numFrames, usbPlayFrameAtBlockStart);
-
-        // 4. Apply fade and master volume (block-based interpolation)
+        // Fade y master, una sola rampa sobre el bloque ENTERO (looper incluido): pausar silencia
+        // tambien los loops en este camino, como hasta hoy. Sin volumen del instrumento.
         float fadeStart, fadeEnd;
         mFadeCtrl.processFadeBlock(numFrames, fadeStart, fadeEnd);
-
         float masterVol = mMasterVolume.load(std::memory_order_acquire);
         if (mFadeCtrl.isPaused()) {
             masterVol = 0.0f;
         }
+        simd::applyStereoGainRamp(outputData, numFrames, fadeStart * masterVol, fadeEnd * masterVol);
 
-        // SIMD-optimized: Linear interpolation of fade across block
-        float gainStart = fadeStart * masterVol;
-        float gainEnd = fadeEnd * masterVol;
-        simd::applyStereoGainRamp(outputData, numFrames, gainStart, gainEnd);
-
-        // 5. Output stage protection (lightweight — no lookahead limiter for USB direct path
-        //    to avoid stale delay buffer glitches and minimize latency)
+        // Proteccion LIVIANA (sin el limitador con lookahead, a proposito: evita el delay stale
+        // de un camino que entra y sale de INPUT_FX y minimiza la latencia).
         mOutputStage.processOutputLightweight(outputData, numFrames);
 
         // WD-1.1 — segundo bloque `WMA_AUDIT` borrado, mismo caso que el de

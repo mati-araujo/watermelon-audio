@@ -242,13 +242,24 @@ public:
         mSongWasActive = mSongBlockActive;
     }
 
-    void process(float* audioData, int numFrames, int64_t playFrame = -1) {
-        processImpl(audioData, numFrames, playFrame);
+    /// `monitorGainStart/End` es el fader del volumen de monitoreo (REQ-065 D22): rampa de este
+    /// bloque, aplicada al bus ENTRE el tap de grabacion y la suma de pistas. Una pista pre-camara
+    /// (ya sumada a la entrada de la cadena) pasa por el fader; una post-cadena y la toma, no.
+    /// En 1,0 / 1,0 —el default— no hay pasada extra.
+    void process(float* audioData, int numFrames, int64_t playFrame = -1,
+                 float monitorGainStart = 1.0f, float monitorGainEnd = 1.0f) {
+        processImpl(audioData, numFrames, playFrame, monitorGainStart, monitorGainEnd);
         endLooperBlock();
     }
 
-    void processImpl(float* audioData, int numFrames, int64_t playFrame) {
+    void processImpl(float* audioData, int numFrames, int64_t playFrame,
+                     float monitorGainStart = 1.0f, float monitorGainEnd = 1.0f) {
+        const bool monitorFader = monitorGainStart != 1.0f || monitorGainEnd != 1.0f;
         if (!mEnabled.load(std::memory_order_acquire)) {
+            // Sin looper no hay tap: el fader igual escala el bus.
+            if (monitorFader) {
+                simd::applyStereoGainRamp(audioData, numFrames, monitorGainStart, monitorGainEnd);
+            }
             mClick.render(audioData, numFrames);
             return;
         }
@@ -412,6 +423,13 @@ public:
         if (captureThisBlock) {
             // Last write of this block into recTrack is done: release the exporter.
             mCaptureWritingTrack.store(-1, std::memory_order_seq_cst);
+        }
+
+        // ---- FADER DE MONITOREO (REQ-065 D22) ----
+        // Despues del tap (la toma no lleva el volumen de monitoreo) y antes de sumar las pistas
+        // de `mixTracksInto` (las post-cadena no lo llevan).
+        if (monitorFader) {
+            simd::applyStereoGainRamp(audioData, numFrames, monitorGainStart, monitorGainEnd);
         }
 
         // ---- PLAYBACK (mix all tracks into temp buffer, apply master volume) ----
