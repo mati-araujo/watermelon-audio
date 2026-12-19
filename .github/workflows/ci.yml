@@ -1,36 +1,12 @@
 name: CI
 
+# Sin triggers automáticos desde 2026-12-18: el repo pasó a PRIVADO (plan Free, 2.000 min/mes de
+# Actions, macOS factura 10x) y vuelve al régimen del resto de los proyectos wmdd, igual que NoisyPad:
+# la verificación corre en LOCAL (`bash scripts/gate.sh`, atestación por celda, y el pre-push de
+# `~/.wmdd/githooks`). `workflow_dispatch` queda como segunda opinión manual (p. ej. el TSan de
+# Linux, que es la única autoridad sobre carreras), no como gate obligatorio.
+# Antes corría en `pull_request` a master y en `push: master` (historia: git log de este archivo).
 on:
-  # NO usar `paths-ignore` acá. Lo tuvo entre el 2026-07-28 y el 2026-07-29, y es
-  # incompatible con marcar estos checks como *required*: un workflow salteado por
-  # filtro de paths NUNCA reporta, el check queda `pending` para siempre y el PR
-  # no se puede mergear jamás. El ahorro para PRs de prosa ahora lo da el job
-  # `changes` de abajo, que sí reporta.
-  pull_request:
-    branches: [master]
-
-  # Correr en master NO es redundante con el PR, y arregla dos cosas distintas.
-  #
-  # 1. ES EL UNICO ESCRITOR DE LA CACHE DE GRADLE. `gradle/actions/setup-gradle`
-  #    escribe la cache SOLO desde la rama por defecto; en un PR se pone en
-  #    `cache-read-only: true` (esta en el log del job). Como hasta acá el CI
-  #    corria unicamente `on: pull_request`, el unico escritor era el workflow de
-  #    publish — la clave que se restauraba era `...publish[...]-d0aa525`, o sea
-  #    el release 1.11.0. La cache estaba tan fresca como el ultimo release.
-  #
-  #    Esto es lo que hace rendir el `libtool -D` de scripts/build-ios.sh: sin un
-  #    .a reproducible la cache igual fallaba siempre, y sin un escritor no hay
-  #    cache que acertar.
-  #
-  # 2. Hasta acá NADA validaba master. El squash produce un commit que ningun
-  #    job vio: el CI corre sobre el head del PR, no sobre el resultado del
-  #    merge. Con esto, master queda verificado despues de cada merge.
-  #
-  # El costo es una corrida extra por merge, ~20 min de macOS. No bloquea a
-  # nadie (corre despues del merge) y compra las dos cosas de arriba.
-  push:
-    branches: [master]
-
   workflow_dispatch:
 
 # El grupo deriva del SHA en `push` y del ref en todo lo demas. NO simplificar a
