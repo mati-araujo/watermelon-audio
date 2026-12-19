@@ -1153,6 +1153,65 @@ WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_i_FirstMixBlockAtZeroVolumeIsSilent) {
     expectFirstBlocksHaveNoMicAtZeroVolume(Mode::Mix, delivery(path));
 }
 
+namespace {
+
+/// El nodo con el monitoreo a 1,0 suena, se RETIRA (`setInputNode(nullptr)`, bloques sin nodo), y se
+/// republica con el volumen en `volumeAfter` y la entrada en `micAmpAfter`. Devuelve los DOS primeros
+/// bloques tras la republicación (el limitador de la salida retiene 5 ms: lo que el fader hace en el
+/// bloque 0 se oye en la cabeza del bloque 1).
+std::vector<float> blocksAfterRepublishing(Mode mode, float volumeAfter, float micAmpAfter) {
+    Rig rig;
+    rig.setScene(mode, /*monitoring=*/true, /*instrumentOn=*/false);
+    rig.node->setMonitoringVolume(1.0f);
+    ToneSource src(kToneHz, 0.2f);
+    std::vector<float> out, all;
+    for (int b = 0; b < 12; ++b) EXPECT_TRUE(rig.step(Delivery::Callback, src, out));
+
+    rig.engine.setInputNode(nullptr);
+    for (int b = 0; b < 8; ++b) EXPECT_TRUE(rig.step(Delivery::Callback, src, out));
+
+    rig.node->setMonitoringVolume(volumeAfter);
+    rig.engine.setInputNode(rig.node);
+    src.setAmp(micAmpAfter);
+    for (int b = 0; b < 2; ++b) {
+        EXPECT_TRUE(rig.step(Delivery::Callback, src, out));
+        all.insert(all.end(), out.begin(), out.end());
+    }
+    return all;
+}
+
+
+
+void expectRepublishedNodeAtZeroVolumeHasNoMic(Mode mode) {
+    const auto muted = blocksAfterRepublishing(mode, 0.0f, 0.2f);
+    const auto silentInput = blocksAfterRepublishing(mode, 0.0f, 0.0f);
+    ASSERT_EQ(muted.size(), silentInput.size());
+    for (size_t i = 0; i < muted.size(); ++i) {
+        ASSERT_EQ(muted[i], silentInput[i])
+            << "muestra " << i << " tras republicar el nodo: con volumen 0,0 el micrófono no puede "
+               "sonar (el fader partió del volumen de antes de retirar el nodo)";
+    }
+    EXPECT_FALSE(bitIdentical(blocksAfterRepublishing(mode, 1.0f, 0.2f), silentInput))
+        << "control: con volumen 1,0 la entrada tiene que llegar a la salida";
+}
+
+}  // namespace
+
+// AC-065.1.9 (D29) — el cebado del fader se borra cuando el bloque anterior NO tenía nodo: tras retirar
+// el nodo y republicarlo con el volumen en 0,0 (y el monitoreo encendido), el primer bloque sale sin mic,
+// bit a bit igual al de la misma escena con la entrada muda. Control: con volumen 1,0 la entrada SÍ suena.
+// Atrapa: la rama sin nodo de `beginMonitorFader` que no baja `mMonitorVolumePrimed`: el fader parte del
+// 1,0 de antes de retirar el nodo y el primer bloque saca el mic con una rampa de 1 a 0.
+TEST(InputBusFader, AC_065_1_9_RepublishedNodeAtZeroVolumeHasNoMicInInputFx) {
+    expectRepublishedNodeAtZeroVolumeHasNoMic(Mode::InputFx);
+}
+
+// AC-065.1.9 (D29) — lo mismo en MIX.
+// Atrapa: el mismo cebado que sobrevive al retiro del nodo, en el fader de MIX.
+TEST(InputBusFader, AC_065_1_9_RepublishedNodeAtZeroVolumeHasNoMicInMix) {
+    expectRepublishedNodeAtZeroVolumeHasNoMic(Mode::Mix);
+}
+
 // ===========================================================================
 // Guardas de no-regresión del camino directo (no-negociable de negocio de S1: lo que hoy suena y la
 // etapa no nombra, suena igual). Corren contra master 96ad6361 y contra la rama.
