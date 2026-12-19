@@ -11,10 +11,10 @@
         "ninja": "1.13.2",
         "launcher_jvm": "17.0.19"
       },
-      "segundos": 301,
-      "creada_utc": "2026-12-19T03:50:26Z",
-      "head": "1fab93f92e4776c5916115d39c3385e87fea9160",
-      "sello": "466af0d256c813d9eb3246b86067788a65687bba117775814311341421185d2a"
+      "segundos": 197,
+      "creada_utc": "2026-12-19T04:09:59Z",
+      "head": "6b4a3d6c45ff7031478eab8e67b067d6859f746e",
+      "sello": "1c979e10ba1c92ac7d5884e86baf1cfc02ed913bd2fe36876c6effee4f98122d"
     },
     "ios": {
       "estado": "pass",
@@ -28,10 +28,10 @@
         "ninja": "1.13.2",
         "launcher_jvm": "17.0.19"
       },
-      "segundos": 255,
-      "creada_utc": "2026-12-19T03:50:26Z",
-      "head": "1fab93f92e4776c5916115d39c3385e87fea9160",
-      "sello": "41df55de99c6d59161f5bee576cb641c5569abc95435a5faed670a3d6ed3a83b"
+      "segundos": 141,
+      "creada_utc": "2026-12-19T04:09:59Z",
+      "head": "6b4a3d6c45ff7031478eab8e67b067d6859f746e",
+      "sello": "646be51cf89da5f5e2244c3ede70077e8198d87feaf794c524d1c8fe9bf6cbf2"
     },
     "cpp-tests-macos": {
       "estado": "pass",
@@ -43,13 +43,13 @@
         "ninja": "1.13.2"
       },
       "segundos": 191,
-      "creada_utc": "2026-12-19T03:50:26Z",
-      "head": "1fab93f92e4776c5916115d39c3385e87fea9160",
+      "creada_utc": "2026-12-19T04:09:59Z",
+      "head": "6b4a3d6c45ff7031478eab8e67b067d6859f746e",
       "tests": 2520,
       "salteados_por_recurso": 34,
       "salteados_otros": 11,
       "sf3": null,
-      "sello": "38e469567c9ca32008ace39a0117f8527b2064caf6aa49c470e2e050a569f712"
+      "sello": "22c020a67a4bc9c0ad9c3d508b55848e8103641facb72f4d46fc603ee71c4d11"
     },
     "windows-cross": {
       "estado": "pass",
@@ -61,10 +61,10 @@
         "ninja": "1.13.2",
         "mingw_w64_gcc": "16.2.0"
       },
-      "segundos": 116,
-      "creada_utc": "2026-12-19T03:50:26Z",
-      "head": "1fab93f92e4776c5916115d39c3385e87fea9160",
-      "sello": "2a2adf53d1f8d669ef820c52be7a0b7270280a4376d28d31cc8e088008dee91d"
+      "segundos": 13,
+      "creada_utc": "2026-12-19T04:09:59Z",
+      "head": "6b4a3d6c45ff7031478eab8e67b067d6859f746e",
+      "sello": "f67b6b006fdcec1f5c49af46444c96fddb58ceb73dd8bd8e00cc816b7a37fd6e"
     }
   }
 }

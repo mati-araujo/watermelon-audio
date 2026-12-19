@@ -155,6 +155,10 @@ audio/src/main/cpp/looper/Transport.h::Transport::resetPlayPosition::deuda | res
 audio/src/main/cpp/nodes/InputNode.h::InputNode::capturedBlocksGated::sonda-de-tests | contador RT que existe para que un test pueda verificar lo que el callback no puede decir
 audio/src/main/cpp/nodes/InputNode.h::InputNode::getFeedClampedBlocks::sonda-de-tests | contador RT que existe para que un test pueda verificar lo que el callback no puede decir
 audio/src/main/cpp/nodes/InputNode.h::InputNode::getUsbFeedDrops::sonda-de-tests | contador RT que existe para que un test pueda verificar lo que el callback no puede decir
+audio/src/main/cpp/nodes/InputNode.h::InputNode::getMonitorOverflowBlocks::sonda-de-tests | contador RT del ring de monitoreo; REQ-065 S1 (AC-065.2.2) lo lee para afirmar que en INPUT_FX no hay desborde
+audio/src/main/cpp/nodes/InputNode.h::InputNode::getMonitorPartialReads::sonda-de-tests | contador RT de lecturas parciales del ring de monitoreo; REQ-065 S1 (AC-065.2.2, D6) afirma que el ring se lee una vez por bloque sin bloques cortos
+audio/src/main/cpp/nodes/InputNode.h::InputNode::getMonitorReadFailures::sonda-de-tests | contador RT de lecturas fallidas del ring de monitoreo; REQ-065 S1 (AC-065.2.2) afirma que ningun bloque sale mudo
+audio/src/main/cpp/nodes/InputNode.h::InputNode::getOwnStreamBlocksDropped::sonda-de-tests | contador RT de los bloques del stream propio descartados mientras la entrada llega por callback (D33); lo leen los tests de REQ-065 S1. Si S5/S6 lo expone por la C API, esta entrada sale
 audio/src/main/cpp/usb/ChannelMap.h::ChannelMap::leftOnlyToStereo::deuda | ver swapStereo
 audio/src/main/cpp/usb/ChannelMap.h::ChannelMap::monoToStereoDownmix::deuda | ver swapStereo
 audio/src/main/cpp/usb/ChannelMap.h::ChannelMap::swapStereo::deuda | tres factories de mapeo de canales USB (swapStereo, leftOnlyToStereo, monoToStereoDownmix) que ningun camino selecciona: UNA deuda con tres entradas
