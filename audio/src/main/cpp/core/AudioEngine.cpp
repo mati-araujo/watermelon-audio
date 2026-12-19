@@ -2793,7 +2793,14 @@ watermelon_audio::IAudioCallback::Result AudioEngine::onAudioReady(
     // process input directly through effect chain without going through InputNode.
     // This eliminates ~100ms of latency from double buffering.
     bool oscillatorEnabled = mOscillatorEnabled.load(std::memory_order_acquire);
-    bool isUsbInputFxMode = (inputData != nullptr) && !oscillatorEnabled && (numFrames > 0);
+    // REQ-065 D33 — si el stream propio del nodo corre (Android con LIBUSB y `wma_input_start`), SU
+    // hilo de captura escribe el DSP de entrada y el ring del afinador; el camino directo los
+    // escribiria tambien desde este hilo. Entonces INPUT_FX va por el snapshot del ring
+    // (processAudioBlock), que tiene un solo productor.
+    InputNode* directNode = mInputNodeRt.load(std::memory_order_acquire);
+    const bool ownStreamDelivers = directNode && directNode->isOwnStreamDeliveringCaptures();
+    bool isUsbInputFxMode = (inputData != nullptr) && !oscillatorEnabled && (numFrames > 0)
+                            && !ownStreamDelivers;
 
     // WD-1.1 — aca vivia un bloque `WMA_AUDIT` que cada 300 callbacks
     // formateaba once argumentos y hacia un syscall de logging, adentro de un
@@ -2821,7 +2828,7 @@ watermelon_audio::IAudioCallback::Result AudioEngine::onAudioReady(
         // La condicion de modo es la de processAudioBlock: INPUT_FX suena con el monitoreo
         // ENCENDIDO. Apagado, el DSP de entrada corre igual (medidor, afinador) pero el bloque sale
         // sin el microfono y con lo que ponga el looper.
-        InputNode* inputNode = mInputNodeRt.load(std::memory_order_acquire);
+        InputNode* inputNode = directNode;
         const bool monitoringEnabled = inputNode && inputNode->isMonitoringEnabled();
         const int framesIn = inputNode
             ? inputNode->processDirectInputBlock(inputData, numFrames, mOutputStage.getTempBuffer())

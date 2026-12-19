@@ -233,6 +233,12 @@ public:
 
     bool isInputStreamRunning() const;
 
+    /// El stream propio del nodo entrega capturas (hilo de captura de Oboe): `processInputBlock`
+    /// escribe el DSP de entrada y el ring del afinador desde AHI. Es `isInputStreamRunning` MAS el
+    /// gancho de test que la fuerza en host. El hilo de salida lo consulta (REQ-065 D33) para no
+    /// tocar ese mismo DSP por `processDirectInputBlock`: dos escritores, y el ring es SPSC.
+    bool isOwnStreamDeliveringCaptures() const;
+
     // Configuration
     void setInputSource(InputSource source);
     InputSource getInputSource() const;

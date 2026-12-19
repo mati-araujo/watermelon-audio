@@ -772,6 +772,78 @@ TEST(InputBusDirect, AC_065_1_8_SwitchingToMixAfterTwoSecondsHasNoLag) {
     }
 }
 
+// D33 — con el stream propio del nodo corriendo (Android + LIBUSB + `wma_input_start`), el hilo de
+// captura (`processInputBlock`) y el de salida (`renderBlock` con `in` no nulo) corren A LA VEZ y el
+// camino directo NO toca el DSP del nodo (DC blocker, compuerta, medidor, ring del afinador): INPUT_FX
+// sale del snapshot del ring, que tiene un solo productor. Se afirma que la salida lleva el tono de
+// la CAPTURA (1013 Hz) y nada del tono que trae `in` (2917 Hz, más fuerte), y que TSan no reporta.
+// Sincronización por contadores de bloque (REQ-002), nunca por tiempo: la captura escribe el bloque b
+// cuando el render empezó el b−1 (se pisan de verdad) y el render lee el b cuando la captura lo terminó.
+// Atrapa: el camino directo que llama a `processDirectInputBlock` aunque el stream corra: la salida
+// lleva el tono de `in` (assert de comportamiento) y los dos hilos escriben el mismo DC blocker y el
+// mismo `AnalysisRing` (TSan, con `halt_on_error`).
+TEST(InputBusRender, D33_DirectPathLeavesTheNodeDspToTheCaptureThreadWhileItsStreamRuns) {
+    constexpr int kBlocks = 400;
+    constexpr double kInHz = 2917.0;
+    Rig rig;
+    rig.setScene(Mode::InputFx, /*monitoring=*/true, /*instrument=*/false);
+
+    gInputNodeForceStreamRunning.store(true, std::memory_order_release);
+    std::atomic<int> produced{0};
+    std::atomic<int> started{0};
+    std::atomic<bool> abortRun{false};
+    std::atomic<int> rejected{0};
+
+    std::thread capture([&] {
+        ToneSource mic(kToneHz, 0.2f);
+        std::vector<float> buf;
+        for (int b = 0; b < kBlocks; ++b) {
+            if (!spinUntil([&] { return started.load(std::memory_order_acquire) >= b
+                                        || abortRun.load(std::memory_order_acquire); })
+                || abortRun.load(std::memory_order_acquire)) {
+                return;
+            }
+            mic.fill(buf, kBlock);
+            if (!rig.node->processInputBlock(buf.data(), kBlock, 2,
+                                             InputNode::kCaptureXRunsUnknown)) {
+                rejected.fetch_add(1, std::memory_order_relaxed);
+            }
+            produced.store(b + 1, std::memory_order_release);
+        }
+    });
+
+    ToneSource callbackIn(kInHz, 0.5f);
+    std::vector<float> in, out;
+    int renderFailures = 0, quietBlocks = 0, leakBlocks = 0, firstBad = -1;
+    bool timedOut = false;
+    for (int b = 0; b < kBlocks; ++b) {
+        if (!spinUntil([&] { return produced.load(std::memory_order_acquire) >= b + 1; })) {
+            timedOut = true;
+            break;
+        }
+        started.store(b + 1, std::memory_order_release);
+        callbackIn.fill(in, kBlock);
+        out.assign(static_cast<size_t>(kBlock) * 2, 0.0f);
+        if (!rig.engine.renderBlock(out.data(), in.data(), kBlock)) ++renderFailures;
+        if (b < 8) continue;   // arranque del DC blocker y del limitador de salida
+        const bool quiet = toneAmplitude(out.data(), kBlock, kToneHz) < 0.1;
+        const bool leak = toneAmplitude(out.data(), kBlock, kInHz) > 0.05;
+        quietBlocks += quiet;
+        leakBlocks += leak;
+        if ((quiet || leak) && firstBad < 0) firstBad = b;
+    }
+    abortRun.store(true, std::memory_order_release);
+    capture.join();
+
+    ASSERT_FALSE(timedOut) << "la captura dejó de entregar: el test no pudo correr los bloques";
+    EXPECT_EQ(renderFailures, 0);
+    EXPECT_EQ(rejected.load(), 0) << "processInputBlock rechazó bloques: el gancho no está activo";
+    EXPECT_EQ(quietBlocks, 0) << "bloques sin el tono de la captura (el primero: " << firstBad << ")";
+    EXPECT_EQ(leakBlocks, 0)
+        << "bloques con el tono de `in` (el primero: " << firstBad
+        << "): el camino directo procesó la entrada del callback con el stream propio corriendo";
+}
+
 // Cobertura del mutante D18 «condición de modo» (sin AC propio en la tabla de S1; ver el reporte):
 // INPUT_FX con el monitoreo APAGADO no suena en el camino directo — sólo se oye lo que ponga el
 // looper, y acá no hay pista.

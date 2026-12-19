@@ -278,6 +278,14 @@ bool InputNode::isInputStreamRunning() const {
     return mInputStreamRunning.load();
 }
 
+bool InputNode::isOwnStreamDeliveringCaptures() const {
+    bool corriendo = mInputStreamRunning.load();
+#if defined(WMA_TEST_HOOKS)
+    corriendo = corriendo || gInputNodeForceStreamRunning.load(std::memory_order_acquire);
+#endif
+    return corriendo;
+}
+
 int InputNode::clampToWorkBuffers(int numFrames) {
     if (numFrames <= 0) return 0;
     const size_t needed = static_cast<size_t>(numFrames) * 2;
@@ -385,11 +393,7 @@ bool InputNode::processInputBlock(float* audioData, int numFrames, int channelCo
     // la llama `AudioEngine::onAudioReady`, que ya flusheo en su propio thread.
     wma::platform::flushDenormalsRtSafe();
 
-    bool corriendo = mInputStreamRunning.load();
-#if defined(WMA_TEST_HOOKS)
-    corriendo = corriendo || gInputNodeForceStreamRunning.load(std::memory_order_acquire);
-#endif
-    if (!corriendo) {
+    if (!isOwnStreamDeliveringCaptures()) {
         return false;
     }
 
