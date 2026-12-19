@@ -844,9 +844,8 @@ TEST(InputBusRender, D33_DirectPathLeavesTheNodeDspToTheCaptureThreadWhileItsStr
         << "): el camino directo procesó la entrada del callback con el stream propio corriendo";
 }
 
-// Cobertura del mutante D18 «condición de modo» (sin AC propio en la tabla de S1; ver el reporte):
-// INPUT_FX con el monitoreo APAGADO no suena en el camino directo — sólo se oye lo que ponga el
-// looper, y acá no hay pista.
+// AC-065.1.8 — condición de modo de D18: INPUT_FX con el monitoreo APAGADO no suena en el camino
+// directo — sólo se oye lo que ponga el looper, y acá no hay pista.
 // Atrapa: el camino directo que entra a INPUT_FX con el monitoreo apagado (hoy lo hace: la
 // condición del directo es «hay entrada y el oscilador está apagado», sin mirar el monitoreo).
 TEST(InputBusDirect, D18_InputFxWithMonitoringOffIsSilentOnTheCallbackPath) {
@@ -969,14 +968,14 @@ TEST(InputBusFader, AC_065_1_9_AStoppedEngineFirstBlockAtZeroVolumeIsSilent) {
 
 // AC-065.1.7 — la primera entrada a INPUT_FX, por los dos caminos, con volumen 0,0: sin micrófono
 // desde la muestra 0. Atrapa: el mismo arranque en 1,0 (rampa 1 → 0 en el primer bloque).
-WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_f_FirstInputFxBlockAtZeroVolumeIsSilent) {
+WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_h_FirstInputFxBlockAtZeroVolumeIsSilent) {
     SCOPED_TRACE(name(path));
     expectFirstBlocksHaveNoMicAtZeroVolume(Mode::InputFx, delivery(path));
 }
 
 // AC-065.1.7 — la primera entrada a MIX, con volumen 0,0: sin micrófono desde la muestra 0.
 // Atrapa: el mismo arranque en 1,0 en el fader de MIX.
-WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_g_FirstMixBlockAtZeroVolumeIsSilent) {
+WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_i_FirstMixBlockAtZeroVolumeIsSilent) {
     SCOPED_TRACE(name(path));
     expectFirstBlocksHaveNoMicAtZeroVolume(Mode::Mix, delivery(path));
 }
@@ -1137,9 +1136,8 @@ std::vector<float> recordTakeInInputFx(Path path, float volume) {
 
 }  // namespace
 
-// AC-065.1.7 (e) — D22 en MIX: al sumar el mic, el volumen de monitoreo 0,7 deja la salida −3,1 ± 0,1 dB
-// bajo 1,0 (sin instrumento: sólo suena la entrada monitoreada). Sin AC propio: el fader en MIX es la
-// misma decisión D22 que el de INPUT_FX.
+// AC-065.1.7 — D22 en MIX (variante e): al sumar el mic, el volumen de monitoreo 0,7 deja la salida
+// −3,1 ± 0,1 dB bajo 1,0 (sin instrumento: sólo suena la entrada monitoreada).
 // Atrapa: la suma de MIX que ignora el volumen de monitoreo (el ring ya no lo trae: Δ = 0 dB).
 WMA_BOTH_PATHS(InputBusFader, AC_065_1_7_e_MixSumHonoursTheMonitoringVolume) {
     SCOPED_TRACE(name(path));
